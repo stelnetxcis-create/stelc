@@ -1,0 +1,8 @@
+/// `bsed`: a `sed` implementation for the C locale in pure Stelc.
+Package {
+    name: "bsed"
+    src: "."
+    entry: "bsed.main"
+    deps: [Dep { name: "regex" }]
+    ffi: Ffi {}
+}

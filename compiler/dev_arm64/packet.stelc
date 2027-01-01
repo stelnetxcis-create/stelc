@@ -1,0 +1,18 @@
+/// Local bind.Pack wire format. Never allow a partial
+/// decode (including extra bytes) to be mistaken for a complete new edit.
+namespace stelc.dev_arm64;
+
+priv fn encode_packet<T: bind.Pack>(v: T) -> Vec<u8> {
+    stelc.dev.encode(v)
+}
+
+priv fn decode_packet<T: bind.Pack>(raw: [u8]) -> T fails { stelc.dev.BackendFault } {
+    try { stelc.dev.decode<T>(raw)? } catch {
+        stelc.dev.Fallback { reason } => fail invalid(reason),
+    }
+}
+
+priv fn write_packet<T: bind.Pack>(path: str, value: T) needs { std.sys.Fs } fails { stelc.dev.BackendFault } {
+    let packet = encode_packet(value)
+    std.sys.Fs.write_atomic(path,packet.view_of()) ?? fail io_fault("write packet $path")
+}

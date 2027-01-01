@@ -1,0 +1,55 @@
+namespace stelc.link;
+
+priv fn canon_subject(n: u64) -> stelc.DefSubject { stelc.DefSubject.Definition { hi: 13, lo: n } }
+priv fn canon_stamp(n: u64) -> stelc.Hash { stelc.Hash { a: n, b: 0, c: 0, d: 0 } }
+priv fn canon_sig(n: u64) -> stelc.Sig {
+    stelc.Sig { hash: canon_stamp(n), generics: [], types: stelc.Types { nodes: [] }, node: stelc.SigNode.Bundle }
+}
+
+test "canonical instances distinguish equal-content definitions and retain identity across edits" {
+    let a = canon_subject(1); let b = canon_subject(2)
+    let env = stelc.Sigs { lineages: [a, b], defs: [canon_stamp(8), canon_stamp(8)],
+        slot: [0, 1], sigs: [canon_sig(9), canon_sig(9)], edges: [[], []] }
+    assert inst_row(env, a)? == 0
+    assert inst_row(env, b)? == 1
+    let ka = key_blank(inst_subject(env, 0)?, Option.None)
+    let kb = key_blank(inst_subject(env, 1)?, Option.None)
+    assert inst_hash(ka)? != inst_hash(kb)?
+    env.defs[0] = canon_stamp(10)
+    assert inst_hash(ka)? == inst_hash(key_blank(inst_subject(env, 0)?, Option.None))?
+}
+
+test "canonical instance identity excludes observed signatures but specialization inputs retain them" {
+    let k = key_blank(canon_subject(1), Option.None)
+    let d = key_def(mut k, canon_subject(2), canon_stamp(3))?
+    k.types.nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [d.to_u16()] }, args: [] })
+    k.args.push(stelc.Ordinal.of(0))
+    let changed = k.clone(); changed.sigs[0] = canon_stamp(4)
+    assert inst_hash(k)? == inst_hash(changed)?
+    assert memo_hash(k)? != memo_hash(changed)?
+}
+
+test "instance closing rejects a row without its subject instead of using its content stamp" {
+    let env = stelc.Sigs { lineages: [], slot: [0], defs: [canon_stamp(1)], sigs: [canon_sig(2)], edges: [[]] }
+    assert try { let _ = inst_subject(env, 0)?; false } catch { stelc.Unsupported { .. } => true }
+}
+
+test "nominal closure rejects a partial subject column even with no reachable nominals" {
+    let env = stelc.Sigs { lineages: [canon_subject(1)], defs: [canon_stamp(1), canon_stamp(2)],
+        slot: [], sigs: [canon_sig(3), canon_sig(4)], edges: [[], []] }
+    let rows = hash_rows(env.defs)
+    assert try { let _ = nominal_closure_mut([], [], mut env, mut rows, LinearPolicy.AllowWithProof)?; false } catch {
+        stelc.Unsupported { feature, site, .. } => feature is .Link(.MissingSubject) && site is .Whole
+    }
+    assert try { let _ = inst_subject(env, 0)?; false } catch {
+        stelc.Unsupported { feature, site, .. } => feature is .Link(.MissingSubject) && site is .Whole
+    }
+}
+
+priv fn memo_hash_canonical(c: CanonInstKey) -> stelc.Hash {
+    let bytes = key_bytes(c)
+    bind.Pack.pack(c.sigs, mut bytes)
+    stelc.digest("b2.inst.inputs.v1", bytes.view_of())
+}
+
+pub fn memo_hash(k: CanonInstKey) -> stelc.Hash fails { stelc.Unsupported } { if is_canonical_key(k) { memo_hash_canonical(k) } else { memo_hash_canonical(canonical_key(k)?) } }

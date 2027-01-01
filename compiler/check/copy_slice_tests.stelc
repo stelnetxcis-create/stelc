@@ -1,0 +1,104 @@
+namespace stelc.check;
+
+/// A stored copy marker around `receiver`, with slot 0 free for the receiver's field owner.
+/// These checks call `copy_call` directly so they run in the ordinary check batch, not in a spec
+/// store that also loads the aggregate and call specs.
+pub fn cs_env(receiver: std.meta.ExprNode, dep: stelc.Sig) -> Env {
+    let a = std.meta.CallArg { convention: std.meta.Convention.Read, value: fx_e(1) }
+    let mark = std.meta.ExprNode.Call { callee: std.meta.Def { id: 1 }, type_args: [], has_member: true, member: "clone", args: [a] }
+    let env = fx_env([mark, receiver.clone()], dep.clone())
+    env.d.refs.push(stelc.DefRef.SelfRef)
+    env
+}
+
+/// Exercise the reserved arm directly, before the shared call dispatcher is wired.
+pub fn cs_check(env: Env, mut s: State, r: Request) -> u32 fails { stelc.Unsupported, stelc.Rejected } {
+    match env.d.exprs[r.expr.id] {
+        std.meta.ExprNode.Call { callee, has_member, member, type_args, args } => {
+            if !copy_marker(env, r, callee, has_member, member)? { fail missing(site(r.expr), stelc.Construct.Malformed) }
+            copy_call(env, mut s, r, member, type_args, args)?
+        }
+        _ => fail missing(site(r.expr), stelc.Construct.Malformed)
+    }
+}
+
+pub fn cs_root() -> Request { Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, stelc.Site.Whole) } }
+
+pub fn cs_param(mut s: State, t: stelc.TyId) {
+    let _ = new_local(mut s, t, stelc.Binder.View)
+    s.param_count = s.param_count + 1
+}
+
+/// `Pair { a: bool, b: str }` reached through slot 0, for a field slice receiver.
+pub fn cs_text_pair() -> stelc.Sig {
+    fx_sig([stelc.TyNode.Bool, stelc.TyNode.Str], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 6, b: 6 }, ownership: stelc.DeclOwnership.Affine,
+        fields: [stelc.SigField { name: "a", ty: stelc.Ordinal.of(0), has_default: false, private: false },
+                 stelc.SigField { name: "b", ty: stelc.Ordinal.of(1), has_default: false, private: false }] })
+}
+
+/// `x[0..2].copy()` around `base`: the six conditions (op, three args, a view read, an empty
+/// place path, a local inside the parameters, a view binder) decide whether the copy owns its
+/// bytes without an arena. Only a view parameter passes all six.
+pub fn cs_slice_env(base: std.meta.ExprNode) -> Env {
+    let env = cs_env(std.meta.ExprNode.ByteSlice { base: fx_e(2), start: fx_e(3), end: fx_e(4) }, cs_text_pair())
+    env.d.exprs.push(base.clone())
+    env.d.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 0 } })
+    env.d.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 2 } })
+    env
+}
+
+test "reserved copy of a text parameter slice is the arena-free copy" {
+    let env = cs_slice_env(std.meta.ExprNode.Param { index: 0 })
+    let s = fx_state(env)
+    let text = ty(mut s, stelc.TyNode.Str, fx_at(1))?
+    cs_param(mut s, text)
+    let n = cs_check(env, mut s, cs_root())?
+    let stelc.cfg.Op.Intrinsic { row, args } = as_node(env, mut s, n)? else { assert false; return }
+    assert stelc.Name.name(row) == "str_slice_copy" && args.len() == 3
+    assert s.b.g.ops.rows.len() == 4
+}
+
+test "reserved copy of a view binder slice and a field slice stays an ordinary copy" {
+    let binder = cs_slice_env(std.meta.ExprNode.Local { name: "s" })
+    let s = fx_state(binder)
+    let text = ty(mut s, stelc.TyNode.Str, fx_at(1))?
+    let _ = new_local(mut s, text, stelc.Binder.View)
+    let r = Request { scope: [Binding { name: "s", local: 0 }], ..cs_root() }
+    let n = cs_check(binder, mut s, r)?
+    let t = as_temp(binder, mut s, n)?
+    assert v_read_place(s, t) is Option.Some((_, how)) && how is stelc.cfg.Use.Copy
+    assert s.b.g.ops.rows.any(|op| op is stelc.cfg.Op.Fill)
+    assert s.b.g.ops.rows.any(|op| op is stelc.cfg.Op.Intrinsic { row } && stelc.Name.name(row) == "str_slice")
+    assert s.b.g.ops.rows.len() == 6
+    let field = cs_slice_env(std.meta.ExprNode.Field { base: fx_e(5), field: "b" })
+    field.d.exprs.push(std.meta.ExprNode.Param { index: 0 })
+    let f = fx_state(field)
+    let pair = ty(mut f, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }, fx_at(2))?
+    cs_param(mut f, pair)
+    let m = cs_check(field, mut f, cs_root())?
+    let ft = as_temp(field, mut f, m)?
+    assert v_read_place(f, ft) is Option.Some((_, how)) && how is stelc.cfg.Use.Copy
+    let bound = false
+    for op in f.b.g.ops.rows {
+        if op is stelc.cfg.Op.Fill { src } {
+            assert as_temp_op(f, src)? is stelc.cfg.Op.Intrinsic { row } && stelc.Name.name(row) == "str_slice"
+            bound = true
+        }
+    }
+    assert bound
+}
+
+/// Six conditions decide the rewrite, and the one a plain "is it a parameter" test misses is the
+/// binder: a `move` parameter's slice must stay an ordinary copy, because the owner is the moved
+/// parameter itself, not bytes the caller keeps.
+test "reserved copy of a move parameter slice stays an ordinary copy" {
+    let env = cs_slice_env(std.meta.ExprNode.Param { index: 0 })
+    let s = fx_state(env)
+    let text = ty(mut s, stelc.TyNode.Str, fx_at(1))?
+    let _ = new_local(mut s, text, stelc.Binder.Move)
+    s.param_count = 1
+    let slice = expr(env, mut s, child(cs_root(), fx_e(1), Option.None))?
+    assert copy_param_slice(s, slice) is Option.None
+    stelc.put(mut s.b.g.locals, stelc.Ordinal.of<stelc.LocalId>(0), stelc.cfg.CfgLocal { ty: text, binder: stelc.Binder.View })?
+    assert copy_param_slice(s, slice) is Option.Some
+}

@@ -1,0 +1,406 @@
+/// Unit tests for the shared checked-CFG helper (`cfg_facts.stelc`) and the raw-ops ratchet.
+namespace stelc.lint;
+
+priv fn cf_push_call(
+    mut g: stelc.cfg.Cfg,
+    sp: u32,
+    slot: u16,
+    args: Vec<stelc.cfg.Arg>,
+    conventions: Vec<stelc.Binder>,
+) {
+    let dst = stelc.push_id(mut g.temps, stelc.TY_ZERO)
+    let _ = stelc.push_id(mut g.ops, stelc.cfg.Op.Call {
+        dst,
+        callee: stelc.Callee.Slot { slot },
+        args: args.clone(),
+        type_args: [],
+        evidence: [],
+        conventions: conventions.clone(),
+    })
+    let _ = stelc.push_id(mut g.spans, Option.Some(sp))
+}
+
+priv fn cf_push_read(
+    mut g: stelc.cfg.Cfg,
+    sp: u32,
+    li: stelc.LocalId,
+    ty: stelc.TyId,
+    how: stelc.cfg.Use,
+    bind: bool,
+) {
+    let t0 = stelc.push_id(mut g.temps, ty)
+    let pth = stelc.push_id(mut g.paths, stelc.cfg.Path { root: stelc.cfg.Root.Local { local: li }, steps: [], up: Option.None })
+    let plc = stelc.push_id(mut g.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: li }, steps: [], ty, path: pth, up: Option.None })
+    let op0: stelc.cfg.OpId = stelc.Ordinal.of(0u64)
+    let us = stelc.push_id(mut g.uses, stelc.cfg.UseSite { place: plc, how, op: op0 })
+    if bind {
+        let _ = stelc.push_id(mut g.ops, stelc.cfg.Op.Bind { local: li, site: us })
+    } else {
+        let _ = stelc.push_id(mut g.ops, stelc.cfg.Op.Read { dst: t0, site: us })
+    }
+    let _ = stelc.push_id(mut g.spans, Option.Some(sp))
+}
+
+priv fn cf_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn cf_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn cf_ws_ops_str(ws: u8) -> str {
+    let v: Vec<u8> = std.bytes.of_str("ops")
+    let b = std.bytes.Bytes.from_vec(move v)
+    b.push_byte(ws)
+    b.push_byte(46u8)
+    b.push_byte(114u8)
+    b.push_byte(111u8)
+    b.push_byte(119u8)
+    b.push_byte(115u8)
+    b.into_str_lossy()
+}
+
+priv fn cf_text_has_raw_ops(text: view str) -> bool {
+    let n = text.len
+    if n < 8u64 { return false }
+    let at: u64 = 0
+    while at + 4u64 <= n {
+        if text.byte(at) == 'o' && text.byte(at + 1u64) == 'p' && text.byte(at + 2u64) == 's'
+            && (at == 0u64 || !cf_is_ident_byte(text.byte(at - 1u64)))
+            && !cf_is_ident_byte(text.byte(at + 3u64)) {
+            let j = at + 3u64
+            while j < n && cf_is_ws_byte(text.byte(j)) { j = j + 1u64 }
+            if j < n && text.byte(j) == 46u8 {
+                j = j + 1u64
+                while j < n && cf_is_ws_byte(text.byte(j)) { j = j + 1u64 }
+                if j + 4u64 <= n
+                    && text.byte(j) == 'r' && text.byte(j + 1u64) == 'o'
+                    && text.byte(j + 2u64) == 'w' && text.byte(j + 3u64) == 's'
+                    && (j + 4u64 == n || !cf_is_ident_byte(text.byte(j + 4u64))) {
+                    return true
+                }
+            }
+        }
+        at = at + 1u64
+    }
+    false
+}
+
+priv fn cf_walk_ops_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list(dir)? {
+        let full = "${dir}/${entry.name}"
+        if entry.kind is std.sys.FileKind.Dir {
+            cf_walk_ops_files(full, mut out)?
+        } else if entry.kind is std.sys.FileKind.File && entry.name.ends_with(".stelc") {
+            if full == "compiler/lint/cfg_facts_tests.stelc" { continue }
+            let text = std.sys.Fs.read_text(full)?
+            if cf_text_has_raw_ops(text) { out.push(full) }
+        }
+    }
+}
+
+test "lint raw ops ratchet: only the exact 22 allowlisted files read raw ops" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert cf_text_has_raw_ops("g.ops.rows")
+        assert cf_text_has_raw_ops("cur.ops.rows")
+        assert cf_text_has_raw_ops("g_mv.ops.rows")
+        assert cf_text_has_raw_ops("g . ops . rows")
+        assert cf_text_has_raw_ops("ops\n  . rows")
+        assert cf_text_has_raw_ops(cf_ws_ops_str(11u8))
+        assert cf_text_has_raw_ops(cf_ws_ops_str(12u8))
+        assert cf_text_has_raw_ops("let ops = g.ops; ops.rows")
+        assert !cf_text_has_raw_ops("my_ops.rows")
+        assert !cf_text_has_raw_ops("ops.rows_count")
+        assert !cf_text_has_raw_ops("oops.rows")
+        assert !cf_text_has_raw_ops("ops.row")
+        assert !cf_text_has_raw_ops("ops . row")
+        let found: Vec<str> = []
+        let walked = try {
+            cf_walk_ops_files("compiler/lint", mut found)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert walked
+        found.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+        let want: [str; 22] = [
+            "compiler/lint/cfg_facts.stelc",
+            "compiler/lint/copy_rules.stelc",
+            "compiler/lint/copy_rules/borrow_arg.stelc",
+            "compiler/lint/copy_rules/borrow_walk.stelc",
+            "compiler/lint/copy_rules/consume_index.stelc",
+            "compiler/lint/copy_rules/dot_index.stelc",
+            "compiler/lint/copy_site_index_tests.stelc",
+            "compiler/lint/idiom_rules.stelc",
+            "compiler/lint/idiom_rules_tests.stelc",
+            "compiler/lint/perf_rules.stelc",
+            "compiler/lint/perf_rules/gc_option.stelc",
+            "compiler/lint/perf_rules/get_cloned.stelc",
+            "compiler/lint/perf_rules_tests.stelc",
+            "compiler/lint/rules/arena_view.stelc",
+            "compiler/lint/rules/hash_mul.stelc",
+            "compiler/lint/rules/redundant_wrap.stelc",
+            "compiler/lint/rules/silent_catch.stelc",
+            "compiler/lint/rules/text_push.stelc",
+            "compiler/lint/rules/unused/pure_result.stelc",
+            "compiler/lint/rules_tests.stelc",
+            "compiler/lint/test_quality_tests.stelc",
+            "compiler/lint/walk_rules.stelc",
+        ]
+        assert found.len() == 22u64
+        for i in 0..22u64 {
+            assert found[i] == want[i]
+        }
+        assert found[0] == "compiler/lint/cfg_facts.stelc"
+        let has_facts = false
+        for f in found {
+            if f == "compiler/lint/cfg_facts.stelc" { has_facts = true }
+        }
+        assert has_facts
+    }
+}
+
+test "lint_cfg_first_call_arg0 filters arity, keeps first match, and walks closures, ops, and step_cfg" {
+    let ty_str: stelc.TyId = stelc.Ordinal.of(1)
+    let ty_bool: stelc.TyId = stelc.Ordinal.of(2)
+    let root = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    root.types.nodes = [.Unit, .Str, .Bool]
+    let t_str = stelc.push_id(mut root.temps, ty_str)
+    let t_bool = stelc.push_id(mut root.temps, ty_bool)
+    let l_str = stelc.push_id(mut root.locals, stelc.cfg.CfgLocal { ty: ty_str, binder: .View, pres_local: .None })
+
+    // Span 10: non-call op, 0-arg call (also exercises the arity == 0 guard below), and 1-arg call
+    // must not block the first 2-arg call; a later 2-arg call is ignored.
+    cf_push_read(mut root, 10, l_str, ty_str, .Value, false)
+    cf_push_call(mut root, 10, 0, [], [])
+    cf_push_call(mut root, 10, 0, [.Temp { temp: t_bool }], [.View])
+    cf_push_call(mut root, 10, 0, [.Temp { temp: t_str }, .Temp { temp: t_bool }], [.View, .View])
+    cf_push_call(mut root, 10, 0, [.Temp { temp: t_bool }, .Temp { temp: t_bool }], [.View, .View])
+
+    // Span 11: first 2-arg call with an out-of-range temp yields .None and still suppresses later 2-arg calls.
+    cf_push_call(mut root, 11, 0, [.Temp { temp: stelc.Ordinal.of(99) }, .Temp { temp: t_bool }], [.View, .View])
+    cf_push_call(mut root, 11, 0, [.Temp { temp: t_str }, .Temp { temp: t_bool }], [.View, .View])
+
+    // Span 12: inside a nested closure with its own Types arena (index 1 is .Bool there, not .Str).
+    let clos = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    clos.types.nodes = [.Unit, .Bool]
+    let tc_bool = stelc.push_id(mut clos.temps, stelc.Ordinal.of(1))
+    cf_push_call(mut clos, 12, 0, [.Temp { temp: tc_bool }, .Temp { temp: tc_bool }], [.View, .View])
+    let _ = stelc.push_id(mut root.closures, stelc.cfg.CfgClosure { params: [], captures: [], ret: stelc.TY_ZERO, body: clos })
+
+    // Span 13: inside checked.ops (plus a duplicate span 12 proving root precedence over ops);
+    // span 14: inside checked.step_cfg (plus duplicate span 13 and a trailing unspanned op beyond spans.len()).
+    let op_cfg = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    op_cfg.types.nodes = [.Unit, .Str]
+    let to_str = stelc.push_id(mut op_cfg.temps, stelc.Ordinal.of(1))
+    cf_push_call(mut op_cfg, 12, 0, [.Temp { temp: to_str }, .Temp { temp: to_str }], [.View, .View])
+    cf_push_call(mut op_cfg, 13, 0, [.Temp { temp: to_str }, .Temp { temp: to_str }], [.View, .View])
+
+    let step_cfg = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    step_cfg.types.nodes = [.Unit, .Bool]
+    let ts_bool = stelc.push_id(mut step_cfg.temps, stelc.Ordinal.of(1))
+    cf_push_call(mut step_cfg, 13, 0, [.Temp { temp: ts_bool }, .Temp { temp: ts_bool }], [.View, .View])
+    cf_push_call(mut step_cfg, 14, 0, [.Temp { temp: ts_bool }, .Temp { temp: ts_bool }], [.View, .View])
+    let _ = stelc.push_id(mut step_cfg.ops, .Call {
+        dst: stelc.push_id(mut step_cfg.temps, stelc.TY_ZERO),
+        callee: .Slot { slot: 0 },
+        args: [.Temp { temp: ts_bool }, .Temp { temp: ts_bool }],
+        type_args: [],
+        evidence: [],
+        conventions: [.View, .View],
+    })
+
+    // Span 15 at depth MAX_LINT_DEPTH (skipped); span 16 at depth MAX_LINT_DEPTH - 1 (visited).
+    let deep = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    deep.types.nodes = [.Unit, .Str]
+    let td_str = stelc.push_id(mut deep.temps, stelc.Ordinal.of(1))
+    cf_push_call(mut deep, 15, 0, [.Temp { temp: td_str }, .Temp { temp: td_str }], [.View, .View])
+    let chain = move deep
+    for i in 0..MAX_LINT_DEPTH {
+        let wrap = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+        if i == 0 {
+            wrap.types.nodes = [.Unit, .Bool]
+            let tw_bool = stelc.push_id(mut wrap.temps, stelc.Ordinal.of(1))
+            cf_push_call(mut wrap, 16, 0, [.Temp { temp: tw_bool }, .Temp { temp: tw_bool }], [.View, .View])
+        }
+        let _ = stelc.push_id(mut wrap.closures, stelc.cfg.CfgClosure { params: [], captures: [], ret: stelc.TY_ZERO, body: move chain })
+        chain = move wrap
+    }
+
+    let sub = snippet_draft_subject("namespace demo;\nfn dummy() {}\n", 0)?
+    let checked = stelc.Checked {
+        def: sub.def,
+        cfg: root,
+        ops: [op_cfg, chain],
+        closing: [],
+        step_cfg: .Some(step_cfg),
+    }
+
+    // Encode observed kind per tag: 0 = unvisited, 1 = .None, 2 = .Str, 3 = .Bool.
+    let hits: Vec<u64> = Vec.filled(7, 0)
+    let calls: u64 = 0
+    let wanted: Map<u32, u64> = Map.new()
+    wanted.insert(10, 0)
+    wanted.insert(11, 1)
+    wanted.insert(12, 2)
+    wanted.insert(13, 3)
+    wanted.insert(14, 4)
+    wanted.insert(15, 5)
+    wanted.insert(16, 6)
+    lint_cfg_first_call_arg0(checked, wanted, 2, { types, tag, arg0_ty =>
+        calls += 1
+        hits[tag] = match arg0_ty {
+            .None => 1
+            .Some(ty) => match types.nodes[stelc.Ordinal.index(ty)] {
+                .Str => 2
+                .Bool => 3
+                _ => 4
+            }
+        }
+    })
+    assert calls == 6
+    assert hits[0] == 2
+    assert hits[1] == 1
+    assert hits[2] == 3
+    assert hits[3] == 2
+    assert hits[4] == 3
+    assert hits[5] == 0
+    assert hits[6] == 3
+
+    // arity == 0 (with a real 0-arg call at span 10 above) and empty wanted map are no-ops.
+    let noop_calls: u64 = 0
+    lint_cfg_first_call_arg0(checked, wanted, 0, { _, _, _ => noop_calls += 1 })
+    lint_cfg_first_call_arg0(checked, Map.new(), 2, { _, _, _ => noop_calls += 1 })
+    assert noop_calls == 0
+}
+
+priv fn push_spanned_op(mut g: stelc.cfg.Cfg, sp: u32, move op: stelc.cfg.Op) {
+    let _ = stelc.push_id(mut g.ops, move op)
+    let _ = stelc.push_id(mut g.spans, .Some(sp))
+}
+
+test "lint_cfg_call_recv_read tracks receiver access, ignores Fill, and honors depth" {
+    let ty: stelc.TyId = stelc.Ordinal.of(1)
+    let root = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    root.types.nodes = [.Unit, .Str]
+    let t0 = stelc.push_id(mut root.temps, ty)
+    let loc = stelc.push_id(
+        mut root.locals,
+        stelc.cfg.CfgLocal { ty, binder: .View, pres_local: .None },
+    )
+    let pth = stelc.push_id(
+        mut root.paths,
+        stelc.cfg.Path { root: .Local { local: loc }, steps: [], up: .None },
+    )
+    let plc = stelc.push_id(
+        mut root.places,
+        stelc.cfg.Place { root: .Local { local: loc }, steps: [], ty, path: pth, up: .None },
+    )
+    let op0: stelc.cfg.OpId = stelc.Ordinal.of(0)
+    let u_view = stelc.push_id(mut root.uses, stelc.cfg.UseSite { place: plc, how: .View, op: op0 })
+    let u_mut = stelc.push_id(mut root.uses, stelc.cfg.UseSite { place: plc, how: .Mut, op: op0 })
+    let a_tmp = stelc.cfg.Arg.Temp { temp: t0 }
+    let a_view = stelc.cfg.Arg.Site { site: u_view }
+    let a_mut = stelc.cfg.Arg.Site { site: u_mut }
+
+    cf_push_call(mut root, 1, 0, [a_view], [.View])
+    push_spanned_op(mut root, 1, .Fill { dst: plc, src: t0 })
+    push_spanned_op(mut root, 2, .Fill { dst: plc, src: t0 })
+    cf_push_call(mut root, 3, 0, [a_view], [.View])
+    cf_push_call(mut root, 3, 0, [a_view], [.Mut])
+    cf_push_call(mut root, 4, 0, [a_mut], [.View])
+    cf_push_call(mut root, 5, 0, [a_view], [])
+    push_spanned_op(mut root, 6, .Intrinsic { dst: t0, row: .StrLen, args: [a_view] })
+    let swap_args: Vec<stelc.cfg.Arg> = [a_view, a_tmp, a_tmp]
+    push_spanned_op(mut root, 7, .Intrinsic { dst: t0, row: .SliceSwap, args: move swap_args })
+    push_spanned_op(mut root, 8, tp_bin(t0, .Add, [a_tmp, a_tmp]))
+    push_spanned_op(mut root, 9, tp_bin(t0, .Add, [a_mut, a_tmp]))
+    cf_push_read(mut root, 10, loc, ty, .Copy, false)
+    cf_push_read(mut root, 11, loc, ty, .Copy, false)
+    cf_push_call(mut root, 11, 0, [a_view], [.Mut])
+    cf_push_read(mut root, 12, loc, ty, .Value, false)
+    cf_push_read(mut root, 13, loc, ty, .Mut, false)
+    cf_push_read(mut root, 14, loc, ty, .Move, true)
+    let cid: stelc.ClosureId = stelc.Ordinal.of(0)
+    push_spanned_op(mut root, 15, .Closure { dst: t0, closure: cid, captures: [u_mut] })
+    push_spanned_op(mut root, 16, .SpliceMut { site: u_view })
+    let tp_whole = stelc.push_id(
+        mut root.places,
+        stelc.cfg.Place { root: .Temp { temp: t0 }, steps: [], ty, path: pth, up: .None },
+    )
+    let tp_field = stelc.push_id(
+        mut root.places,
+        stelc.cfg.Place {
+            root: .Temp { temp: t0 }, steps: [.Field { index: 0 }], ty, path: pth, up: .None,
+        },
+    )
+    let u_tmv = stelc.push_id(
+        mut root.uses, stelc.cfg.UseSite { place: tp_whole, how: .Move, op: op0 },
+    )
+    let u_tmut = stelc.push_id(
+        mut root.uses, stelc.cfg.UseSite { place: tp_whole, how: .Mut, op: op0 },
+    )
+    let u_tfmv = stelc.push_id(
+        mut root.uses, stelc.cfg.UseSite { place: tp_field, how: .Move, op: op0 },
+    )
+    let u_oob = stelc.push_id(
+        mut root.uses, stelc.cfg.UseSite { place: stelc.Ordinal.of(99), how: .Move, op: op0 },
+    )
+    push_spanned_op(mut root, 21, .Read { dst: t0, site: u_tmv })
+    push_spanned_op(mut root, 22, .Read { dst: t0, site: u_tmv })
+    cf_push_call(mut root, 22, 0, [a_view], [.View])
+    push_spanned_op(mut root, 23, .Read { dst: t0, site: u_tfmv })
+    cf_push_call(mut root, 23, 0, [a_view], [.View])
+    push_spanned_op(mut root, 24, .Read { dst: t0, site: u_tmut })
+    cf_push_call(mut root, 24, 0, [a_view], [.View])
+    cf_push_read(mut root, 25, loc, ty, .Move, false)
+    push_spanned_op(mut root, 26, .Read { dst: t0, site: u_oob })
+    push_spanned_op(mut root, 27, .Bind { local: loc, site: u_tmv })
+
+    let op_cfg = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    let to = stelc.push_id(mut op_cfg.temps, stelc.TY_ZERO)
+    cf_push_call(mut op_cfg, 17, 0, [.Temp { temp: to }], [.View])
+
+    let step_cfg = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    let ts = stelc.push_id(mut step_cfg.temps, stelc.TY_ZERO)
+    cf_push_call(mut step_cfg, 18, 0, [.Temp { temp: ts }], [.View])
+    let _ = stelc.push_id(mut step_cfg.ops, .SpliceMut { site: stelc.Ordinal.of(99) })
+
+    let deep = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    let td = stelc.push_id(mut deep.temps, stelc.TY_ZERO)
+    cf_push_call(mut deep, 19, 0, [.Temp { temp: td }], [.View])
+    let chain = move deep
+    for i in 0..MAX_LINT_DEPTH {
+        let wrap = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+        if i == 0 {
+            let tw = stelc.push_id(mut wrap.temps, stelc.TY_ZERO)
+            cf_push_call(mut wrap, 20, 0, [.Temp { temp: tw }], [.View])
+        }
+        let cl = stelc.cfg.CfgClosure {
+            params: [], captures: [], ret: stelc.TY_ZERO, body: move chain,
+        }
+        let _ = stelc.push_id(mut wrap.closures, move cl)
+        chain = move wrap
+    }
+
+    let sub = snippet_draft_subject("namespace demo;\nfn dummy() {}\n", 0)?
+    let checked = stelc.Checked {
+        def: sub.def,
+        cfg: root,
+        ops: [op_cfg, chain],
+        closing: [],
+        step_cfg: .Some(step_cfg),
+    }
+    let got = lint_cfg_call_recv_read(checked)
+    for sp in [1u32, 6, 8, 10, 17, 18, 20, 22] {
+        assert got.get_cloned(sp) is .Some(true)
+    }
+    for sp in [3u32, 4, 5, 7, 9, 11, 13, 14, 15, 16, 23, 24, 25, 26, 27] {
+        assert got.get_cloned(sp) is .Some(false)
+    }
+    for sp in [2u32, 12, 19, 21] {
+        assert got.get_cloned(sp) is .None
+    }
+}

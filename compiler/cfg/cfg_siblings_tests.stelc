@@ -1,0 +1,78 @@
+namespace stelc.cfg
+
+/// `struct Pair<T> { a: i64, b: T }` at slot 0, and a graph whose local 0 is a `Pair<bool>`
+/// projected at `.a` only (types: 0 bool, 1 Pair<bool>; i64 not yet in the table).
+priv fn sib_fixture() -> (Cfg, stelc.Sigs, PlaceIndex, PlaceId) {
+    let fields: Vec<stelc.SigField> = [stelc.SigField { name: "a", ty: stelc.Ordinal.of(0), has_default: false, private: false }, stelc.SigField { name: "b", ty: stelc.Ordinal.of(1), has_default: false, private: false }]
+    let pair = stelc.Sig { hash: stelc.zero_hash(), generics: [], types: stelc.Types { nodes: [stelc.TyNode.Int { signed: true, bits: 64 }, stelc.TyNode.Param { index: 0 }] }, node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 5, b: 5 }, fields, ownership: stelc.DeclOwnership.Affine }, values: [] }
+    let env = stelc.Sigs { slot: [0], defs: [stelc.zero_hash()], sigs: [pair], edges: [[]] }
+    let g = Cfg { types: stelc.Types { nodes: [stelc.TyNode.Bool, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(0)] }] }, entry: stelc.Ordinal.of(0) }
+    stelc.Column.append(mut g.locals, CfgLocal { ty: stelc.Ordinal.of(1), binder: stelc.Binder.Move })
+    let ix = PlaceIndex.of(g)
+    let whole = ix.root(mut g, Root.Local { local: stelc.Ordinal.of(0) }, stelc.Ordinal.of(1))
+    (g, env, ix, whole)
+}
+
+test "CP3-5: an unaccessed struct sibling a projection leaves behind has its field's own type, not the struct's" {
+    let (g, env, ix, whole) = sib_fixture()
+    g.types.nodes.push(stelc.TyNode.Int { signed: true, bits: 64 })
+    let a = ix.step(mut g, whole, Step.Field { index: 0 }, stelc.Ordinal.of(2))
+    g.intern_siblings(mut ix, env)
+    // The sibling is interned now, so asking for it again (with any type) returns it as interned.
+    let b = ix.step(mut g, whole, Step.Field { index: 1 }, stelc.Ordinal.of(1))
+    assert g.place(b).ty == stelc.Ordinal.of(0)
+    assert g.place(a).ty == stelc.Ordinal.of(2)
+}
+
+test "CP3-5: a sibling's field type the graph lacks is interned once, as the checker would name it" {
+    let (g, env, ix, whole) = sib_fixture()
+    let _ = ix.step(mut g, whole, Step.Field { index: 1 }, stelc.Ordinal.of(0))
+    g.intern_siblings(mut ix, env)
+    let a = ix.step(mut g, whole, Step.Field { index: 0 }, stelc.Ordinal.of(1))
+    let t = g.place(a).ty
+    assert g.types.nodes[stelc.Ordinal.index(t)] == stelc.TyNode.Int { signed: true, bits: 64 }
+    assert g.types.nodes.len() == 3
+}
+
+test "cfg_intern_ty_into matches IR TypeInterner across linear-to-hash threshold with pre-existing duplicates" {
+    let nodes: Vec<stelc.TyNode> = [stelc.TyNode.Bool, stelc.TyNode.Str, stelc.TyNode.Bool]
+    for i in 0..48 { nodes.push(stelc.TyNode.Param { index: i.to_u32() }) }
+    let t_cfg = stelc.Types { nodes: nodes.clone() }
+    let t_ir = stelc.Types { nodes }
+    let tx = CfgTyIndex {}
+    let ix = stelc.TypeInterner.new()
+    // Pre-existing duplicate returns index 0 (first-wins) in both.
+    assert stelc.Ordinal.index(cfg_intern_ty_into(mut t_cfg, mut tx, stelc.TyNode.Bool)) == 0
+    assert stelc.Ordinal.index(ix.intern(mut t_ir, stelc.TyNode.Bool)) == 0
+    // New distinct shapes including forwarded vs plain Named, Fn, Closure, Tuple, and Slice.
+    for i in 0..40 {
+        let k = i.to_u32()
+        let n1 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0], forwarded: (i % 2) == 1 }, args: [stelc.Ordinal.of(i % 20)] }
+        let n2 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0], forwarded: (i % 2) == 1 }, args: [stelc.Ordinal.of(i % 20)] }
+        assert cfg_intern_ty_into(mut t_cfg, mut tx, move n1) == ix.intern(mut t_ir, move n2)
+        let f1 = stelc.TyNode.Closure { params: [stelc.SigParam { binder: stelc.Binder.Mut, ty: stelc.Ordinal.of(i % 10) }], ret: stelc.Ordinal.of(0), forwards_fails: (k % 2) == 1 }
+        let f2 = stelc.TyNode.Closure { params: [stelc.SigParam { binder: stelc.Binder.Mut, ty: stelc.Ordinal.of(i % 10) }], ret: stelc.Ordinal.of(0), forwards_fails: (k % 2) == 1 }
+        assert cfg_intern_ty_into(mut t_cfg, mut tx, move f1) == ix.intern(mut t_ir, move f2)
+    }
+    let len_after = t_cfg.nodes.len()
+    assert len_after == t_ir.nodes.len()
+    // Re-interning the last pre-existing Param reuses its original id without growing the arena.
+    assert stelc.Ordinal.index(cfg_intern_ty_into(mut t_cfg, mut tx, stelc.TyNode.Param { index: 47 })) == 50
+    assert t_cfg.nodes.len() == len_after
+    // Distinct forwarded flags never alias.
+    let plain = cfg_intern_ty_into(mut t_cfg, mut tx, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [9], forwarded: false }, args: [] })
+    let fwd = cfg_intern_ty_into(mut t_cfg, mut tx, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [9], forwarded: true }, args: [] })
+    assert plain != fwd
+}
+
+test "Cfg.intern_siblings reuses and appends sibling field types past linear threshold" {
+    let (g, env, ix, whole) = sib_fixture()
+    for i in 0..40 { g.types.nodes.push(stelc.TyNode.Param { index: i.to_u32() }) }
+    assert g.types.nodes.len() == 42
+    let _ = ix.step(mut g, whole, Step.Field { index: 1 }, stelc.Ordinal.of(0))
+    g.intern_siblings(mut ix, env)
+    let a = ix.step(mut g, whole, Step.Field { index: 0 }, stelc.Ordinal.of(1))
+    assert stelc.Ordinal.index(g.place(a).ty) == 42
+    assert g.types.nodes[42] == stelc.TyNode.Int { signed: true, bits: 64 }
+    assert g.types.nodes.len() == 43
+}

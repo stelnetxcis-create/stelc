@@ -1,0 +1,13 @@
+namespace stelc.print;
+
+/// `stelc.eval.RulePrinter` through the one printer.
+@derive(Copy)
+pub struct PrintedRule {}
+
+impl stelc.eval.RulePrinter for PrintedRule {
+    fn rule_source(d: stelc.Def, pres: stelc.Presentation, e: std.meta.Expr) -> Option<str> {
+        let o = Out { text: "", indent: 0, spans: Vec.filled(d.exprs.len(), stelc.TextSpan { lo: 0, hi: 0 }) }
+        try { print_expr(d, pres, e, mut o)? } catch { stelc.Unsupported { .. } => return Option<str>.None }
+        Option<str>.Some(o.text)
+    }
+}

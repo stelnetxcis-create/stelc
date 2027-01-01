@@ -1,0 +1,61 @@
+namespace stelc.check;
+
+/// A service op failing two errors (canonical order Gone then Fault: hash 1 before hash 2), with
+/// a layer over it whose written row each test chooses. The layer's slots: 0 the service,
+/// 1 Gone, 2 Fault, 3 Other (an error the service op does not fail). The service sig's own row
+/// is spelled in its slots, as resolve writes it, and reaches Gone and Fault through its row's
+/// edges, so the layer's check rebases them (op_header_layer).
+pub fn layer_row_case(written: Vec<std.meta.Def>) -> (stelc.Def, stelc.Sigs) {
+    let svc = stelc.Hash { a: 10, b: 0, c: 0, d: 0 }
+    let gone = stelc.Hash { a: 1, b: 0, c: 0, d: 0 }
+    let fault = stelc.Hash { a: 2, b: 0, c: 0, d: 0 }
+    let other = stelc.Hash { a: 3, b: 0, c: 0, d: 0 }
+    let func = stelc.DefFn { type_params: [], budget: Option.None, todo: Option.None, params: [], ret: std.meta.Ty { id: 0 }, from_clause: std.meta.FromClause { rows: [] }, errors: written.clone(), services: [], pre: [], post: [], body: std.meta.Expr { id: 0 }, overflow: std.meta.OverflowMode.Default, always_inline: false }
+    let kind = stelc.DefKind.Layer { targets: [std.meta.Def { id: 0 }], self_type: Option.None, params: [], steps: [], services: [], ops: [stelc.DefOp { name: "find", func }] }
+    let d = stelc.Def { stem: svc, iface_stem: svc, kind, group: Option.None, slots: [stelc.Slot { target: svc, iface: true, body: false, calls: false }, stelc.Slot { target: gone, iface: true, body: false, calls: false }, stelc.Slot { target: fault, iface: true, body: false, calls: false }, stelc.Slot { target: other, iface: true, body: false, calls: false }], refs: [stelc.DefRef.External { slot: 0 }, stelc.DefRef.External { slot: 1 }, stelc.DefRef.External { slot: 2 }, stelc.DefRef.External { slot: 3 }], types: [std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 }], exprs: [std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 7 } }], pats: [] }
+    let op = stelc.SigOp { name: "find", params: [], ret: stelc.Ordinal.of(0), fails: [stelc.SlotPath { slots: [0] }, stelc.SlotPath { slots: [1] }], symbol: Option.None }
+    let sigs = stelc.Sigs { slot: [0, 1, 2, 3], defs: [svc, gone, fault, other], sigs: [
+        stelc.Sig { hash: svc, generics: [], types: stelc.Types { nodes: [stelc.TyNode.Int { signed: false, bits: 64 }] }, node: stelc.SigNode.Service { origin: stelc.NominalOrigin { a: 1, b: 2 }, foreign: false, ops: [op] } },
+        stelc.Sig { hash: gone, generics: [], types: stelc.Types { nodes: [] }, node: stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 3, b: 4 }, variants: [], ownership: stelc.DeclOwnership.Affine } },
+        stelc.Sig { hash: fault, generics: [], types: stelc.Types { nodes: [] }, node: stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 5, b: 6 }, variants: [], ownership: stelc.DeclOwnership.Affine } },
+        stelc.Sig { hash: other, generics: [], types: stelc.Types { nodes: [] }, node: stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 7, b: 8 }, variants: [], ownership: stelc.DeclOwnership.Affine } }
+    ], edges: [[Option<u32>.Some(1), Option<u32>.Some(2)], [], [], []] }
+    (d, sigs)
+}
+
+/// The layer op's stored row: the service's whole row, rebased to the layer's direct slots, in
+/// the service's canonical order — the ABI every provider of the service shares.
+test "a layer op may omit every error its service op fails" {
+    let (d, deps) = layer_row_case([])
+    let checked = check(stelc.Draft { def: d, open: [] }, deps)?
+    assert checked.ops.len() == 1
+    assert checked.ops[0].header.fails.len() == 2
+    assert checked.ops[0].header.fails[0].slots.eq([1u16]) && checked.ops[0].header.fails[1].slots.eq([2u16])
+}
+
+/// The written row names one of two errors; the stored row is still the whole service row.
+test "a layer op may name one error of its service op's row" {
+    let (d, deps) = layer_row_case([std.meta.Def { id: 2 }])
+    let checked = check(stelc.Draft { def: d, open: [] }, deps)?
+    assert checked.ops.len() == 1
+    assert checked.ops[0].header.fails.len() == 2
+    assert checked.ops[0].header.fails[0].slots.eq([1u16]) && checked.ops[0].header.fails[1].slots.eq([2u16])
+}
+
+/// The whole row named was accepted before the narrowing rule; it stays accepted after.
+test "a layer op naming the whole service row is still accepted" {
+    let (d, deps) = layer_row_case([std.meta.Def { id: 1 }, std.meta.Def { id: 2 }])
+    let checked = check(stelc.Draft { def: d, open: [] }, deps)?
+    assert checked.ops.len() == 1
+    assert checked.ops[0].header.fails.len() == 2
+}
+
+/// The subset must be a subset: an error the service op does not fail refuses, naming the op.
+test "a layer op naming an error its service op does not fail is refused" {
+    let (d, deps) = layer_row_case([std.meta.Def { id: 3 }])
+    let refused: bool = try { check(stelc.Draft { def: d, open: [] }, deps)?; false } catch {
+        stelc.Rejected { diags } => diags.len() == 1 && diags[0].code is stelc.Code.TypeMismatch && diags[0].args.len() == 1 && diags[0].args[0].clone() is stelc.DiagArg.Word { text } && text == "find"
+        _ => ?
+    }
+    assert refused
+}

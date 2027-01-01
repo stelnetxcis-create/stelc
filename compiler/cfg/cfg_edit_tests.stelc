@@ -1,0 +1,29 @@
+namespace stelc.cfg
+
+test "cfg_import_ty imports every leaf TyNode verbatim and rejects Infer and out-of-range ids" {
+    let leaves: Vec<stelc.TyNode> = [
+        stelc.TyNode.Unit,
+        stelc.TyNode.Never,
+        stelc.TyNode.Bool,
+        stelc.TyNode.Int { signed: true, bits: 32u8 },
+        stelc.TyNode.Float { bits: 64u8 },
+        stelc.TyNode.Str,
+    ]
+    let src_nodes = leaves.clone()
+    src_nodes.push(stelc.TyNode.Infer { var: stelc.UVarId.of(0) })
+    let src = stelc.Types { nodes: src_nodes }
+    let g = Cfg { entry: stelc.Ordinal.of(0u64) }
+    let tx = CfgTyIndex {}
+    let env = stelc.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    for i in 0..leaves.len() {
+        let imported = cfg_import_ty(mut g, mut tx, env, src, stelc.Ordinal.of(i), 0u16, [], 0u32)
+        assert match imported {
+            Option.Some(id) => g.types.nodes[stelc.Ordinal.index(id)] == leaves[i]
+            Option.None => false
+        }
+    }
+    assert g.types.nodes.len() == leaves.len()
+    assert cfg_import_ty(mut g, mut tx, env, src, stelc.Ordinal.of(leaves.len()), 0u16, [], 0u32) is Option.None
+    assert cfg_import_ty(mut g, mut tx, env, src, stelc.Ordinal.of(99u64), 0u16, [], 0u32) is Option.None
+    assert g.types.nodes.len() == leaves.len()
+}

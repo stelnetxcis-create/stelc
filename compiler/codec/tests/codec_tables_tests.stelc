@@ -1,0 +1,292 @@
+namespace stelc.codec
+
+priv fn bundle_key_malformed_at(d: stelc.Def, item: std.meta.ProvideItem) -> Option<u64> {
+    try { let _ = bundle_key(d, item)?; .None }
+        catch { Malformed { at } => .Some(at), Unsupported { .. } => .None }
+}
+
+test "trait deriver bytes stay outside the interface and deriver references are body only" {
+    let bytes = proof_hex("081316210204acd81652bd6729bd0cd6cd00000000010000000700000064656661756c7400000000040100000000000000000100c0d7c6b7490bdc93d86c42cb7427cb195a33b1cdb90ccd1e80cbac0b023042c10000000000")?
+    let d = decode(bytes.view_of())?
+    assert encode(d)? == bytes
+    assert proof_hash_is(stelc.hash_to_bytes(d.stem), "1997b1441e6ed9b41084ee8080e40c1e525eb30a2aaf388acf1cf15e218ad3bd")
+    assert proof_hash_is(stelc.hash_to_bytes(d.iface_stem), "a7ae2e7cbdb82cbd13f23e49349ad35aa9f5ca1a57d1cf4b44f1f99b23284a07")
+    assert d.slots.len() == 1 && d.slots[0].body && !d.slots[0].iface
+}
+
+test "layer member bodies round trip without entering the interface stem" {
+    let bytes = proof_hex("060074c182ec5136d5fa657afe08d5354eabe3ddadea699a464ca23582564c42b14b000000000000000000000000000100000005000000736c65657000000000000000000001000000000203000000000000000000000000000000000000000000")?
+    let d = decode(bytes.view_of())?
+    assert encode(d)? == bytes
+    assert proof_hash_is(stelc.hash_to_bytes(d.stem), "fd1cbb61a3ccfcce9fbeebcb1f7740332c1d7ed8347fdee5e0acfef0bb2d2936")
+    assert proof_hash_is(stelc.hash_to_bytes(d.iface_stem), "ebf52c8efedb031bb84a64a46a6dac800fdaf1e07cb25d74df7200daae5dba7e")
+}
+
+/// A layer answering several services writes LAYER_MULTI_TARGET then a sorted target
+/// set; one service keeps its bare ref, so every stored single-service layer keeps its bytes
+/// and hash (the round trip above proves the bare form is untouched).
+test "a layer answering several services writes the multi-target mark and round trips" {
+    let bytes = proof_hex("060074c182ec5136d5fa657afe08d5354eabe3ddadea699a464ca23582564c42b14b000000000000000000000000000100000005000000736c65657000000000000000000001000000000203000000000000000000000000000000000000000000")?
+    let d = decode(bytes.view_of())?
+    assert encode(d)? == bytes
+    d.slots.push(stelc.Slot { target: stelc.Hash { a: 4242, b: 0, c: 0, d: 0 }, iface: true, body: false, calls: false })
+    d.refs.push(stelc.DefRef.External { slot: 1 })
+    let stelc.DefKind.Layer { targets, self_type, params, steps, services, ops, .. } = d.kind else { fail Malformed { at: 0 } }
+    d.kind = stelc.DefKind.Layer { targets: [targets[0], std.meta.Def { id: 1 }], self_type, params: params.clone(), steps: steps.clone(), services: services.clone(), ops: ops.clone() }
+    let multi = encode(d)?
+    assert multi.len() == bytes.len() + 41
+    assert multi[1] == 0xfd && multi[2] == 0xff && multi[3] == 0xff && multi[4] == 0xff
+    let back = decode(multi.view_of())?
+    assert encode(back)? == multi
+    let assert stelc.DefKind.Layer { targets: got, .. } = back.kind
+    assert got.len() == 2
+    let assert stelc.DefRef.External { slot: a } = back.refs[got[0].id]
+    let assert stelc.DefRef.External { slot: b } = back.refs[got[1].id]
+    assert (a == 0 && b == 1) || (a == 1 && b == 0)
+    let dup = decode(bytes.view_of())?
+    let stelc.DefKind.Layer { targets, self_type, params, steps, services, ops, .. } = dup.kind else { fail Malformed { at: 0 } }
+    dup.kind = stelc.DefKind.Layer { targets: [targets[0], targets[0]], self_type, params: params.clone(), steps: steps.clone(), services: services.clone(), ops: ops.clone() }
+    assert proof_encode_malformed(dup)
+}
+
+/// Fail-first: `service Fs default SystemFs` beside `layer SystemFs: Fs` must not tie the two
+/// interface stems together. The default layer is a body-only ref read after the interface (like
+/// a trait's deriver), so the service's iface stem never depends on the layer that answers it and
+/// no iface SCC forms. The slot flags below are the edge the SCC walks.
+test "a service default layer stays body-only, so service and layer form no iface SCC" {
+    let a = stelc.resolve.spec_resolve("namespace t; service Fs default SystemFs { fn read() -> u64; }", stelc.resolve.spec_names(["t.SystemFs"]))?.def
+    let b = stelc.resolve.spec_resolve("namespace t; service Fs default OtherFs { fn read() -> u64; }", stelc.resolve.spec_names(["t.OtherFs"]))?.def
+    let da = roundtrip_def(a)?
+    let db = roundtrip_def(b)?
+    // The interface stem is identical whichever layer the body names.
+    assert da.iface_stem.eq(db.iface_stem)
+    for d: stelc.Def in [da, db] {
+        let assert stelc.DefKind.Service { default_layer: .Some(value), .. } = d.kind
+        let assert stelc.DefRef.External { slot } = d.refs[value.id]
+        let idx = slot.to_u64()
+        assert idx < d.slots.len() && d.slots[idx].body && !d.slots[idx].iface
+    }
+    // The layer that answers the service still holds the service in its interface.
+    let layer = stelc.resolve.spec_resolve("namespace t; layer SystemFs: Fs { fn read() -> u64 { 0u64 } }", stelc.resolve.spec_names(["t.Fs"]))?.def
+    let ld = roundtrip_def(layer)?
+    assert ld.slots[0].iface && !ld.slots[0].body
+}
+
+test "codec layer: LAYER_MULTI_TARGET with 0 or 1 targets is rejected" {
+    let single = proof_hex("060074c182ec5136d5fa657afe08d5354eabe3ddadea699a464ca23582564c42b14b000000000000000000000000000100000005000000736c65657000000000000000000001000000000203000000000000000000000000000000000000000000")?
+    // Replace bare ref (bytes 1..34) with LAYER_MULTI_TARGET (0xfffffffd) + count 0, then count 1 + same ref.
+    for (count, tail_from) in [(0u8, 34u64), (1u8, 1u64)] {
+        let bad: Vec<u8> = [6u8, 0xfdu8, 0xffu8, 0xffu8, 0xffu8, count, 0u8, 0u8, 0u8]
+        bad.push_bytes(single.view_of()[tail_from..single.len()])
+        std.test.assert_msg(proof_decode_malformed(bad), "count=$count")
+    }
+}
+
+/// `bundle_key` and `read_layer_name` agree that bundle entries name bare definitions with no
+/// type arguments; `encode` must never emit `EXPR_TAG_DEF_TYPED` that `read_layer_name` rejects.
+test "bundle_key and read_layer_name agree on empty vs non-empty Def type_args" {
+    let d = empty_def()
+    d.slots = [
+        stelc.Slot { target: stelc.Hash { a: 1, b: 0, c: 0, d: 0 }, iface: true, body: false, calls: false },
+        stelc.Slot { target: stelc.Hash { a: 2, b: 0, c: 0, d: 0 }, iface: true, body: false, calls: false },
+    ]
+    d.refs = [stelc.DefRef.External { slot: 0 }, stelc.DefRef.External { slot: 1 }]
+    d.types = [std.meta.TyNode.Unit]
+    d.exprs = [
+        std.meta.ExprNode.Def { target: std.meta.Def { id: 0 }, type_args: [] },
+        std.meta.ExprNode.Def { target: std.meta.Def { id: 0 }, type_args: [std.meta.Ty { id: 0 }] },
+    ]
+    let bare_wiring = std.meta.ProvideItem.Wiring { item: std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 0 } } }
+    let bare_service = std.meta.ProvideItem.Service { service: std.meta.Def { id: 1 }, layer: std.meta.Expr { id: 0 } }
+    let typed_wiring = std.meta.ProvideItem.Wiring { item: std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 1 } } }
+    let typed_service = std.meta.ProvideItem.Service { service: std.meta.Def { id: 1 }, layer: std.meta.Expr { id: 1 } }
+
+    let kw = bundle_key(d, bare_wiring)?
+    let ks = bundle_key(d, bare_service)?
+    assert kw.len() == 34 && kw[0] == 0
+    assert ks.len() == 34 && ks[0] == 1
+
+    let ok_bundle = d.clone()
+    ok_bundle.kind = stelc.DefKind.Bundle { items: [bare_service, bare_wiring] }
+    let _ = roundtrip_def(ok_bundle)?
+
+    for (label, item) in [("wiring", typed_wiring), ("service", typed_service)] {
+        std.test.assert_msg(bundle_key_malformed_at(d, item) == .Some(1), "$label bundle_key")
+        let bad = d.clone()
+        bad.kind = stelc.DefKind.Bundle { items: [item] }
+        std.test.assert_msg(member_encode_fails_at(bad, 1), "$label encode")
+    }
+
+    let bare_wire: Vec<u8> = []
+    put_expr(d, std.meta.Expr { id: 0 }, mut bare_wire)?
+    let rd_ok = empty_def()
+    let r_ok = Reader {}
+    let e_ok = read_layer_name(bare_wire.view_of(), mut r_ok, mut rd_ok)?
+    assert r_ok.at == bare_wire.len() && rd_ok.exprs[e_ok.id] is std.meta.ExprNode.Def
+
+    let typed_wire: Vec<u8> = []
+    put_expr(d, std.meta.Expr { id: 1 }, mut typed_wire)?
+    let rd_t = empty_def()
+    let r_t = Reader {}
+    assert try { let _ = read_layer_name(typed_wire.view_of(), mut r_t, mut rd_t)?; false } catch { Malformed { at } => at == 0, Unsupported { .. } => false }
+
+    let empty_typed_wire: Vec<u8> = [EXPR_TAG_DEF_TYPED, DEF_REF_TAG_EXTERNAL]
+    put_hash(mut empty_typed_wire, stelc.Hash { a: 1, b: 0, c: 0, d: 0 })
+    put_le(mut empty_typed_wire, 0, 4)
+    let rd_et = empty_def()
+    let r_et = Reader {}
+    assert try { let _ = read_layer_name(empty_typed_wire.view_of(), mut r_et, mut rd_et)?; false } catch { Malformed { at } => at == 0, Unsupported { .. } => false }
+}
+
+test "bundle_key and Bundle encode reject SelfRef and invalid refs in wiring, service, and layer" {
+    let d = empty_def()
+    d.slots = [stelc.Slot { target: stelc.Hash { a: 1, b: 0, c: 0, d: 0 }, iface: true, body: false, calls: false }]
+    d.refs = [stelc.DefRef.External { slot: 0 }, stelc.DefRef.SelfRef, stelc.DefRef.External { slot: 9 }]
+    d.exprs = [
+        std.meta.ExprNode.Def { target: std.meta.Def { id: 0 }, type_args: [] },
+        std.meta.ExprNode.Def { target: std.meta.Def { id: 1 }, type_args: [] },
+        std.meta.ExprNode.Def { target: std.meta.Def { id: 2 }, type_args: [] },
+    ]
+    let self_wiring = std.meta.ProvideItem.Wiring { item: std.meta.CallArg { convention: std.meta.Convention.Read, value: std.meta.Expr { id: 1 } } }
+    let self_svc = std.meta.ProvideItem.Service { service: std.meta.Def { id: 1 }, layer: std.meta.Expr { id: 0 } }
+    let self_layer = std.meta.ProvideItem.Service { service: std.meta.Def { id: 0 }, layer: std.meta.Expr { id: 1 } }
+    let bad_slot_layer = std.meta.ProvideItem.Service { service: std.meta.Def { id: 0 }, layer: std.meta.Expr { id: 2 } }
+    let ok_svc = std.meta.ProvideItem.Service { service: std.meta.Def { id: 0 }, layer: std.meta.Expr { id: 0 } }
+    assert bundle_key(d, ok_svc)?.len() == 34
+    for bad in [self_wiring, self_svc, self_layer, bad_slot_layer] {
+        assert bundle_key_malformed_at(d, bad) is .Some
+    }
+    assert bundle_key_malformed_at(d, self_layer) == .Some(1)
+    let b = d.clone()
+    b.kind = stelc.DefKind.Bundle { items: [self_layer] }
+    assert proof_encode_malformed(b)
+    let b_ok = d.clone()
+    b_ok.kind = stelc.DefKind.Bundle { items: [ok_svc] }
+    let _ = roundtrip_def(b_ok)?
+}
+
+test "service header attrs round-trip in interface, preserve empty bytes, and reject empty/duplicate marker" {
+    let names = stelc.resolve.spec_names(["t.Api", "t.hook", "t.DefLayer", "t.Todos"])
+    let plain_a = stelc.resolve.spec_resolve("namespace t; pub service Plain { fn ping() -> u64; }", names)?.def
+    // Empty attrs omit SERVICE_ATTRS; appending SERVICE_ATTRS + count 0 must fail Malformed.
+    let bad_empty = encode(plain_a)?
+    put_le(mut bad_empty, SERVICE_ATTRS, 4)
+    put_le(mut bad_empty, 0, 4)
+    assert proof_decode_malformed(bad_empty)
+
+    let s1 = stelc.resolve.spec_resolve("namespace t; @Api(base: \"/v1\", version: 2, on_err: hook) pub shareable service Todos default DefLayer { fn get(id: u64) -> u64; fn ping() -> u64 { 1u64 } }", names)?.def
+    let s2 = stelc.resolve.spec_resolve("namespace t; @Api(base: \"/v2\", version: 2, on_err: hook) pub shareable service Todos default DefLayer { fn get(id: u64) -> u64; fn ping() -> u64 { 1u64 } }", names)?.def
+    let d1 = roundtrip_def(s1)?
+    let d2 = roundtrip_def(s2)?
+    // Header attrs live in the interface zone, so changing `base` changes `iface_stem`.
+    assert !d1.iface_stem.eq(d2.iface_stem)
+    let assert stelc.DefKind.Service { attrs, shareable, default_layer, defaults, .. } = d1.kind
+    assert shareable && default_layer is Option.Some && defaults is Option.Some
+    assert attrs.len() == 1 && attrs[0].args.len() == 3
+    assert attrs[0].args[0].key == "base" && attrs[0].args[1].key == "version" && attrs[0].args[2].key == "on_err"
+    let assert stelc.DefRef.External { slot: owner_slot } = d1.refs[attrs[0].owner.id]
+    let assert std.meta.AttrValue.Fn { def: fn_def } = attrs[0].args[2].value
+    let assert stelc.DefRef.External { slot: fn_slot } = d1.refs[fn_def.id]
+    assert d1.slots[owner_slot.to_u64()].iface && !d1.slots[owner_slot.to_u64()].body
+    assert d1.slots[fn_slot.to_u64()].iface && !d1.slots[fn_slot.to_u64()].body
+
+    // Duplicate attribute owner on service header fails Malformed on encode.
+    let dup = d1.clone()
+    let stelc.DefKind.Service { origin, ops, shareable: sh, default_layer: dl, defaults: df, attrs: xs } = dup.kind else { assert false; return }
+    dup.kind = stelc.DefKind.Service { origin, ops: ops.clone(), shareable: sh, default_layer: dl, defaults: df.clone(), attrs: [xs[0].clone(), xs[0].clone()] }
+    assert proof_encode_malformed(dup)
+}
+
+test "@sealed round-trips on struct, service, and trait in iface_stem and rejects invalid encodings" {
+    let names = stelc.resolve.spec_names(["t.Api", "t.DefLayer", "t.S"])
+    // Struct: plain vs @sealed (affine, copy, linear, aligned).
+    let st_plain = stelc.resolve.spec_resolve("namespace t; pub struct S { pub x: u64 }", names)?.def
+    let st_seal = stelc.resolve.spec_resolve("namespace t; @sealed pub struct S { pub x: u64 }", names)?.def
+    let st_plain_b = encode(st_plain)?
+    let st_seal_b = encode(st_seal)?
+    // Tag (1) + origin (16) + type_params count (4) = byte 21 is ownership.
+    assert st_plain_b.len() == st_seal_b.len()
+    assert st_plain_b[21] == 0u8 && st_seal_b[21] == 128u8
+    let st_dp = roundtrip_def(st_plain)?
+    let st_ds = roundtrip_def(st_seal)?
+    assert !st_dp.iface_stem.eq(st_ds.iface_stem)
+    assert st_dp.kind is stelc.DefKind.Struct { sealed: false, .. }
+    assert st_ds.kind is stelc.DefKind.Struct { sealed: true, .. }
+
+    let st_copy = roundtrip_def(stelc.resolve.spec_resolve("namespace t; @derive(Copy) @sealed @align(16) pub struct C { pub x: u64 }", names)?.def)?
+    assert st_copy.kind is stelc.DefKind.Struct { ownership: .Copy, align: 16, sealed: true, .. }
+    let st_lin = roundtrip_def(stelc.resolve.spec_resolve("namespace t; @sealed pub linear struct L {}", names)?.def)?
+    assert st_lin.kind is stelc.DefKind.Struct { ownership: .Linear, sealed: true, .. }
+
+    // Invalid ownership bytes (131 = sealed | 3, 4 = reserved bit) and sealed bit on enum.
+    let bad_own1 = st_plain_b.clone(); bad_own1[21] = 131u8
+    assert proof_decode_malformed(bad_own1)
+    let bad_own2 = st_plain_b.clone(); bad_own2[21] = 4u8
+    assert proof_decode_malformed(bad_own2)
+    let en = stelc.resolve.spec_resolve("namespace t; pub enum E { A, B }", names)?.def
+    let bad_en = encode(en)?
+    assert bad_en[21] == 0u8
+    bad_en[21] = 128u8
+    assert proof_decode_malformed(bad_en)
+
+    // Service: plain vs @sealed (and shareable + sealed + attrs + default).
+    let sv_plain = stelc.resolve.spec_resolve("namespace t; pub service S { fn ping() -> u64; }", names)?.def
+    let sv_seal = stelc.resolve.spec_resolve("namespace t; @sealed pub service S { fn ping() -> u64; }", names)?.def
+    let sv_plain_b = encode(sv_plain)?
+    let sv_seal_b = encode(sv_seal)?
+    assert read_le_at(sv_plain_b.view_of(), 17, 4)? != SERVICE_SEALED
+    assert read_le_at(sv_seal_b.view_of(), 17, 4)? == SERVICE_SEALED
+    let sv_dp = roundtrip_def(sv_plain)?
+    let sv_ds = roundtrip_def(sv_seal)?
+    assert !sv_dp.iface_stem.eq(sv_ds.iface_stem)
+    assert sv_dp.kind is stelc.DefKind.Service { sealed: false, .. }
+    assert sv_ds.kind is stelc.DefKind.Service { sealed: true, .. }
+
+    let sv_sh = roundtrip_def(stelc.resolve.spec_resolve("namespace t; @sealed @Api pub shareable service S default DefLayer { fn ping() -> u64 { 1u64 } }", names)?.def)?
+    assert sv_sh.kind is stelc.DefKind.Service { shareable: true, sealed: true, default_layer: .Some, defaults: .Some, .. }
+
+    // Duplicate SERVICE_SEALED and out-of-order SERVICE_SEALED before SERVICE_SHAREABLE.
+    let dup_sv: Vec<u8> = [sv_seal_b[i] for i in 0..17]
+    put_le(mut dup_sv, SERVICE_SEALED, 4)
+    for i in 17..sv_seal_b.len() { dup_sv.push(sv_seal_b[i]) }
+    assert proof_decode_malformed(dup_sv)
+
+    let ooo_sv: Vec<u8> = [sv_plain_b[i] for i in 0..17]
+    put_le(mut ooo_sv, SERVICE_SEALED, 4)
+    put_le(mut ooo_sv, SERVICE_SHAREABLE, 4)
+    for i in 17..sv_plain_b.len() { ooo_sv.push(sv_plain_b[i]) }
+    assert proof_decode_malformed(ooo_sv)
+
+    // Foreign (extern) service rejects SERVICE_SEALED on both encode and decode.
+    let ext = stelc.resolve.spec_resolve("namespace t; pub extern service Ext { fn c_ping() -> u64 = \"c_ping\"; }", names)?.def
+    let ext_b = encode(ext)?
+    let bad_ext_b: Vec<u8> = [ext_b[i] for i in 0..17]
+    put_le(mut bad_ext_b, SERVICE_SEALED, 4)
+    for i in 17..ext_b.len() { bad_ext_b.push(ext_b[i]) }
+    assert proof_decode_malformed(bad_ext_b)
+    let bad_ext = ext.clone()
+    let assert stelc.DefKind.Service { origin, ops, shareable, default_layer, defaults, attrs, .. } = bad_ext.kind
+    bad_ext.kind = stelc.DefKind.Service { origin, ops: ops.clone(), shareable, sealed: true, default_layer, defaults: defaults.clone(), attrs: attrs.clone() }
+    assert proof_encode_malformed(bad_ext)
+
+    // Trait: plain vs @sealed (0-op marker and generic with op), plus duplicate TRAIT_SEALED.
+    let tr_plain = stelc.resolve.spec_resolve("namespace t; pub trait M {}", names)?.def
+    let tr_seal = stelc.resolve.spec_resolve("namespace t; @sealed pub trait M {}", names)?.def
+    let tr_plain_b = encode(tr_plain)?
+    let tr_seal_b = encode(tr_seal)?
+    assert read_le_at(tr_plain_b.view_of(), 21, 4)? != TRAIT_SEALED
+    assert read_le_at(tr_seal_b.view_of(), 21, 4)? == TRAIT_SEALED
+    let tr_dp = roundtrip_def(tr_plain)?
+    let tr_ds = roundtrip_def(tr_seal)?
+    assert !tr_dp.iface_stem.eq(tr_ds.iface_stem)
+    assert tr_dp.kind is stelc.DefKind.Trait { sealed: false, .. }
+    assert tr_ds.kind is stelc.DefKind.Trait { sealed: true, .. }
+
+    let tr_gen = roundtrip_def(stelc.resolve.spec_resolve("namespace t; @sealed pub trait G<T> { fn get(x: Self, y: T) -> u64; }", names)?.def)?
+    assert tr_gen.kind is stelc.DefKind.Trait { sealed: true, .. }
+
+    let dup_tr: Vec<u8> = [tr_seal_b[i] for i in 0..21]
+    put_le(mut dup_tr, TRAIT_SEALED, 4)
+    for i in 21..tr_seal_b.len() { dup_tr.push(tr_seal_b[i]) }
+    assert proof_decode_malformed(dup_tr)
+}

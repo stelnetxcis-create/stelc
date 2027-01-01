@@ -1,0 +1,74 @@
+namespace stelc.check
+
+/// Only callable CFn arguments carry a prototype. The runtime also takes opaque addresses
+/// (CFn<u64>), and Ptr<T> and MutPtr<T> name data globals.
+pub fn foreign_symbol_prototype(sig: stelc.Sig, op: stelc.SigOp) -> Option<str> {
+    let .Some(symbol) = op.symbol else { return .None }
+    if !(stelc.ffi_binding(symbol) is .Address) { return .None }
+    let .Named { args, .. } = sig.types.nodes[stelc.Ordinal.index(op.ret)] else { return .None }
+    if args.len() != 1 || foreign_cb_node(sig.types, args[0]) is .None { return .None }
+    .Some(stelc.ffi_binding_name(symbol, .Address))
+}
+
+/// Type ids and nominal slots are local to each signature. Compare the two DAGs before
+/// lowering erases distinctions like signedness and the type arguments of pointer handles.
+priv fn symbol_same_type(env: stelc.Sigs, service: u32, x: stelc.TyId, target: u32, y: stelc.TyId) -> bool {
+    stelc.same_sig_type(
+        env,
+        env.sig_view(service.to_u64()).types, service, x,
+        env.sig_view(target.to_u64()).types, target, y,
+    )
+}
+
+priv fn symbol_type_error(place: str, declared: stelc.TyNode, actual: stelc.TyNode) -> str {
+    if stelc.codec.scalar_of_ty(declared) is .Some(a) && stelc.codec.scalar_of_ty(actual) is .Some(b) {
+        return "$place is ${stelc.codec.scalar_row(a).spell} in the CFn and ${stelc.codec.scalar_row(b).spell} in the definition"
+    }
+    "$place differs between the CFn and the definition"
+}
+
+priv fn symbol_mismatch(index: u64, op: str, name: str, why: str) -> stelc.Rejected {
+    let at = stelc.Site.Decl { part: .Op { index } }
+    let text = "$op: @c_symbol(\"$name\") CFn signature does not match the Stelc @c_fn or @export: $why"
+    reject(at, .ExternSignature, [.Word { text }])
+}
+
+/// Both @c_fn and @export publish the same C entry signature. Their Stelc-only service
+/// requirements do not cross that boundary; parameter binders do (e.g. u32 vs u32 *).
+pub fn check_foreign_symbol(env: stelc.Sigs, service: u32, index: u64, target: u32, name: str) fails { stelc.Rejected } {
+    let sig = env.sig_view(service.to_u64())
+    let .Service { ops, .. } = sig.node else { return }
+    let op = ops[index]
+    let .Named { slot, args } = sig.types.nodes[stelc.Ordinal.index(op.ret)] else { return }
+    let .Some(holder) = c_abi_row(env, service, slot) else { return }
+    if !foreign_cfn_ptr(env, holder) || args.len() != 1 { return }
+    let def = env.sig_view(target.to_u64())
+    let .Fn { params, ret, .. } = def.node else { return }
+    let proto = sig.types.nodes[stelc.Ordinal.index(args[0])]
+    match proto {
+        .Fn { params: ps, ret: r } | .Closure { params: ps, ret: r, forwards_fails: false } => {
+            if ps.len() != params.len() {
+                fail symbol_mismatch(index, op.name, name, "the CFn declares ${ps.len()} parameters but the definition takes ${params.len()}")
+            }
+            for i in 0..ps.len() {
+                if ps[i].binder != params[i].binder {
+                    fail symbol_mismatch(index, op.name, name, "parameter ${i + 1} has a different passing convention")
+                }
+                if !symbol_same_type(env, service, ps[i].ty, target, params[i].ty) {
+                    let why = symbol_type_error("parameter ${i + 1}", sig.types.nodes[stelc.Ordinal.index(ps[i].ty)], def.types.nodes[stelc.Ordinal.index(params[i].ty)])
+                    fail symbol_mismatch(index, op.name, name, why)
+                }
+            }
+            if !symbol_same_type(env, service, r, target, ret) {
+                let why = symbol_type_error("return type", sig.types.nodes[stelc.Ordinal.index(r)], def.types.nodes[stelc.Ordinal.index(ret)])
+                fail symbol_mismatch(index, op.name, name, why)
+            }
+        }
+        _ => fail symbol_mismatch(index, op.name, name, "the CFn must declare a non-failing C function")
+    }
+    // The export has already passed export_signature. Also require the matching prototype
+    // to be legal in a CFn, which has stricter crossing rules than a direct export.
+    try { let _ = foreign_signature(env, service, op)? } catch {
+        refusal => fail symbol_mismatch(index, op.name, name, foreign_need_text(refusal.need))
+    }
+}

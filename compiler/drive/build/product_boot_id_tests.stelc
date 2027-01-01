@@ -1,0 +1,49 @@
+/// Tests that [[BuildFast]] records and verifies [[stelc.drive_core.BootId]] across reboots.
+namespace stelc.drive
+
+test "BuildFast stamps live boot_id and rejects stale or forged all-zero boot_id" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let .Some(live_boot) = stelc.drive_core.host_boot_id() else { assert false; return }
+        let zero_boot = stelc.codec.unpack_bytes<stelc.drive_core.BootId>(b"\0\0")?
+        let flipped = stelc.codec.pack(live_boot)
+        flipped[0] = flipped[0] ^ 1u8
+        let other_boot = stelc.codec.unpack_bytes<stelc.drive_core.BootId>(flipped.view_of())?
+
+        let host_t = stelc.drive_core.host_target()
+        let host = host_t.triple()
+        let raw_dir = stelc.drive_core.scratch_work_dir("bp-boot-id")?
+        defer { std.os.remove_all(raw_dir) ?? () }
+        let disk = stelc.drive_core.system_disk()
+        let base = checkout_dir_key(disk, raw_dir) ?? raw_dir.clone()
+        let root_key = "$base/app"
+        let src_c = "$root_key/src/main.c"
+        let objs_dir = "$base/objs"
+        let out_bin = "$base/out/app"
+        bp_write(src_c, "int main(void) { return 0; }\n")?
+        std.sys.Fs.make_dir_all(objs_dir)?
+        std.sys.Fs.make_dir_all("$base/out")?
+
+        let cc_path = stelc.drive_core.cc_program_for(host_t)
+        let info = stelc.emit.emit_cc_digest_for(cc_path, host, .Dev, .Executable)?
+        let cc = stelc.emit.cc_identity_from_digest(info)
+        let spec = stelc.emit.NativeLinkSpec { c_sources: [src_c] }
+        let plan = stelc.drive_core.LinkPlan { objects: [], out_path: out_bin, purpose: .Dev, kind: .Executable, target: host_t }
+        let (_, _, linked_rec, _) = stelc.emit.link_package_with_proof(plan, spec, .None, objs_dir, cc_path, cc, mut disk)?
+        assert linked_rec is .Some(_)
+
+        bp_settle()
+        let cutoff = stelc.drive_core.probe_cutoff()
+        let proof = stelc.emit.prove_native_inputs(spec, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
+            ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected native proof")
+        let fast = build_fast_proof(spec, proof, cutoff, root_key, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
+            ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected settled BuildFast")
+        assert fast.boot_id == live_boot
+        assert build_fast_holds(fast, spec, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
+
+        let stale_fast = BuildFast { boot_id: other_boot, ..fast.clone() }
+        assert !build_fast_holds(stale_fast, spec, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
+        let zero_fast = BuildFast { boot_id: zero_boot, ..fast }
+        assert !build_fast_holds(zero_fast, spec, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
+    }
+}

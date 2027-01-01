@@ -1,0 +1,36 @@
+/// CFG coordinates and plan records shared between `stelc` (`Facts`) and `stelc.cfg` (`Cfg`/`Plan`).
+/// Lives in `Batch "ir"` so `compiler/ir/facts.stelc` never reaches forward into `Batch "cfg"`.
+namespace stelc.cfg;
+
+@derive(Eq, Ord, std.Hash, Show, bind.Pack, Copy, stelc.Ordinal)
+pub struct BlockId { priv raw: u32 }
+
+@derive(Eq, Ord, std.Hash, Show, bind.Pack, Copy, stelc.Ordinal)
+pub struct OpId { priv raw: u32 }
+@derive(Eq, Ord, std.Hash, Show, bind.Pack, Copy, stelc.Ordinal)
+pub struct PlaceId { priv raw: u32 }
+@derive(Eq, Ord, std.Hash, Show, bind.Pack, Copy, stelc.Ordinal)
+pub struct UseId { priv raw: u32 }
+@derive(Eq, Ord, std.Hash, Show, bind.Pack, Copy, stelc.Ordinal)
+pub struct LoanId { priv raw: u32 }
+/// A boundary in a body, including blocks with no operations.
+@derive(Eq, std.Hash, bind.Pack, Copy)
+pub enum Point {
+    BlockEntry { block: BlockId }
+    BeforeOp { op: OpId }
+    AfterOp { op: OpId }
+    BeforeTerm { block: BlockId }
+}
+
+@derive(Eq, bind.Pack)
+pub struct Loan { pub holder: Option<PlaceId>, pub lenders: Vec<PlaceId>, pub kind: stelc.LoanKind, pub starts: Point, pub ends: Vec<Point>, pub parent: Option<u32> = Option<u32>.None }
+@derive(Eq, bind.Pack, Copy)
+pub struct OwnerDrop { pub place: PlaceId, pub at: Point }
+/// The paths below a call's `mut` argument `arg` that its callee may change; an argument with no
+/// row may change whole.
+@derive(Eq, bind.Pack)
+pub struct ArgChanges { pub op: OpId, pub arg: u32, pub changes: Vec<Vec<stelc.PathStep>> }
+
+/// Argument `arg` of the call at `op`.
+@derive(Eq, bind.Pack, Copy)
+pub struct ArgAt { pub op: OpId, pub arg: u32 }

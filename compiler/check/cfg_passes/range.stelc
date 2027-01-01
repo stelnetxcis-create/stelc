@@ -1,0 +1,1133 @@
+namespace stelc.check;
+
+/// Integer signedness and bit width governing the encoding of an `IntSpan` in CFG range proofs.
+@derive(Copy, Eq)
+priv enum RangeKind {
+    Unsigned { bits: u8 },
+    Signed { bits: u8 },
+}
+
+/// A type's full integer span paired with its encoding kind.
+@derive(Copy, Eq)
+priv struct RangeWhole {
+    priv kind: RangeKind
+    priv span: IntSpan
+}
+
+/// Whole-type range classification returned by `cfg_range_type` and `cfg_range_whole`.
+@derive(Copy, Eq)
+priv enum RangeType {
+    Unknown,
+    Empty { kind: RangeKind },
+    Span { whole: RangeWhole },
+}
+
+priv fn cfg_range_type_fact(rt: RangeType) -> RangeFact {
+    match rt {
+        .Unknown => .Unknown
+        .Empty { .. } => .Empty
+        .Span { whole } => .Span { span: whole.span }
+    }
+}
+
+priv fn cfg_range_bits_rank(kind: RangeKind, bits: u64) -> Option<u64> {
+    match kind {
+        .Unsigned { bits: width } => if bits <= law_word_max(width) { .Some(bits) } else { .None }
+        .Signed { bits: width } => law_signed_bits_rank(bits, width)
+    }
+}
+
+priv fn cfg_range_named_sig(
+    env: Env,
+    sig: stelc.Sig,
+    path: stelc.SlotPath,
+    no_args: bool,
+    depth: u32,
+) -> RangeType fails { stelc.Unsupported } {
+    let stelc.SigNode.Refined { base, law, .. } = sig.node else { return .Unknown }
+    let base_ty = cfg_range_type(env, sig.types, base, path, depth + 1)?
+    let .Span { whole } = base_ty else { return base_ty }
+    let cur = whole.span
+    if no_args {
+        for c in law.clauses {
+            if c is stelc.SigLawClause.InSpan { lo, hi } {
+                cur = range_meet(cur, IntSpan { lo, hi }) ?? return .Empty { kind: whole.kind }
+            }
+        }
+    }
+    .Span { whole: RangeWhole { kind: whole.kind, span: cur } }
+}
+
+priv fn cfg_range_type(
+    env: Env,
+    types: stelc.Types,
+    t: stelc.TyId,
+    prefix: stelc.SlotPath,
+    depth: u32,
+) -> RangeType fails { stelc.Unsupported } {
+    if depth > 32 || stelc.Ordinal.index(t) >= types.nodes.len() { return .Unknown }
+    match types.nodes[stelc.Ordinal.index(t)] {
+        stelc.TyNode.Int { signed: false, bits } => .Span {
+            whole: RangeWhole {
+                kind: .Unsigned { bits },
+                span: IntSpan { lo: 0, hi: law_word_max(bits) },
+            },
+        }
+        stelc.TyNode.Int { signed: true, bits } => match law_signed_domain(bits) {
+            .Some(span) => .Span { whole: RangeWhole { kind: .Signed { bits }, span } }
+            .None => .Unknown
+        }
+        stelc.TyNode.Named { slot, args } => {
+            let path = sig_rebase_path(env.sigs, prefix, slot, stelc.Site.Whole)?
+            let sig = nominal_sig_view(env, path, stelc.Site.Whole)?
+            cfg_range_named_sig(env, sig, path, args.len() == 0, depth)?
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn cfg_range_whole(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    t: stelc.TyId,
+) -> RangeType fails { stelc.Unsupported } {
+    let peeled = ty_peel_views(g.types, t, stelc.Site.Whole) catch {
+        stelc.Unsupported { feature: .Construct { what: .Malformed }, site: _, rule: _ } => {
+            return .Unknown
+        }
+        _ => ?
+    }
+    let .Some((inner, _)) = peeled else { return .Unknown }
+    cfg_range_type(env, g.types, inner, stelc.SlotPath { slots: [] }, 0)?
+}
+
+priv fn cfg_range_arg_kind(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    a: stelc.cfg.Arg,
+) -> Option<RangeKind> fails { stelc.Unsupported } {
+    if a is .Temp { temp } && stelc.Ordinal.index(temp) >= g.temps.rows.len() { return .None }
+    match cfg_range_whole(env, g, cfg_arg_ty(g, a))? {
+        .Span { whole } => .Some(whole.kind)
+        .Empty { kind } => .Some(kind)
+        .Unknown => .None
+    }
+}
+
+/// A read-only pattern guard's view local paired with the arm-body local bound from the same
+/// place once the guard holds.
+@derive(Copy)
+priv struct GuardBindAlias {
+    priv view_local: u32
+    priv arm_local: u32
+}
+
+/// One `Op.Bind` or `Op.Fill` emitted by `pat_leaf_binds` for a mutually exclusive pattern leaf
+/// in body `body` (`State.cur`).
+@derive(Copy)
+priv struct PatBindOp {
+    priv body: u32
+    priv op: stelc.cfg.OpId
+}
+
+/// Switch-arm count above which `cfg_range_switch_arm_span` builds a per-block target index.
+priv const RANGE_SWITCH_LINEAR_MAX: u64 = 32
+
+/// Cold side tables for `CfgRangeMemo`, boxed so `RefineSnapshot` stays under its size cap.
+priv struct CfgRangeAux {
+    priv guard_aliases: Map<u32, u32> = Map.new()
+    /// Per switch block: `arm.to` -> joined tag span, or `.None` if any targeting arm has an
+    /// out-of-width tag.
+    priv switch_arms: Map<u32, Map<u32, Option<IntSpan>>> = Map.new()
+}
+
+/// Each temp is evaluated at its definition, each block from the same seed facts.
+/// Use-site facts narrow local reads separately; a cached value never captures a caller's path.
+pub struct CfgRangeMemo {
+    values: Vec<Option<RangeFact>>
+    blocks: Vec<Option<Vec<Fact>>>
+    active_values: Vec<bool>
+    active_blocks: Vec<bool>
+    seed: Vec<Fact>
+    priv aux: Option<Box<CfgRangeAux>> = .None
+}
+
+/// Result of querying a temp or operand without pushing a new frame onto the iterative work stack.
+@derive(Copy)
+priv enum RangeNow {
+    Ready { fact: RangeFact },
+    Need { temp: stelc.cfg.TempId, whole: RangeWhole },
+}
+
+/// Memo active-flag slot owned by a `RangeFrame`, cleared on unwind if evaluation fails.
+@derive(Copy)
+priv enum RangeActive {
+    Block { index: u64 },
+    Value { index: u64 },
+}
+
+/// Progress of an in-flight temp evaluation on `cfg_range_eval`'s explicit stack.
+priv enum RangeEvalPhase {
+    Start,
+    Join { inputs: Vec<(stelc.cfg.BlockId, stelc.cfg.TempId)>, ii: u64, joined: RangeFact },
+    Binary { op: std.meta.BinOp, a0: stelc.cfg.Arg, a1: stelc.cfg.Arg, facts: Vec<Fact>, left: Option<RangeFact> },
+    Read { src: stelc.cfg.TempId },
+}
+
+/// One suspended frame on `cfg_range_eval`'s explicit DFS stack: predecessor-block fact gathering,
+/// branch-condition narrowing, or temp-definition evaluation.
+priv enum RangeFrame {
+    Block { bb: stelc.cfg.BlockId, pi: u64, incoming: Option<Vec<Fact>> },
+    Cond { temp: stelc.cfg.TempId, truth: CondTruth, facts: Vec<Fact>, depth: u32 },
+    Eval { temp: stelc.cfg.TempId, whole: RangeWhole, phase: RangeEvalPhase },
+}
+
+priv fn cfg_range_block_now(g: stelc.cfg.Cfg, memo: CfgRangeMemo, bb: stelc.cfg.BlockId) -> Option<Vec<Fact>> {
+    let i = stelc.Ordinal.index(bb)
+    if memo.blocks[i] is .Some(value) { return .Some(value.clone()) }
+    if bb == g.entry || memo.active_blocks[i] || g.blocks.rows[i].loop_head is .Some(_) { return .Some(memo.seed.clone()) }
+    .None
+}
+
+priv fn cfg_range_temp_now(env: Env, g: stelc.cfg.Cfg, memo: CfgRangeMemo, temp: stelc.cfg.TempId) -> RangeNow fails { stelc.Unsupported } {
+    let i = stelc.Ordinal.index(temp)
+    if i >= g.temps.rows.len() { return .Ready { fact: .Unknown } }
+    if memo.values[i] is .Some(fact) { return .Ready { fact } }
+    let whole_ty = cfg_range_whole(env, g, g.temp_ty(temp))?
+    let .Span { whole } = whole_ty else { return .Ready { fact: cfg_range_type_fact(whole_ty) } }
+    if memo.active_values[i] { return .Ready { fact: .Span { span: whole.span } } }
+    .Need { temp, whole }
+}
+
+priv fn cfg_range_meet_local(g: stelc.cfg.Cfg, ix: CfgPassIndex, a: stelc.cfg.Arg, base: RangeFact, facts: Vec<Fact>) -> RangeFact {
+    if !(base is .Span) { return base }
+    if cfg_range_local(g, ix, a) is .Some(local) && !ix.written_locals.contains(local) {
+        range_fact_meet(base, range_fact(facts, stelc.Ordinal.index(local).to_u32()))
+    } else { base }
+}
+
+priv fn cfg_range_arg_now(env: Env, g: stelc.cfg.Cfg, ix: CfgPassIndex, memo: CfgRangeMemo, a: stelc.cfg.Arg, facts: Vec<Fact>) -> RangeNow fails { stelc.Unsupported } {
+    let base = match a {
+        .Temp { temp } => {
+            let now = cfg_range_temp_now(env, g, memo, temp)?
+            let .Ready { fact } = now else { return now }
+            fact
+        }
+        .Site { .. } => cfg_range_type_fact(cfg_range_whole(env, g, cfg_arg_ty(g, a))?)
+    }
+    .Ready { fact: cfg_range_meet_local(g, ix, a, base, facts) }
+}
+
+/// The sole `Op.Fill` source of a single-def `local`, peeling view-deref reads on `arg` to reach
+/// `local`'s root place.
+priv fn cfg_range_single_fill(
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    local: stelc.LocalId,
+    arg: stelc.cfg.Arg,
+) -> Option<stelc.cfg.TempId> {
+    if ix.multi_def_locals.contains(local) { return .None }
+    let (rl, pi) = cfg_range_local_place(g, ix, arg) ?? return .None
+    if rl != local || !(g.places.rows[pi].root is .Local { local: kl } && kl == local) {
+        return .None
+    }
+    if pi >= ix.fills.len() || ix.fills[pi].len() != 1 { return .None }
+    let .Fill { src, .. } = g.ops.rows[stelc.Ordinal.index(ix.fills[pi][0])] else { return .None }
+    .Some(src)
+}
+
+/// Record `span` for `local`, any guard-alias arm local, and the unmutated source local of a
+/// single-fill `PatternRoot` scrutinee holder (so `match x { 0 => 1, _ => x }` narrows `x`).
+priv fn cfg_range_push_fact(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    memo: CfgRangeMemo,
+    local: stelc.LocalId,
+    arg: stelc.cfg.Arg,
+    kind: RangeKind,
+    span: IntSpan,
+    mut facts: Vec<Fact>,
+) fails { stelc.Unsupported } {
+    let cur = local
+    let cur_arg = arg
+    for _ in 0..8 {
+        let li = stelc.Ordinal.index(cur)
+        let lid = li.to_u32()
+        facts.push(Fact { local: lid, span })
+        if memo.aux is .Some(aux) && aux.view().guard_aliases.get_cloned(lid) is .Some(arm_local) {
+            facts.push(Fact { local: arm_local, span })
+        }
+        if li >= g.locals.rows.len() || !(g.locals.rows[li].role is .PatternRoot) { break }
+        let .Some(src) = cfg_range_single_fill(g, ix, cur, cur_arg) else { break }
+        let .Some(orig) = cfg_range_local(g, ix, .Temp { temp: src }) else { break }
+        if orig == cur || ix.written_locals.contains(orig) { break }
+        if cfg_range_arg_kind(env, g, .Temp { temp: src })? != .Some(kind) { break }
+        cur = orig
+        cur_arg = .Temp { temp: src }
+    }
+}
+
+/// Record the bound `x <op> y` adds to `x` once both operands are ready, or return the first
+/// operand temp that must be evaluated first (leaving `facts` untouched when suspending).
+priv fn cfg_range_compare_now(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    memo: CfgRangeMemo,
+    op: std.meta.BinOp,
+    x: stelc.cfg.Arg,
+    y: stelc.cfg.Arg,
+    mut facts: Vec<Fact>,
+) -> Option<(stelc.cfg.TempId, RangeWhole)> fails { stelc.Unsupported } {
+    let local = cfg_range_local(g, ix, x) ?? return .None
+    if ix.written_locals.contains(local) { return .None }
+    let .Some(cop) = law_cmp_op(op) else { return .None }
+    let xk = cfg_range_arg_kind(env, g, x)? ?? return .None
+    let yk = cfg_range_arg_kind(env, g, y)? ?? return .None
+    if xk != yk { return .None }
+    let whole = match cfg_range_arg_now(env, g, ix, memo, x, facts)? {
+        .Ready { fact: .Span { span } } => span
+        .Ready { .. } => return .None
+        .Need { temp, whole } => return .Some((temp, whole))
+    }
+    let other = match cfg_range_arg_now(env, g, ix, memo, y, facts)? {
+        .Ready { fact: .Span { span } } => span
+        .Ready { .. } => return .None
+        .Need { temp, whole } => return .Some((temp, whole))
+    }
+    let span = if cop is .Ne {
+        if other.lo != other.hi { return .None }
+        let k = other.lo
+        if whole.lo == k && whole.hi == k {
+            range_empty_span()
+        } else if whole.lo == k && whole.lo < whole.hi {
+            IntSpan { lo: whole.lo + 1, hi: whole.hi }
+        } else if whole.hi == k && whole.lo < whole.hi {
+            IntSpan { lo: whole.lo, hi: whole.hi - 1 }
+        } else {
+            return .None
+        }
+    } else {
+        let bound = law_from_uspan(stelc.prove.uspan_cmp_bound(cop, law_to_uspan(other), whole.hi))
+        match bound {
+            .Some(value) => range_meet(value, whole) ?? range_empty_span()
+            .None => range_empty_span()
+        }
+    }
+    cfg_range_push_fact(env, g, ix, memo, local, x, xk, span, mut facts)?
+    .None
+}
+
+priv fn cfg_range_span_add(prev: IntSpan, rank: u64) -> IntSpan {
+    IntSpan {
+        lo: if rank < prev.lo { rank } else { prev.lo },
+        hi: if rank > prev.hi { rank } else { prev.hi },
+    }
+}
+
+/// Joined tag span for every arm of `from`'s `Term.Switch` targeting non-default block `bb`, or
+/// `.None` if no arm targets `bb` or any such arm carries an out-of-width tag. Indexes switches
+/// larger than `RANGE_SWITCH_LINEAR_MAX` once per `from` block to keep large matches linear.
+priv fn cfg_range_switch_arm_span(
+    mut memo: CfgRangeMemo,
+    from: stelc.cfg.BlockId,
+    kind: RangeKind,
+    arms: Vec<stelc.cfg.Arm>,
+    bb: stelc.cfg.BlockId,
+) -> Option<IntSpan> {
+    if arms.len() <= RANGE_SWITCH_LINEAR_MAX {
+        let matched: Option<IntSpan> = .None
+        for arm in arms {
+            if arm.to != bb { continue }
+            let rank = cfg_range_bits_rank(kind, arm.tag) ?? return .None
+            matched = match matched {
+                .Some(prev) => .Some(cfg_range_span_add(prev, rank))
+                .None => .Some(IntSpan { lo: rank, hi: rank })
+            }
+        }
+        return matched
+    }
+    let fk = stelc.Ordinal.index(from).to_u32()
+    let bk = stelc.Ordinal.index(bb).to_u32()
+    if memo.aux is .Some(aux) && aux.view().switch_arms.get_view(fk) is .Some(by_to) {
+        return by_to.get_cloned(bk) ?? .None
+    }
+    let by_to: Map<u32, Option<IntSpan>> = Map.with_capacity(arms.len())
+    for arm in arms {
+        let tk = stelc.Ordinal.index(arm.to).to_u32()
+        let next: Option<IntSpan> = match cfg_range_bits_rank(kind, arm.tag) {
+            .None => .None
+            .Some(rank) => match by_to.get_cloned(tk) {
+                .None => .Some(IntSpan { lo: rank, hi: rank })
+                .Some(.Some(prev)) => .Some(cfg_range_span_add(prev, rank))
+                .Some(.None) => .None
+            }
+        }
+        by_to.insert(tk, next)
+    }
+    let hit = by_to.get_cloned(bk) ?? .None
+    let boxed = match std.mem.take(mut memo.aux) {
+        .Some(b) => {
+            let inner = b.take()
+            inner.switch_arms.insert(fk, move by_to)
+            b.set(move inner)
+            b
+        }
+        .None => {
+            let inner = CfgRangeAux {}
+            inner.switch_arms.insert(fk, move by_to)
+            Box.new(move inner)
+        }
+    }
+    memo.aux = .Some(move boxed)
+    hit
+}
+
+/// Narrow `facts` for the edge from `from`'s `Term.Switch` into successor `bb`, or return the
+/// scrutinee temp when it must be evaluated first (leaving `facts` untouched when suspending).
+priv fn cfg_range_switch_now(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    mut memo: CfgRangeMemo,
+    from: stelc.cfg.BlockId,
+    bb: stelc.cfg.BlockId,
+    mut facts: Vec<Fact>,
+) -> Option<(stelc.cfg.TempId, RangeWhole)> fails { stelc.Unsupported } {
+    let .Switch { on, arms, default } = g.blocks.rows[stelc.Ordinal.index(from)].term else {
+        return .None
+    }
+    let local = cfg_range_local(g, ix, .Temp { temp: on }) ?? return .None
+    if ix.written_locals.contains(local) { return .None }
+    let kind = cfg_range_arg_kind(env, g, .Temp { temp: on })? ?? return .None
+    let cur = match cfg_range_arg_now(env, g, ix, memo, .Temp { temp: on }, facts)? {
+        .Ready { fact: .Span { span } } => span
+        .Ready { .. } => return .None
+        .Need { temp, whole } => return .Some((temp, whole))
+    }
+    let is_default = default is .Some(d) && d == bb
+    if !is_default {
+        let .Some(hit) = cfg_range_switch_arm_span(mut memo, from, kind, arms, bb) else {
+            return .None
+        }
+        let narrowed = range_meet(cur, hit) ?? range_empty_span()
+        cfg_range_push_fact(env, g, ix, memo, local, .Temp { temp: on }, kind, narrowed, mut facts)?
+        return .None
+    }
+    if arms.len() == 0 { return .None }
+    let excl = Set.with_capacity<u64>(arms.len())
+    for arm in arms {
+        if arm.to != bb && cfg_range_bits_rank(kind, arm.tag) is .Some(rank) {
+            let _ = excl.insert(rank)
+        }
+    }
+    for arm in arms {
+        if arm.to == bb && cfg_range_bits_rank(kind, arm.tag) is .Some(rank) {
+            let _ = excl.remove(rank)
+        }
+    }
+    let lo = cur.lo
+    let hi = cur.hi
+    let on_arg = stelc.cfg.Arg.Temp { temp: on }
+    while excl.contains(lo) {
+        if lo == hi {
+            let empty = range_empty_span()
+            cfg_range_push_fact(env, g, ix, memo, local, on_arg, kind, empty, mut facts)?
+            return .None
+        }
+        lo += 1
+    }
+    while excl.contains(hi) {
+        if hi == lo {
+            let empty = range_empty_span()
+            cfg_range_push_fact(env, g, ix, memo, local, on_arg, kind, empty, mut facts)?
+            return .None
+        }
+        hi -= 1
+    }
+    if lo != cur.lo || hi != cur.hi {
+        let trimmed = IntSpan { lo, hi }
+        cfg_range_push_fact(env, g, ix, memo, local, on_arg, kind, trimmed, mut facts)?
+    }
+    .None
+}
+
+/// Both representations of a join expose the same incoming values.
+priv fn cfg_range_inputs(g: stelc.cfg.Cfg, ix: CfgPassIndex, temp: stelc.cfg.TempId) -> Vec<(stelc.cfg.BlockId, stelc.cfg.TempId)> {
+    if ix.joins[stelc.Ordinal.index(temp)].len() != 0 { return ix.joins[stelc.Ordinal.index(temp)].clone() }
+    if ix.defs[stelc.Ordinal.index(temp)] is .Some(id) && g.ops.rows[stelc.Ordinal.index(id)] is stelc.cfg.Op.Read { site } {
+        let p = g.use_site(site).place
+        if g.places.rows[stelc.Ordinal.index(p)].root is stelc.cfg.Root.Temp { temp: slot } && ix.defs[stelc.Ordinal.index(slot)] is .None {
+            let out: Vec<(stelc.cfg.BlockId, stelc.cfg.TempId)> = []
+            for fill in ix.fills[stelc.Ordinal.index(p)] {
+                if g.ops.rows[stelc.Ordinal.index(fill)] is stelc.cfg.Op.Fill { src } { out.push((ix.blocks[stelc.Ordinal.index(fill)], src)) }
+            }
+            return out
+        }
+    }
+    []
+}
+
+priv fn cfg_range_join_facts(a: Vec<Fact>, b: Vec<Fact>) -> Vec<Fact> {
+    let out: Vec<Fact> = Vec.with_capacity(a.len())
+    let seen = Set.with_capacity<u32>(a.len())
+    for f in a {
+        if !seen.insert(f.local) { continue }
+        match range_fact_join(range_fact(a, f.local), range_fact(b, f.local)) {
+            RangeFact.Span { span } => out.push(Fact { local: f.local, span })
+            RangeFact.Empty => out.push(Fact { local: f.local, span: range_empty_span() })
+            RangeFact.Unknown => ()
+        }
+    }
+    out
+}
+
+priv fn cfg_range_push_block(mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>, bb: stelc.cfg.BlockId) {
+    memo.active_blocks[stelc.Ordinal.index(bb)] = true
+    stack.push(.Block { bb, pi: 0, incoming: .None })
+}
+
+priv fn cfg_range_push_eval(
+    mut memo: CfgRangeMemo,
+    mut stack: Vec<RangeFrame>,
+    temp: stelc.cfg.TempId,
+    whole: RangeWhole,
+) {
+    memo.active_values[stelc.Ordinal.index(temp)] = true
+    stack.push(.Eval { temp, whole, phase: .Start })
+}
+
+priv fn cfg_range_frame_active(frame: RangeFrame) -> Option<RangeActive> {
+    match frame {
+        .Block { bb, .. } => .Some(.Block { index: stelc.Ordinal.index(bb) })
+        .Eval { temp, .. } => .Some(.Value { index: stelc.Ordinal.index(temp) })
+        .Cond { .. } => .None
+    }
+}
+
+priv fn cfg_range_clear_active(mut memo: CfgRangeMemo, active: Option<RangeActive>) {
+    match active {
+        .Some(.Block { index }) => { memo.active_blocks[index] = false }
+        .Some(.Value { index }) => { memo.active_values[index] = false }
+        .None => ()
+    }
+}
+
+priv fn cfg_range_finish_eval(mut memo: CfgRangeMemo, temp: stelc.cfg.TempId, whole: IntSpan, span: RangeFact) {
+    let i = stelc.Ordinal.index(temp)
+    memo.values[i] = .Some(range_fact_meet(.Span { span: whole }, span))
+    memo.active_values[i] = false
+}
+
+priv fn cfg_range_eval_follow(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    temp: stelc.cfg.TempId,
+    whole: RangeWhole,
+    src: stelc.cfg.TempId,
+    mut memo: CfgRangeMemo,
+    mut stack: Vec<RangeFrame>,
+) fails { stelc.Unsupported } {
+    if cfg_range_arg_kind(env, g, .Temp { temp: src })? != .Some(whole.kind) {
+        cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+        return
+    }
+    match cfg_range_temp_now(env, g, memo, src)? {
+        .Ready { fact } => cfg_range_finish_eval(mut memo, temp, whole.span, fact)
+        .Need { whole: nw, .. } => {
+            stack.push(.Eval { temp, whole, phase: .Read { src } })
+            cfg_range_push_eval(mut memo, mut stack, src, nw)
+        }
+    }
+}
+
+priv fn cfg_range_merge_facts(move incoming: Option<Vec<Fact>>, move next: Vec<Fact>) -> Vec<Fact> {
+    match move incoming {
+        .Some(value) => cfg_range_join_facts(value, next)
+        .None => next
+    }
+}
+
+priv fn cfg_range_step_block(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    bb: stelc.cfg.BlockId,
+    pi: u64,
+    move incoming: Option<Vec<Fact>>,
+    mut memo: CfgRangeMemo,
+    mut stack: Vec<RangeFrame>,
+) fails { stelc.Unsupported } {
+    let i = stelc.Ordinal.index(bb)
+    let preds = ix.predecessors[i]
+    let cur_pi = pi
+    let cur_in = incoming
+    while cur_pi < preds.len() {
+        let from = preds[cur_pi]
+        let fi = stelc.Ordinal.index(from)
+        if cur_pi > 0 && preds[cur_pi - 1] == from && fi < g.blocks.rows.len()
+            && g.blocks.rows[fi].term is .Switch
+        {
+            cur_pi += 1
+            continue
+        }
+        let .Some(next) = cfg_range_block_now(g, memo, from) else {
+            stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
+            cfg_range_push_block(mut memo, mut stack, from)
+            return
+        }
+        match g.blocks.rows[fi].term {
+            .Branch { cond, yes, no } if yes != no => {
+                stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
+                stack.push(.Cond { temp: cond, truth: if yes == bb { .True } else { .False }, facts: move next, depth: 0 })
+                return
+            }
+            .Switch { .. } => {
+                let need = cfg_range_switch_now(env, g, ix, mut memo, from, bb, mut next)?
+                if need is .Some((nt, nw)) {
+                    stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
+                    cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                    return
+                }
+            }
+            _ => ()
+        }
+        cur_in = .Some(cfg_range_merge_facts(move cur_in, move next))
+        cur_pi += 1
+    }
+    memo.blocks[i] = .Some(move cur_in ?? memo.seed.clone())
+    memo.active_blocks[i] = false
+}
+
+/// Narrow `facts` for `temp == truth` (up to depth 32), suspending onto `stack` when a
+/// short-circuit predecessor block or comparison operand has not been evaluated yet.
+/// In the `Binary` arm, if the first comparison appends to `cur_facts`, both operands are already
+/// ready, so the flipped comparison cannot suspend after mutating `cur_facts`.
+priv fn cfg_range_step_cond(env: Env, g: stelc.cfg.Cfg, ix: CfgPassIndex, temp: stelc.cfg.TempId, truth: CondTruth, move facts: Vec<Fact>, depth: u32, mut memo: CfgRangeMemo, mut stack: Vec<RangeFrame>) fails { stelc.Unsupported } {
+    let cur_temp = temp
+    let cur_truth = truth
+    let cur_facts = facts
+    let cur_depth = depth
+    let done_facts: Vec<Fact> = loop {
+        if cur_depth > 32 { break cur_facts }
+        let inputs = cfg_range_inputs(g, ix, cur_temp)
+        if inputs.len() == 2 {
+            let short: Option<(stelc.cfg.BlockId, stelc.cfg.TempId)> = .None
+            for k in 0..2 {
+                if ix.defs[stelc.Ordinal.index(inputs[k].1)] is .Some(literal) &&
+                    g.ops.rows[stelc.Ordinal.index(literal)] is .Pure { scalar: .Lit { bits }, .. } &&
+                    ((cur_truth is .True && bits == 0) || (cur_truth is .False && bits == 1)) {
+                    short = .Some(inputs[1 - k])
+                    break
+                }
+            }
+            if short is .Some((other_bb, other_temp)) {
+                let .Some(path) = cfg_range_block_now(g, memo, other_bb) else {
+                    stack.push(.Cond { temp: cur_temp, truth: cur_truth, facts: move cur_facts, depth: cur_depth })
+                    cfg_range_push_block(mut memo, mut stack, other_bb)
+                    return
+                }
+                path.append_copy(cur_facts)
+                cur_temp = other_temp
+                cur_facts = move path
+                cur_depth += 1
+                continue
+            }
+        }
+        let .Some(id) = ix.defs[stelc.Ordinal.index(cur_temp)] else { break cur_facts }
+        match g.ops.rows[stelc.Ordinal.index(id)] {
+            .Pure { scalar: .Unary { op: .Not }, args, .. } if args.len() == 1 => {
+                if args[0] is .Temp { temp: inner } {
+                    cur_temp = inner
+                    cur_truth = if cur_truth is .True { .False } else { .True }
+                    cur_depth += 1
+                    continue
+                }
+                break cur_facts
+            }
+            .Pure { scalar: .Binary { op }, args, .. } if args.len() == 2 => {
+                let cmp: Option<std.meta.BinOp> = match cur_truth { .True => .Some(op), .False => range_negate(op) }
+                if cmp is .Some(value) {
+                    let first = cfg_range_compare_now(
+                        env, g, ix, memo, value, args[0], args[1], mut cur_facts,
+                    )?
+                    let need: Option<(stelc.cfg.TempId, RangeWhole)> = match first {
+                        .Some(item) => .Some(item)
+                        .None => match law_flip(value) {
+                            .Some(flip) => cfg_range_compare_now(env, g, ix, memo, flip, args[1], args[0], mut cur_facts)?
+                            .None => .None
+                        }
+                    }
+                    if need is .Some((nt, nw)) {
+                        stack.push(.Cond { temp: cur_temp, truth: cur_truth, facts: move cur_facts, depth: cur_depth })
+                        cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                        return
+                    }
+                }
+                break cur_facts
+            }
+            _ => break cur_facts
+        }
+    }
+    let parent = stack.pop() ?? fail emit_malformed()
+    let .Block { bb, pi, incoming } = move parent else { fail emit_malformed() }
+    stack.push(.Block { bb, pi: pi + 1, incoming: .Some(cfg_range_merge_facts(move incoming, move done_facts)) })
+}
+
+priv fn cfg_range_step_eval_start(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: stelc.cfg.TempId,
+    whole: RangeWhole,
+    mut memo: CfgRangeMemo,
+    mut stack: Vec<RangeFrame>,
+) fails { stelc.Unsupported } {
+    let i = stelc.Ordinal.index(temp)
+    let .Some(facts) = cfg_range_block_now(g, memo, ix.temp_blocks[i]) else {
+        stack.push(.Eval { temp, whole, phase: .Start })
+        cfg_range_push_block(mut memo, mut stack, ix.temp_blocks[i])
+        return
+    }
+    let inputs = cfg_range_inputs(g, ix, temp)
+    if inputs.len() != 0 {
+        stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: 0, joined: .Empty } })
+        return
+    }
+    let .Some(id) = ix.defs[i] else {
+        cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+        return
+    }
+    match g.ops.rows[stelc.Ordinal.index(id)] {
+        .Pure { scalar: .Lit { bits }, .. } => {
+            let span: RangeFact = match cfg_range_bits_rank(whole.kind, bits) {
+                .Some(rank) => .Span { span: IntSpan { lo: rank, hi: rank } }
+                .None => .Unknown
+            }
+            cfg_range_finish_eval(mut memo, temp, whole.span, span)
+        }
+        .Pure { scalar: .Const { target: .Slot { slot } }, .. } => {
+            let folded = match whole.kind {
+                .Unsigned { bits } => law_const_bits(env.sigs, slot, law_word_max(bits))
+                .Signed { bits } => law_signed_const_rank(env.sigs, slot, bits)
+            }
+            let span: RangeFact = match folded {
+                .Some(rank) => .Span { span: IntSpan { lo: rank, hi: rank } }
+                .None => .Unknown
+            }
+            cfg_range_finish_eval(mut memo, temp, whole.span, span)
+        }
+        .Pure { scalar: .Binary { op }, args, .. } if args.len() == 2 => {
+            let phase = RangeEvalPhase.Binary {
+                op, a0: args[0], a1: args[1], facts: move facts, left: .None,
+            }
+            stack.push(.Eval { temp, whole, phase })
+        }
+        .Read { site, .. } => {
+            let p = g.use_site(site).place
+            let pi = stelc.Ordinal.index(p)
+            if cfg_place_view_root(g, p) is .None {
+                cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+                return
+            }
+            let place = g.places.rows[pi]
+            match place.root {
+                .Local { local } => {
+                    if ix.written_locals.contains(local) {
+                        cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+                    } else {
+                        match range_fact(facts, stelc.Ordinal.index(local).to_u32()) {
+                            .Span { span: value } => {
+                                cfg_range_finish_eval(
+                                    mut memo, temp, whole.span, .Span { span: value },
+                                )
+                            }
+                            .Empty => cfg_range_finish_eval(mut memo, temp, whole.span, .Empty)
+                            .Unknown => {
+                                if place.steps.len() == 0 && !ix.multi_def_locals.contains(local) && ix.fills[pi].len() == 1 && g.ops.rows[stelc.Ordinal.index(ix.fills[pi][0])] is .Fill { src, .. } {
+                                    cfg_range_eval_follow(env, g, temp, whole, src, mut memo, mut stack)?
+                                } else {
+                                    cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Temp { temp: base } => {
+                    let narrowed_span = if place.steps.len() != 0 {
+                        let met = cfg_range_meet_local(
+                            g, ix, .Temp { temp: base }, .Span { span: whole.span }, facts,
+                        )
+                        match met {
+                            .Span { span } => span
+                            .Empty => {
+                                cfg_range_finish_eval(mut memo, temp, whole.span, .Empty)
+                                return
+                            }
+                            .Unknown => whole.span
+                        }
+                    } else { whole.span }
+                    let narrowed = RangeWhole { kind: whole.kind, span: narrowed_span }
+                    cfg_range_eval_follow(env, g, temp, narrowed, base, mut memo, mut stack)?
+                }
+                .Arena { .. } => cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+            }
+        }
+        _ => cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
+    }
+}
+
+priv fn cfg_range_step_eval(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: stelc.cfg.TempId,
+    whole: RangeWhole,
+    move phase: RangeEvalPhase,
+    mut memo: CfgRangeMemo,
+    mut stack: Vec<RangeFrame>,
+) fails { stelc.Unsupported } {
+    match move phase {
+        .Start => cfg_range_step_eval_start(env, g, ix, temp, whole, mut memo, mut stack)?
+        .Join { inputs, ii, joined } => {
+            let cur_ii = ii
+            let cur_joined = joined
+            while cur_ii < inputs.len() {
+                let (pbb, ptemp) = inputs[cur_ii]
+                let block = g.blocks.rows[stelc.Ordinal.index(pbb)]
+                if block.term_span is .Some(e) && e.to_u64() < env.d.exprs.len() &&
+                    (env.d.exprs[e.to_u64()] is .Break { .. } || env.d.exprs[e.to_u64()] is .For { .. }) {
+                    // `range_fact_join` absorbs `.Unknown` (including against `.Empty`), while
+                    // keeping traversal of remaining inputs intact.
+                    cur_joined = .Unknown
+                }
+                if cfg_range_arg_kind(env, g, .Temp { temp: ptemp })? != .Some(whole.kind) {
+                    cur_joined = .Unknown
+                    cur_ii += 1
+                    continue
+                }
+                let .Some(path) = cfg_range_block_now(g, memo, pbb) else {
+                    stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: cur_ii, joined: cur_joined } })
+                    cfg_range_push_block(mut memo, mut stack, pbb)
+                    return
+                }
+                match cfg_range_arg_now(env, g, ix, memo, .Temp { temp: ptemp }, path)? {
+                    .Ready { fact: next } => {
+                        cur_joined = range_fact_join(cur_joined, next)
+                        cur_ii += 1
+                    }
+                    .Need { temp: nt, whole: nw } => {
+                        stack.push(.Eval { temp, whole, phase: .Join { inputs: move inputs, ii: cur_ii, joined: cur_joined } })
+                        cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                        return
+                    }
+                }
+            }
+            cfg_range_finish_eval(mut memo, temp, whole.span, cur_joined)
+        }
+        .Binary { op, a0, a1, facts, left } => {
+            let lhs = match left {
+                .Some(value) => value
+                .None => match cfg_range_arg_now(env, g, ix, memo, a0, facts)? {
+                    .Ready { fact } => fact
+                    .Need { temp: nt, whole: nw } => {
+                        stack.push(.Eval { temp, whole, phase: .Binary { op, a0, a1, facts: move facts, left: .None } })
+                        cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                        return
+                    }
+                }
+            }
+            let rhs = match cfg_range_arg_now(env, g, ix, memo, a1, facts)? {
+                .Ready { fact } => fact
+                .Need { temp: nt, whole: nw } => {
+                    stack.push(.Eval { temp, whole, phase: .Binary { op, a0, a1, facts: move facts, left: .Some(lhs) } })
+                    cfg_range_push_eval(mut memo, mut stack, nt, nw)
+                    return
+                }
+            }
+            let span: RangeFact = match (lhs, rhs) {
+                (.Empty, _) | (_, .Empty) => .Empty
+                (.Span { span: a }, .Span { span: b }) => {
+                    let same_kind = cfg_range_arg_kind(env, g, a0)? == .Some(whole.kind)
+                        && cfg_range_arg_kind(env, g, a1)? == .Some(whole.kind)
+                    let folded: Option<IntSpan> = if !same_kind {
+                        .None
+                    } else {
+                        match whole.kind {
+                            .Unsigned { bits } => range_arith(op, a, b, law_word_max(bits))
+                            .Signed { bits } => range_arith_signed(op, a, b, bits)
+                        }
+                    }
+                    match folded {
+                        .Some(value) => .Span { span: value }
+                        .None => .Unknown
+                    }
+                }
+                _ => .Unknown
+            }
+            cfg_range_finish_eval(mut memo, temp, whole.span, span)
+        }
+        .Read { src } => cfg_range_eval_follow(env, g, temp, whole, src, mut memo, mut stack)?
+    }
+}
+
+/// Evaluate `temp`'s integer range iteratively using an explicit DFS stack so arbitrarily deep
+/// acyclic predecessor chains, branch-condition chains, and temp/fill definitions never overflow
+/// the native stack. Preserves cycle cutoffs via `memo.active_blocks` / `memo.active_values` and
+/// clears active flags for every frame pushed by this call if `stelc.Unsupported` is raised.
+priv fn cfg_range_eval(env: Env, g: stelc.cfg.Cfg, ix: CfgPassIndex, temp: stelc.cfg.TempId, mut memo: CfgRangeMemo) -> RangeFact fails { stelc.Unsupported } {
+    let whole = match cfg_range_temp_now(env, g, memo, temp)? {
+        .Ready { fact } => return fact
+        .Need { whole, .. } => whole
+    }
+    let stack = Vec.new<RangeFrame>()
+    cfg_range_push_eval(mut memo, mut stack, temp, whole)
+    loop {
+        let frame = stack.pop() ?? break
+        let active = cfg_range_frame_active(frame)
+        errdefer {
+            cfg_range_clear_active(mut memo, active)
+            for i in 0..stack.len() { cfg_range_clear_active(mut memo, cfg_range_frame_active(stack[i])) }
+        }
+        match move frame {
+            .Block { bb, pi, incoming } => {
+                cfg_range_step_block(env, g, ix, bb, pi, move incoming, mut memo, mut stack)?
+            }
+            .Cond { temp: ct, truth, facts, depth } => cfg_range_step_cond(env, g, ix, ct, truth, move facts, depth, mut memo, mut stack)?
+            .Eval { temp: et, whole: ew, phase } => cfg_range_step_eval(env, g, ix, et, ew, move phase, mut memo, mut stack)?
+        }
+    }
+    memo.values[stelc.Ordinal.index(temp)] ?? fail emit_malformed()
+}
+
+priv fn cfg_range_memo_new(g: stelc.cfg.Cfg, ix: CfgPassIndex, facts: Vec<Fact>) -> CfgRangeMemo {
+    let seed = [f for f in facts if !ix.written_locals.contains(stelc.Ordinal.of(f.local.to_u64()))]
+    CfgRangeMemo {
+        values: Vec.filled(g.temps.rows.len(), .None),
+        blocks: Vec.filled(g.blocks.rows.len(), .None),
+        active_values: Vec.filled(g.temps.rows.len(), false),
+        active_blocks: Vec.filled(g.blocks.rows.len(), false),
+        seed,
+    }
+}
+
+/// The graph written so far, the builder's pending block and use tables included, without
+/// sealing or changing the builder, its edges read from CfgBuilder.successors. An Open gap or defer
+/// run entry goes on to its continuation (open_cont), as its fill will, so what held before an
+/// operand's gap or a scope's defer still holds after it (`M { id: i, x }` proves `x` as
+/// `M { x, id: i }` does). A fill or defer action only adds code: every write it may make is
+/// the source's, which cfg_source_writes counts, so no fact on a written local stands. Each side
+/// successor (CfgBuilder.side_successors: a block literal's stubs, a block formal's exit chains
+/// and loop step, a defer run's raise stubs and outer chains) is reached from a fresh block of its
+/// own that nothing reaches and so proves nothing: the join at its target keeps only what every
+/// way in proves, never a guard one of them skipped.
+priv fn cfg_builder_snapshot(b: CfgBuilder) -> stelc.cfg.Cfg {
+    // Every column but blocks and uses comes from b.g; those two come from the builder's pending
+    // tables, so they are never cloned from b.g only to be dropped.
+    let snapshot = stelc.cfg.Cfg {
+        header: b.g.header.clone(), types: b.g.types.clone(), locals: b.g.locals.clone(), evidence: b.g.evidence.clone(),
+        closures: b.g.closures.clone(), entry: b.g.entry, ops: b.g.ops.clone(), spans: b.g.spans.clone(),
+        temps: b.g.temps.clone(), places: b.g.places.clone(), paths: b.g.paths.clone(),
+        uses: stelc.Column.from_rows<stelc.cfg.UseId, stelc.cfg.UseSite>(b.uses.clone()),
+        block_calls: b.g.block_calls.clone(), spliced_calls: b.g.spliced_calls.clone(), capture_facts: b.g.capture_facts.clone(),
+        suppressed_calls: b.g.suppressed_calls.clone()
+    }
+    stelc.Column.reserve(mut snapshot.blocks, b.blocks.len())
+    for i in 0..b.blocks.len() {
+        let block = b.blocks[i].clone()
+        if block.term is stelc.cfg.Term.Open && b.open_cont(i) is .Some(cont) {
+            block.term = stelc.cfg.Term.Goto { to: cont }
+            block.edge_args = snapshot_top_args(mut snapshot, b.blocks[stelc.Ordinal.index(cont)].params)
+        }
+        stelc.Column.append(mut snapshot.blocks, block)
+    }
+    for i in 0..b.blocks.len() {
+        for to in b.side_successors(i) {
+            let args = snapshot_top_args(mut snapshot, b.blocks[stelc.Ordinal.index(to)].params)
+            stelc.Column.append(mut snapshot.blocks, stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to }, loop_head: .None, edge_args: args })
+        }
+    }
+    snapshot
+}
+
+/// What an edge the snapshot adds passes to its target's params: a fresh temp per param, which
+/// no op defines, so each reads as its type's whole range.
+priv fn snapshot_top_args(mut g: stelc.cfg.Cfg, params: Vec<stelc.cfg.BlockParam>) -> Vec<stelc.cfg.EdgeArgs> {
+    if params.len() == 0 { return [] }
+    let args: Vec<stelc.cfg.TempId> = []
+    for p in params { args.push(stelc.push_id(mut g.temps, g.temp_ty(p.temp))) }
+    [stelc.cfg.EdgeArgs { edge: 0, args }]
+}
+
+/// Builder edits advance the epoch. Dot patches and the shared type arena grow
+/// independently; switching or rolling back a body also discards its snapshot.
+@derive(Copy, Eq)
+pub struct RefineKey { epoch: u64, patches: u64, types: u64, cur: u32 }
+
+pub struct RefineSnapshot {
+    priv key: RefineKey
+    priv infer_epoch: u64 = 0
+    priv graph: stelc.cfg.Cfg
+    priv index: CfgPassIndex
+    priv memo: CfgRangeMemo
+}
+
+/// Seed exact spans for deferred bare integer literals whose type variable has already closed
+/// to an integer (or integer-refined) type before `elab_finalize` fills their gap.
+priv fn refine_seed_pending_lits(
+    s: State,
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    mut memo: CfgRangeMemo,
+) fails { stelc.Unsupported } {
+    for pl in s.elab.lits {
+        if pl.body != s.cur { continue }
+        let .Int { high, low } = pl.lit else { continue }
+        let ti = stelc.Ordinal.index(pl.gap.dst_temp)
+        if ti >= g.temps.rows.len() || ix.defs[ti] is .Some(_) { continue }
+        let .Span { whole } = cfg_range_whole(env, g, g.temps.rows[ti])? else { continue }
+        let rank = match whole.kind {
+            .Unsigned { .. } => if high == 0 { low } else { continue }
+            .Signed { bits } => law_signed_rank(high, low, bits) ?? continue
+        }
+        if rank >= whole.span.lo && rank <= whole.span.hi {
+            memo.values[ti] = .Some(.Span { span: IntSpan { lo: rank, hi: rank } })
+        }
+    }
+}
+
+pub fn state_refine_range(mut s: State, env: Env, temp: stelc.cfg.TempId, expected: stelc.TyId, at: stelc.Site) -> bool fails { stelc.Rejected, stelc.Unsupported } {
+    let key = RefineKey { epoch: s.b.epoch, patches: s.elab.patches.len(), types: s.b.g.types.nodes.len(), cur: s.cur }
+    let infer_epoch = s.elab.inf.epoch
+    let hit = s.refine_cache is .Some(cached)
+        && cached.view().key == key
+        && cached.view().infer_epoch == infer_epoch
+    let boxed = if hit {
+        let .Some(b) = std.mem.take(mut s.refine_cache) else { fail missing(at, .Malformed) }
+        b
+    } else {
+        let fresh = refine_snapshot(s, env, key)
+        refine_seed_pending_lits(s, env, fresh.graph, fresh.index, mut fresh.memo)?
+        match std.mem.take(mut s.refine_cache) {
+            .Some(b) => { b.set(move fresh); b }
+            .None => Box.new(move fresh)
+        }
+    }
+    let cache = boxed.take()
+    let res = try {
+        refine_range_cfg_memo(env, cache.graph, cache.index, temp, expected, mut cache.memo, at)?
+    } catch {
+        stelc.Rejected { diags } => {
+            boxed.set(move cache)
+            s.refine_cache = .Some(move boxed)
+            fail stelc.Rejected { diags }
+        }
+        _ => ?
+    }
+    boxed.set(move cache)
+    s.refine_cache = .Some(move boxed)
+    res
+}
+
+/// Include settled dot-call receiver writes, mut call arguments and closure mutations in open bodies.
+priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
+    let snapshot = cfg_builder_snapshot(s.b)
+    if s.elab.inf.slots.len() != 0 {
+        for i in 0..snapshot.temps.rows.len() {
+            let cur = snapshot.temps.rows[i]
+            let peeled = state_peel_infer(s, cur)
+            if stelc.Ordinal.index(peeled) != stelc.Ordinal.index(cur) {
+                stelc.put(mut snapshot.temps, stelc.Ordinal.of(i), peeled) ?? ()
+            }
+        }
+        for i in 0..snapshot.places.rows.len() {
+            let cur = snapshot.places.rows[i].ty
+            let peeled = state_peel_infer(s, cur)
+            if stelc.Ordinal.index(peeled) != stelc.Ordinal.index(cur) {
+                let fixed = snapshot.places.rows[i].clone()
+                fixed.ty = peeled
+                stelc.put(mut snapshot.places, stelc.Ordinal.of(i), move fixed) ?? ()
+            }
+        }
+    }
+    let exempt_binds: Set<stelc.cfg.OpId> = []
+    for row in s.pat_bind_ops {
+        if row.body == s.cur { let _ = exempt_binds.insert(row.op) }
+    }
+    let ix = cfg_pass_index_with_source(snapshot, env.d, SourceDotMode.Live, s.elab.patches, false, exempt_binds)
+    for j in 0..s.bodies.len() {
+        if j == s.cur.to_u64() { continue }
+        let ob_meta = s.bodies[j]
+        let .Some(ob) = ob_meta.b else { continue }
+        let body_init: Set<stelc.LocalId> = []
+        for op in ob.g.ops.rows {
+            match op {
+                stelc.cfg.Op.Bind { local } =>
+                    if stelc.Ordinal.index(local) < ob_meta.boundary || ob_meta.outer.contains(local) || !body_init.insert(local) {
+                        let _ = ix.written_locals.insert(local)
+                    }
+                stelc.cfg.Op.Fill { dst } =>
+                    if ob.g.places.rows[stelc.Ordinal.index(dst)].root is stelc.cfg.Root.Local { local } &&
+                        (stelc.Ordinal.index(local) < ob_meta.boundary || ob_meta.outer.contains(local) || !body_init.insert(local)) {
+                        let _ = ix.written_locals.insert(local)
+                    }
+                _ => ()
+            }
+        }
+        stelc.cfg.collect_body_mutations(ob.g, ob.uses, [], mut ix.written_locals)
+        if ob.g.closures.rows.len() != 0 {
+            let known = body_init.clone()
+            for li in 0..snapshot.locals.rows.len() { let _ = known.insert(stelc.Ordinal.of(li)) }
+            for li in 0..ob_meta.boundary { let _ = known.insert(stelc.Ordinal.of(li)) }
+            for l in ob_meta.outer { let _ = known.insert(l) }
+            stelc.cfg.collect_closures_writes(ob.g, known, mut ix.written_locals)
+        }
+    }
+    let memo = cfg_range_memo_new(snapshot, ix, [])
+    if s.guard_aliases is .Some(aliases) {
+        let ga: Map<u32, u32> = Map.new()
+        for alias in aliases.view().view_of() {
+            if !ix.written_locals.contains(stelc.Ordinal.of(alias.view_local.to_u64()))
+                && !ix.written_locals.contains(stelc.Ordinal.of(alias.arm_local.to_u64()))
+            {
+                ga.insert(alias.view_local, alias.arm_local)
+            }
+        }
+        if ga.len() != 0 {
+            memo.aux = .Some(Box.new(CfgRangeAux { guard_aliases: move ga }))
+        }
+    }
+    RefineSnapshot { key, infer_epoch: s.elab.inf.epoch, graph: snapshot, index: ix, memo }
+}
+
+/// The proof result, before the emitter retags the value with its refined type.
+priv fn refine_range_cfg_memo(
+    env: Env,
+    g: stelc.cfg.Cfg,
+    ix: CfgPassIndex,
+    temp: stelc.cfg.TempId,
+    expected: stelc.TyId,
+    mut memo: CfgRangeMemo,
+    at: stelc.Site,
+) -> bool fails { stelc.Rejected, stelc.Unsupported } {
+    let ei = stelc.Ordinal.index(expected)
+    if ei >= g.types.nodes.len() { fail missing(at, .Malformed) }
+    let .Named { args, .. } = g.types.nodes[ei] else { return false }
+    if args.len() != 0 { return false }
+    let types = g.types.clone()
+    let ty_ix = type_interner_new()
+    let (law, domain) = match refine_range_law_in(
+        env, mut types, mut ty_ix, g.temp_ty(temp), expected, at,
+    )? {
+        .Eligible { span, domain } => (span, domain)
+        .AlreadyBelow => return true
+        .Ineligible => return false
+    }
+    match cfg_range_eval(env, g, ix, temp, mut memo)? {
+        .Empty => true
+        .Unknown => false
+        .Span { span } => refine_check_span(g.types, expected, span, law, domain, at)?
+    }
+}

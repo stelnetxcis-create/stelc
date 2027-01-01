@@ -1,0 +1,173 @@
+namespace stelc.own;
+
+/// Resolved borrow contract for a bodiless `trait` or `service` operation.
+/// Both the caller side (`sg_trait_op`) and the impl/layer side (`impl_op_unlisted_borrow`,
+/// `body_verify_impl_ops`) read this single helper so they cannot disagree.
+pub enum EffectiveFrom {
+    Rows { rows: Vec<stelc.SigFromRow> },
+    Ambiguous { count: u32, multiple_self: bool },
+}
+
+/// Whether `rows` already states a `Result` `from` row (including `from {}`).
+pub fn op_has_result_from(rows: Vec<stelc.SigFromRow>) -> bool {
+    for row in rows { if row.root is stelc.SigEscaping.Result { return true } }
+    false
+}
+
+priv fn op_param_is_callable(env: stelc.Sigs, row: u32, ty: stelc.TyId) -> bool {
+    let r = row.to_u64()
+    if r >= env.sig_count() { return false }
+    let i = stelc.Ordinal.index(ty)
+    let sig = env.sig_view(r)
+    i < sig.types.nodes.len() && sig.types.nodes[i] is stelc.TyNode.Fn | stelc.TyNode.Closure
+}
+
+priv fn op_param_may_lend(env: stelc.Sigs, row: u32, is_trait: bool, p: stelc.SigParam) -> bool {
+    if op_param_is_callable(env, row, p.ty) { return false }
+    match p.binder {
+        stelc.Binder.Mut => true
+        stelc.Binder.Move => sig_ty_may_borrow(env, row, is_trait, p.ty)
+        stelc.Binder.View => sig_ty_may_borrow(env, row, is_trait, p.ty) || !sig_ty_by_value(env, row, is_trait, p.ty)
+    }
+}
+
+/// Effective `from` rows for bodiless operation `op` declared on signature `row`:
+/// - a written `Result` row (including `from {}`) stays verbatim;
+/// - a return type with `!holds_ref` (including bare/wrapped type params and `Self`) yields `from {}`;
+/// - a return type with `holds_ref` borrows nothing with 0 borrowable inputs, the sole input with 1,
+///   the unique non-`move` `Self` input with 2+ inputs, and is otherwise `Ambiguous`.
+pub fn effective_op_from(env: stelc.Sigs, row: u32, op: stelc.SigOp) -> EffectiveFrom {
+    if op_has_result_from(op.from) { return EffectiveFrom.Rows { rows: op.from.clone() } }
+    let out = op.from.clone()
+    let r = row.to_u64()
+    if r >= env.sig_count() {
+        out.push(stelc.SigFromRow { root: stelc.SigEscaping.Result, origins: [] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    let sig = env.sig_view(r)
+    let is_trait = sig.node is stelc.SigNode.Trait
+    if !sig_ty_holds_ref(env, row, op.ret) {
+        out.push(stelc.SigFromRow { root: stelc.SigEscaping.Result, origins: [] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    let lends: Vec<u32> = []
+    for i in 0..op.params.len() {
+        if op_param_may_lend(env, row, is_trait, op.params[i]) { lends.push(i.to_u32()) }
+    }
+    if lends.len() == 0 {
+        out.push(stelc.SigFromRow { root: stelc.SigEscaping.Result, origins: [] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    if lends.len() == 1 {
+        out.push(stelc.SigFromRow { root: stelc.SigEscaping.Result, origins: [stelc.SigSource { selection: stelc.SigSelection.Value, param: lends[0], steps: [] }] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    let self_lends: Vec<u32> = []
+    if is_trait {
+        let nodes = sig.types.nodes
+        for idx in lends {
+            let p = op.params[idx.to_u64()]
+            if !(p.binder is stelc.Binder.Move) && sig_ty_is_self(nodes, p.ty) { self_lends.push(idx) }
+        }
+    }
+    if self_lends.len() == 1 {
+        out.push(stelc.SigFromRow { root: stelc.SigEscaping.Result, origins: [stelc.SigSource { selection: stelc.SigSelection.Value, param: self_lends[0], steps: [] }] })
+        return EffectiveFrom.Rows { rows: out }
+    }
+    EffectiveFrom.Ambiguous { count: lends.len().to_u32(), multiple_self: self_lends.len() > 1 }
+}
+
+/// First ambiguity diagnostic across a `trait` or non-foreign `service` header's operations.
+pub fn check_header_op_from(env: stelc.Sigs, row: u32) -> Option<stelc.Diag> {
+    let r = row.to_u64()
+    if r >= env.sig_count() { return Option.None }
+    let sig = env.sig_view(r)
+    let ops = match sig.node {
+        stelc.SigNode.Trait { ops, .. } => ops
+        stelc.SigNode.Service { foreign: false, ops, .. } => ops
+        _ => return Option.None
+    }
+    for op in ops {
+        if effective_op_from(env, row, op) is EffectiveFrom.Ambiguous { count, multiple_self } {
+            let hint = if multiple_self {
+                "the operation ${op.name}'s result holds a borrow, and ${count} parameters can lend it (multiple `Self` parameters): name the one it lends (`-> T from { <parameter> }`), or return an owned value"
+            } else {
+                "the operation ${op.name}'s result holds a borrow, and ${count} parameters can lend it: name the one it lends (`-> T from { <parameter> }`), write `from {}` if it borrows nothing, or return an owned value"
+            }
+            return Option.Some(stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.TypeMismatch, args: [stelc.DiagArg.Word { text: hint }] })
+        }
+    }
+    Option.None
+}
+
+/// A `from` source path, translated in the op's own type table: positions, named struct fields
+/// (through `view`/`mut`) and elements. A concrete moved source must retain references; a generic
+/// moved formal (e.g. `move v: T` in `trait Sink<T> { fn eat(x: Self, move v: T) -> T from { v } }`)
+/// retains references whenever its instantiated call argument does (or stays generic), and yields
+/// `None` at non-borrowing concrete instantiations (`T = u64`) after validating `source.steps`.
+priv fn sg_from_path(g: stelc.cfg.Cfg, env: stelc.Sigs, domains: BodyDomains, n: u32, row: u32, params: Vec<stelc.SigParam>, args: Vec<stelc.cfg.Arg>, source: stelc.SigSource) -> Option<stelc.ParamPath> fails { stelc.Unsupported } {
+    let p = source.param.to_u64()
+    if p >= params.len() || p >= args.len() { fail sg_gap(n, stelc.Feature.Region) }
+    let drop_non_ref = false
+    if params[p].binder is stelc.Binder.Move {
+        let aty = sg_arg_ty(g, args[p])
+        let ai = stelc.Ordinal.index(aty)
+        let may_borrow = sg_may_borrow(domains, aty) || (ai < domains.type_own.len() && domains.type_own[ai].kind_refused is Option.Some)
+        if !may_borrow {
+            let sig = env.sig_view(row.to_u64())
+            let is_trait = sig.node is stelc.SigNode.Trait
+            if !sg_ty_has_param(sig.types, params[p].ty, is_trait) {
+                fail sg_gap(n, stelc.Feature.Region)
+            }
+            drop_non_ref = true
+        }
+    }
+    let table = row
+    let ty: Option<stelc.TyId> = Option.Some { value: params[p].ty }
+    let steps: Vec<stelc.PathStep> = []
+    for step in source.steps {
+        let node = sg_sig_node(env, table, ty, 0)
+        match step {
+            stelc.SigFromStep.Position { index } => {
+                ty = match node { Option.Some { value: stelc.TyNode.Tuple { items } } => if index.to_u64() < items.len() { Option.Some { value: items[index.to_u64()] } } else { fail sg_gap(n, stelc.Feature.Region) }, _ => Option<stelc.TyId>.None }
+                steps.push(stelc.PathStep.Field { index })
+            }
+            stelc.SigFromStep.Element => {
+                ty = match node {
+                    Option.Some { value: stelc.TyNode.Slice { elem } } | Option.Some { value: stelc.TyNode.Buf { elem } } | Option.Some { value: stelc.TyNode.Array { elem, .. } } => Option.Some { value: elem }
+                    _ => Option<stelc.TyId>.None
+                }
+                steps.push(stelc.PathStep.Element)
+            }
+            stelc.SigFromStep.Field { name } => {
+                let Option.Some { value: stelc.TyNode.Named { slot, .. } } = node else { fail sg_gap(n, stelc.Feature.Region) }
+                let next = stelc.row_from(env, table, slot) ?? fail sg_gap(n, stelc.Feature.Region)
+                let next_sig = env.sig_view(next.to_u64())
+                let stelc.SigNode.Struct { fields, repr, .. } = next_sig.node else { fail sg_gap(n, stelc.Feature.Region) }
+                let found: Option<u64> = Option.None
+                for i: u64 in 0..fields.len() { if fields[i].name == name { found = Option.Some { value: i }; break } }
+                let index = found ?? fail sg_gap(n, stelc.Feature.Region)
+                table = next
+                ty = Option.Some { value: fields[index].ty }
+                steps.push(if repr is stelc.StructRepr.Union { stelc.PathStep.UnionField { index: index.to_u32() } } else { stelc.PathStep.Field { index: index.to_u32() } })
+            }
+            stelc.SigFromStep.Rest | stelc.SigFromStep.Repeat => fail sg_gap(n, stelc.Feature.Region)
+        }
+    }
+    if drop_non_ref { return Option.None }
+    Option.Some { value: stelc.ParamPath { input: source.param, steps } }
+}
+
+/// The node `ty` names in row `table`'s own types, seen through `view`/`mut`.
+priv fn sg_sig_node(env: stelc.Sigs, table: u32, ty: Option<stelc.TyId>, depth: u32) -> Option<stelc.TyNode> {
+    let Option.Some { value: t } = ty else { return Option<stelc.TyNode>.None }
+    if depth > 8 || table.to_u64() >= env.sig_count() { return Option<stelc.TyNode>.None }
+    let sig = env.sig_view(table.to_u64())
+    let nodes = sig.types.nodes
+    let i = stelc.Ordinal.index(t)
+    if i >= nodes.len() { return Option<stelc.TyNode>.None }
+    match nodes[i] {
+        stelc.TyNode.View { elem } | stelc.TyNode.Mut { elem } => sg_sig_node(env, table, Option.Some { value: elem }, depth + 1)
+        _ => Option.Some { value: nodes[i].clone() }
+    }
+}

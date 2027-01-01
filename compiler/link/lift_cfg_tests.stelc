@@ -1,0 +1,1490 @@
+namespace stelc.link;
+
+/// The lift fixtures' types: u64 (0) and a `|view u64| -> u64` closure (1).
+priv fn lift_types() -> stelc.Types {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    stelc.Types { nodes: [stelc.TyNode.Int { signed: false, bits: 64 }, stelc.TyNode.Closure { params: [stelc.SigParam { binder: stelc.Binder.View, ty: u }], ret: u, forwards_fails: false }] }
+}
+
+/// A builder for a body returning `ret` with content hash `a`.
+priv fn lift_builder(move types: stelc.Types, ret: u64, a: u64) -> stelc.check.CfgBuilder {
+    stelc.check.CfgBuilder.start(types, stelc.Column.new<stelc.LocalId, stelc.cfg.CfgLocal>(), stelc.cfg.FnHeader { hash: stelc.Hash { a, b: 0, c: 0, d: 0 }, ret: stelc.Ordinal.of(ret), overflow: std.meta.OverflowMode.Default })
+}
+
+/// A u64 local taken by view: a parameter of the builder's own body when `param`.
+priv fn lift_local(mut b: stelc.check.CfgBuilder, param: bool) -> stelc.LocalId {
+    let id = b.add_local(stelc.cfg.CfgLocal { ty: stelc.Ordinal.of(0), binder: stelc.Binder.View })
+    if param { b.g.header.param_count += 1 }
+    id
+}
+
+/// Returns a view read of `local`.
+priv fn lift_return_local(mut b: stelc.check.CfgBuilder, local: stelc.LocalId) fails { stelc.Unsupported } {
+    let place = b.local(local)?
+    let v = b.read(place, stelc.cfg.Use.Value)?
+    b.return_value(v)?
+}
+
+/// `fn(p: u64) -> |u64| -> u64 { |q| <read> }` with hash 17: one closure in an enclosing function
+/// with an unrelated local. The closure reads its own param q (local 1), or with `outer` the
+/// enclosing param p (local 0), captured as `captures` says. Returning the wrong local would pass
+/// a type check (both are u64) but select the wrong value.
+priv fn lift_test_cfg(outer: bool, captures: Vec<stelc.LocalId>, modes: Vec<stelc.Binder>) -> stelc.cfg.Cfg fails { stelc.Unsupported } {
+    let b = lift_builder(lift_types(), 1, 17)
+    let p = lift_local(mut b, true)
+    let c = b.detached(stelc.Ordinal.of(0), 1)
+    let q = lift_local(mut c, false)
+    lift_return_local(mut c, if outer { p } else { q })?
+    let frame = stelc.check.ClosureFrame { boundary: b.g.locals.rows.len(), params: [q], captures: captures.clone(), modes: modes.clone() }
+    let f = b.closure(frame, c.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(1))?
+    b.return_value(f)?
+    b.finish(stelc.Sigs.empty())?
+}
+
+test "lift cfg compacts unrelated enclosing locals and strips the inherited header" {
+    let env = stelc.Sigs { defs: [], sigs: [], edges: [], slot: [] }
+    let g = lift_test_cfg(false, [], [])?
+    let h = g.header.hash
+    assert h.eq(stelc.Hash { a: 17, b: 0, c: 0, d: 0 })
+    let cl = g.closures.rows[0].clone()
+    cl.body.header.needs = [stelc.SlotPath { slots: [0] }]
+    cl.body.header.fails = [stelc.SlotPath { slots: [1] }]
+    cl.body.header.export_name = Option.Some("outer")
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move cl)?
+    let lifted = lift_cfg(h, g, env, 0)?
+    let out = lifted.cfg
+    out.validate()?
+    assert out.header.param_count == 1
+    assert out.locals.rows.len() == 1
+    assert out.places.rows.len() == 1
+    assert out.paths.rows.len() == 1
+    assert out.places.rows[0].root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 0
+    assert out.header.needs.len() == 0 && out.header.fails.len() == 0
+    assert out.header.budget is Option.None && out.header.group is Option.None && out.header.export_name is Option.None
+    assert out.header.hash.eq(out.compute_hash())
+    assert lifted.env.defs[0].eq(lifted.target)
+    assert !lifted.target.eq(lift_target(stelc.Hash { a: 18, ..h }, stelc.Ordinal.of(0)))
+}
+
+test "lift cfg refuses undeclared reads and invalid closure indices" {
+    let g = lift_test_cfg(true, [], [])?
+    assert lift_closure(g, 0) is Option.None
+    assert lift_closure(g, 1) is Option.None
+}
+
+test "lift cfg preserves view and mut captures and rejects duplicated or moved captures" {
+    let g = lift_test_cfg(true, [stelc.Ordinal.of(0)], [stelc.Binder.View])?
+    let out = lift_closure(g, 0) ?? fail link_stop(LinkStop.BadCallback)
+    out.validate()?
+    assert out.header.param_count == 2 && out.locals.rows.len() == 2
+    assert out.locals.rows[1].binder is stelc.Binder.View
+    assert out.places.rows[0].root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 1
+    let cl = g.closures.rows[0].clone()
+    cl.capture_modes = [stelc.Binder.Mut]
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), cl.clone())?
+    let out = lift_closure(g, 0) ?? fail link_stop(LinkStop.BadCallback)
+    assert out.locals.rows[1].binder is stelc.Binder.Mut
+    cl.capture_modes = [stelc.Binder.Move]
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), cl.clone())?
+    assert lift_closure(g, 0) is Option.None
+    cl.capture_modes = []
+    cl.captures = [stelc.Ordinal.of(1)]
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move cl)?
+    assert lift_closure(g, 0) is Option.None
+}
+
+test "cfg pack round trip preserves a closure graph and its content hash" {
+    let g = lift_test_cfg(false, [], [])?
+    let bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(g, mut bytes)
+    {
+        let r = bind.reader(bytes.view_of())?
+        let out: stelc.cfg.Cfg = bind.Pack.unpack(bytes.view_of(), mut r)?
+        bind.finished(bytes.view_of(), r)?
+        assert r.depth == 0
+        assert out.compute_hash().eq(g.compute_hash())
+        let packed: buf<u8> = std.buf.new<u8>()
+        bind.Pack.pack(out, mut packed)
+        assert packed.view_of().eq(bytes.view_of())
+        let lifted = lift_closure(out, 0) ?? fail link_stop(LinkStop.BadCallback)
+        assert lifted.locals.rows.len() == 1
+    }
+}
+
+test "cfg pack refuses recursive graphs beyond the reader depth bound" {
+    let g = lift_test_cfg(false, [], [])?
+    let bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(g, mut bytes)
+    {
+        let r = bind.reader(bytes.view_of())?
+        r.depth = 200
+        assert try { let _: stelc.cfg.Cfg = bind.Pack.unpack(bytes.view_of(), mut r)?; false } catch { std.Malformed { .. } => true }
+    }
+}
+
+test "cfg content hash ignores its stored digest and detects body edits" {
+    let g = lift_test_cfg(false, [], [])?
+    let h = g.compute_hash()
+    g.header.hash = stelc.Hash { a: 33, b: 22, c: 11, d: 1 }
+    assert h.eq(g.compute_hash())
+    let cl = g.closures.rows[0].clone()
+    cl.body.header.param_count = 9
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move cl)?
+    assert !h.eq(g.compute_hash())
+    assert g.callback_params().len() == 0
+}
+/// `fn(p: u64) -> |u64| -> (|u64| -> u64) { |a| { |b| a } }`: the checker's one flat closure table
+/// holds the inner closure first (0) and the outer one, which makes it, last (1).
+priv fn lift_nested_cfg() -> stelc.cfg.Cfg fails { stelc.Unsupported } {
+    let types = lift_types()
+    types.nodes.push(stelc.TyNode.Closure { params: [stelc.SigParam { binder: stelc.Binder.View, ty: stelc.Ordinal.of(0) }], ret: stelc.Ordinal.of(1), forwards_fails: false })
+    let b = lift_builder(types, 2, 17)
+    let _ = lift_local(mut b, true)
+    let c0 = b.detached(stelc.Ordinal.of(1), 1)
+    let a = lift_local(mut c0, false)
+    let c1 = c0.detached(stelc.Ordinal.of(0), 1)
+    let inner = lift_local(mut c1, false)
+    lift_return_local(mut c1, a)?
+    let f1 = stelc.check.ClosureFrame { boundary: c0.g.locals.rows.len(), params: [inner], captures: [a], modes: [stelc.Binder.View] }
+    let t1 = c0.closure(f1, c1.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(1))?
+    c0.return_value(t1)?
+    let f0 = stelc.check.ClosureFrame { boundary: b.g.locals.rows.len(), params: [a] }
+    let t0 = b.closure(f0, c0.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(2))?
+    b.return_value(t0)?
+    b.finish(stelc.Sigs.empty())?
+}
+
+test "lift cfg carries nested captures in the new local and closure coordinates" {
+    let g = lift_nested_cfg()?
+    assert g.closures.rows.len() == 2 && g.closures.rows[1].params == [stelc.Ordinal.of(1)] && g.closures.rows[0].captures == [stelc.Ordinal.of(1)]
+    let out = lift_closure(g, 1) ?? fail link_stop(LinkStop.BadCallback)
+    out.validate()?
+    // One local table: the nested closure's param is a row of it, so lowering finds it there.
+    assert out.locals.rows.len() == 2
+    assert out.closures.rows.len() == 1
+    assert out.closures.rows[0].body.closures.rows.len() == 0
+    assert out.closures.rows[0].captures == [stelc.Ordinal.of(0)]
+    assert out.closures.rows[0].params == [stelc.Ordinal.of(1)]
+    let inner = lift_closure(out, 0) ?? fail link_stop(LinkStop.BadCallback)
+    inner.validate()?
+    assert inner.header.param_count == 2
+    assert inner.locals.rows.len() == 2
+    assert inner.places.rows[0].root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 1
+    let bytes: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(out, mut bytes)
+    {
+        let r = bind.reader(bytes.view_of())?
+        let thawed: stelc.cfg.Cfg = bind.Pack.unpack(bytes.view_of(), mut r)?
+        bind.finished(bytes.view_of(), r)?
+        assert thawed.compute_hash().eq(out.compute_hash())
+    }
+}
+/// The BIR module a lifted fixture is written into: one BIR type per Cfg type, same index.
+priv fn lift_test_env(g: stelc.cfg.Cfg) -> stelc.cfg.WriteEnv fails { stelc.Unsupported } {
+    let module = compiler.empty_module()
+    for node in g.types.nodes {
+        module.types.push(match node {
+            stelc.TyNode.Unit => compiler.BirTypeNode.Unit
+            stelc.TyNode.Int { signed: false, bits: 64 } => compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }
+            stelc.TyNode.Array { len, elem } => compiler.BirTypeNode.Array {
+                elem: stelc.Ordinal.index(elem).to_u32(), len,
+            }
+            stelc.TyNode.Closure { params, ret, forwards_fails } => compiler.BirTypeNode.Closure { params: [compiler.BirFnParam { ty: stelc.Ordinal.index(p.ty).to_u32(), convention: stelc.binder_convention(p.binder) } for p in params], ret: stelc.Ordinal.index(ret).to_u32(), forwards_fails }
+            _ => fail link_stop(LinkStop.BadCallback)
+        })
+    }
+    let types: Vec<u32> = [i.to_u32() for i in 0..g.types.nodes.len()]
+    let header = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: types[stelc.Ordinal.index(g.header.ret)], slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: []
+    }
+    let call_refs = Map.new<stelc.cfg.OpId, u32>()
+    for i in 0..g.ops.rows.len() {
+        if g.ops.rows[i] is stelc.cfg.Op.Call || g.ops.rows[i] is stelc.cfg.Op.Closure {
+            call_refs.insert(stelc.Ordinal.of(i), module.refs.len().to_u32())
+            module.refs.push(compiler.BirRef.Callee { sym: compiler.symbol_hash(compiler.public_symbol("lift.call.$i")) })
+        }
+    }
+    stelc.cfg.WriteEnv { module, header, types, call_refs }
+}
+
+/// Every judge downstream of lifting, in order: validate, planned_graph, BIR lowering, the
+/// ownership checker and planner, the BIR writer, verify_fn and verify_bir_own.
+priv fn lift_judge(g: stelc.cfg.Cfg) fails { stelc.Unsupported, stelc.Rejected, stelc.cfg.WriteGap, compiler.InvalidBir, stelc.prove.OwnInvalid } {
+    g.validate()?
+    if !stelc.cfg.planned_graph(g) { fail link_stop(LinkStop.BadCallback) }
+    let sigs = stelc.Sigs.empty()
+    let lowered = g.clone()
+    let lower_env = lift_test_env(g)?
+    let _ = stelc.cfg.lower_bir(g, sigs, Map.new<stelc.cfg.OpId, compiler.CSignature>(), mut lowered, mut lower_env)?
+    let checked = stelc.own.check_body_full(g.clone(), sigs, [], Option<u32>.None)?
+    let env = lift_test_env(checked.cfg)?
+    let planned = stelc.own.plan_cfg(checked.cfg, sigs, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, Map.new<stelc.cfg.OpId, compiler.CSignature>(), mut env)?
+    let f = stelc.cfg.emit_bir(env, planned)?
+    compiler.verify_fn(env.module, f)?
+    stelc.prove.verify_bir_own(env.module, f)?
+}
+
+/// fn(a) -> |p1| { |p2| { |p3| p1 + p3; p2 }; p1 }: three closure levels, the innermost
+/// capturing the outermost closure's param across the middle one. The checker's flat table holds
+/// them innermost first: 0 is |p3|, 1 is |p2|, 2 is |p1|.
+priv fn lift_three_level_cfg() -> stelc.cfg.Cfg fails { stelc.Unsupported } {
+    let b = lift_builder(lift_types(), 1, 19)
+    let _ = lift_local(mut b, true)
+    let c1 = b.detached(stelc.Ordinal.of(0), 1)
+    let p1 = lift_local(mut c1, false)
+    let c2 = c1.detached(stelc.Ordinal.of(0), 1)
+    let p2 = lift_local(mut c2, false)
+    let c3 = c2.detached(stelc.Ordinal.of(0), 1)
+    let p3 = lift_local(mut c3, false)
+    let at1 = c3.local(p1)?
+    let x = c3.read(at1, stelc.cfg.Use.Value)?
+    let at3 = c3.local(p3)?
+    let y = c3.read(at3, stelc.cfg.Use.Value)?
+    let sum = c3.pure(stelc.Ordinal.of(0), stelc.cfg.Scalar.Binary { op: std.meta.BinOp.Add }, [stelc.cfg.Arg.Temp { temp: x }, stelc.cfg.Arg.Temp { temp: y }])?
+    c3.return_value(sum)?
+    let f3 = stelc.check.ClosureFrame { boundary: c2.g.locals.rows.len(), params: [p3], captures: [p1], modes: [stelc.Binder.View] }
+    let _ = c2.closure(f3, c3.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(1))?
+    lift_return_local(mut c2, p2)?
+    let f2 = stelc.check.ClosureFrame { boundary: c1.g.locals.rows.len(), params: [p2], captures: [p1], modes: [stelc.Binder.View] }
+    let _ = c1.closure(f2, c2.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(1))?
+    lift_return_local(mut c1, p1)?
+    let f1 = stelc.check.ClosureFrame { boundary: b.g.locals.rows.len(), params: [p1] }
+    let t = b.closure(f1, c1.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(1))?
+    b.return_value(t)?
+    b.finish(stelc.Sigs.empty())?
+}
+
+/// Every body of a lifted graph is flat: one closure table, one local table, every closure param
+/// a row of it (so lower_fn_bir_ty finds it) and every Op.Closure inside the table.
+priv fn lift_assert_flat(g: stelc.cfg.Cfg) needs { std.test.Asserts } {
+    for cl in g.closures.rows {
+        assert cl.body.closures.rows.len() == 0
+        assert cl.body.locals.rows.len() == g.locals.rows.len()
+        for p in cl.params { assert stelc.Ordinal.index(p) < g.locals.rows.len() }
+        for op in cl.body.ops.rows { if op is stelc.cfg.Op.Closure { closure } { assert stelc.Ordinal.index(closure) < g.closures.rows.len() } }
+    }
+}
+
+test "lift cfg keeps three nested closure levels flat and every level passes ownership and BIR" {
+    let g = lift_three_level_cfg()?
+    assert g.closures.rows.len() == 3
+    lift_judge(g)?
+    let one = lift_closure(g, 2) ?? fail link_stop(LinkStop.BadCallback)
+    assert one.header.param_count == 1
+    assert one.locals.rows.len() == 3
+    assert one.closures.rows.len() == 2
+    // Lifting renumbers the closures in the order its body reaches them: |p2| (0) captures p1
+    // and makes |p3| (1), which captures p1 across it.
+    assert one.closures.rows[0].params == [stelc.Ordinal.of(1)] && one.closures.rows[0].captures == [stelc.Ordinal.of(0)]
+    assert one.closures.rows[1].params == [stelc.Ordinal.of(2)] && one.closures.rows[1].captures == [stelc.Ordinal.of(0)]
+    assert one.closures.rows[0].body.ops.rows.any(|op| op is stelc.cfg.Op.Closure { closure } && stelc.Ordinal.index(closure) == 1)
+    lift_assert_flat(one)
+    lift_judge(one)?
+    let two = lift_closure(one, 0) ?? fail link_stop(LinkStop.BadCallback)
+    assert two.header.param_count == 2 && two.locals.rows.len() == 3
+    assert two.closures.rows.len() == 1
+    assert two.closures.rows[0].params == [stelc.Ordinal.of(2)] && two.closures.rows[0].captures == [stelc.Ordinal.of(1)]
+    lift_assert_flat(two)
+    lift_judge(two)?
+    let three = lift_closure(two, 0) ?? fail link_stop(LinkStop.BadCallback)
+    assert three.header.param_count == 2 && three.locals.rows.len() == 2 && three.closures.rows.len() == 0
+    lift_judge(three)?
+    // A middle closure lifted straight from the root shares the same flat shape.
+    let mid = lift_closure(g, 1) ?? fail link_stop(LinkStop.BadCallback)
+    assert mid.header.param_count == 2 && mid.closures.rows.len() == 1
+    lift_assert_flat(mid)
+    lift_judge(mid)?
+}
+
+test "lift cfg refuses a closure body that holds a closure table of its own" {
+    let g = lift_three_level_cfg()?
+    assert lift_closure(g, 2) is Option.Some
+    let cl = g.closures.rows[1].clone()
+    let inner = g.closures.rows[0].clone()
+    stelc.Column.append(mut cl.body.closures, move inner)
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(1), move cl)?
+    assert lift_closure(g, 2) is Option.None
+}
+
+pub fn lift_closure(enclosing: stelc.cfg.Cfg, index: u32) -> Option<stelc.cfg.Cfg> {
+    match try lift_cfg_body(enclosing, index, stelc.Sigs.empty(), .None) {
+        .Ok((g, _)) => .Some(g)
+        .Err(_) => .None
+    }
+}
+
+
+/// `fn(p: u64) -> |u64| -> u64 { |q| { touch(q, || p) } }` with the closure body naming an unrelated
+/// enclosing local `u` first, so lifting drops its place and renumbers the rest. The body carries
+/// the frame the spliced `touch` left (`q` as a view argument, `p` as a block literal capture) and
+/// two kept literal bodies, only the first of them named by a splice.
+priv fn lift_spliced_cfg() -> stelc.cfg.Cfg fails { stelc.Unsupported, NotFound } {
+    let b = lift_builder(lift_types(), 1, 23)
+    let p = lift_local(mut b, true)
+    let u = lift_local(mut b, false)
+    let c = b.detached(stelc.Ordinal.of(0), 1)
+    let q = lift_local(mut c, false)
+    let _ = c.local(u)?
+    let pp = c.local(p)?
+    let qp = c.local(q)?
+    lift_return_local(mut c, q)?
+    let lit = b.detached(stelc.Ordinal.of(0), 0)
+    lift_return_local(mut lit, p)?
+    let kept = lit.finish(stelc.Sigs.empty())?
+    let body = c.finish(stelc.Sigs.empty())?
+    let frame = stelc.check.ClosureFrame { boundary: b.g.locals.rows.len(), params: [q], captures: [p], modes: [stelc.Binder.View] }
+    let f = b.closure(frame, body, stelc.Ordinal.of(1))?
+    b.return_value(f)?
+    let g = b.finish(stelc.Sigs.empty())?
+    kept.types = g.types.clone()
+    kept.locals = g.locals.clone()
+    let cl = g.closures.rows[0].clone()
+    let facts = stelc.cfg.CfgClosure { params: [], captures: [p], capture_modes: [stelc.Binder.View], ret: stelc.Ordinal.of(0), body: kept }
+    cl.body.capture_facts = [facts.clone(), facts]
+    cl.body.spliced_calls = [stelc.cfg.SplicedCallSite { callee: stelc.Callee.Slot { slot: 0 }, args: [stelc.cfg.SplicedArg { binder: stelc.Binder.View, place: Option.Some(qp) }], captures: [stelc.cfg.SplicedCapture { place: pp, facts: 0, row: 0 }], entry: Option.Some(stelc.Ordinal.of(0)) }]
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move cl)?
+    g
+}
+
+test "#149 R2: lifting a closure moves its spliced call frame and kept literal bodies into the lifted coordinates" {
+    let g = lift_spliced_cfg()?
+    g.validate()?
+    assert g.closures.rows[0].body.places.rows.len() == 3
+    let out = lift_closure(g, 0) ?? fail link_stop(LinkStop.BadCallback)
+    out.validate()?
+    // `u`'s place goes with `u`: the frame's places are renumbered with the body's.
+    assert out.locals.rows.len() == 2
+    assert out.places.rows.len() == 2
+    let sc = out.spliced_calls[0].clone()
+    assert sc.entry == Option.Some(stelc.Ordinal.of(0))
+    assert sc.args[0].place is Option.Some(a) && (out.place(a).root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 0)
+    assert sc.captures[0].facts == 0 && sc.captures[0].row == 0
+    assert out.place(sc.captures[0].place).root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 1
+    // Only the kept body a splice names comes along, in the lifted local table.
+    assert out.capture_facts.len() == 1
+    let kept = out.capture_facts[0].clone()
+    assert kept.captures == [stelc.Ordinal.of(1)]
+    assert kept.body.locals.rows.len() == out.locals.rows.len()
+    assert kept.body.places.rows.len() == 1
+    assert kept.body.places.rows[0].root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 1
+    assert out.header.hash.eq(out.compute_hash())
+}
+
+test "lift cfg remaps a closure body's scope end to its lifted locals and drops the enclosing ones" {
+    let b = lift_builder(lift_types(), 1, 19)
+    let p = lift_local(mut b, true)
+    let c = b.detached(stelc.Ordinal.of(0), 1)
+    let q = lift_local(mut c, false)
+    let r = lift_local(mut c, false)
+    // `let r = q; ..` inside the closure: r's scope ends in the body, naming the enclosing p too
+    // as a marker copied from its parent would.
+    let qp = c.local(q)?
+    let qv = c.read(qp, stelc.cfg.Use.Value)?
+    let rp = c.local(r)?
+    let _ = c.emit(stelc.cfg.Op.Fill { dst: rp, src: qv })?
+    let _ = c.emit(stelc.cfg.Op.ScopeEnd { locals: [r, p] })?
+    lift_return_local(mut c, q)?
+    let frame = stelc.check.ClosureFrame { boundary: b.g.locals.rows.len(), params: [q], captures: [], modes: [] }
+    let f = b.closure(frame, c.finish(stelc.Sigs.empty())?, stelc.Ordinal.of(1))?
+    b.return_value(f)?
+    let g = b.finish(stelc.Sigs.empty())?
+    let out = lift_closure(g, 0) ?? fail link_stop(LinkStop.BadCallback)
+    out.validate()?
+    assert out.locals.rows.len() == 2
+    let ends: Vec<Vec<stelc.LocalId>> = []
+    for op in out.ops.rows { if op is stelc.cfg.Op.ScopeEnd { locals } { ends.push(locals.clone()) } }
+    assert ends.len() == 1
+    assert ends[0].len() == 1
+    assert stelc.Ordinal.index(ends[0][0]) == 1
+}
+
+test "lift cfg remaps every op operand kind and refuses SelfRef" {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let p: stelc.LocalId = stelc.Ordinal.of(0)
+    let q: stelc.LocalId = stelc.Ordinal.of(1)
+    let src = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: lift_types() }
+    stelc.Column.append(mut src.locals, stelc.cfg.CfgLocal { ty: u, binder: stelc.Binder.View })
+    stelc.Column.append(mut src.locals, stelc.cfg.CfgLocal { ty: u, binder: stelc.Binder.View })
+    stelc.Column.append(mut src.paths, stelc.cfg.Path { root: stelc.cfg.Root.Local { local: p }, steps: [], up: Option.None })
+    stelc.Column.append(mut src.paths, stelc.cfg.Path { root: stelc.cfg.Root.Local { local: q }, steps: [], up: Option.None })
+    stelc.Column.append(mut src.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: p }, steps: [], ty: u, path: stelc.Ordinal.of(0), up: Option.None })
+    stelc.Column.append(mut src.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: q }, steps: [], ty: u, path: stelc.Ordinal.of(1), up: Option.None })
+    stelc.Column.append(mut src.uses, stelc.cfg.UseSite { place: stelc.Ordinal.of(0), how: stelc.cfg.Use.View, op: stelc.Ordinal.of(0) })
+    stelc.Column.append(mut src.uses, stelc.cfg.UseSite { place: stelc.Ordinal.of(1), how: stelc.cfg.Use.View, op: stelc.Ordinal.of(1) })
+    let s1: stelc.cfg.UseId = stelc.Ordinal.of(1)
+    let t0: stelc.cfg.TempId = stelc.Ordinal.of(0)
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Read { dst: t0, site: s1 })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Fill { dst: stelc.Ordinal.of(1), src: t0 })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Bind { local: q, site: s1 })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Call { dst: t0, callee: stelc.Callee.Local { local: 1 }, args: [.Site(s1), .Temp(t0)], type_args: [u], evidence: [stelc.Ordinal.of(0)], conventions: [.View, .Move] })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Intrinsic { dst: t0, row: .StrLen, args: [.Site(s1)], type_args: [u] })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Pure { dst: t0, scalar: .Const(.Local(1)), args: [.Site(s1)], traps: true })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.Closure { dst: t0, closure: stelc.Ordinal.of(2), captures: [s1] })
+    stelc.Column.append(mut src.ops, stelc.cfg.Op.ScopeEnd { locals: [q, p] })
+
+    let map = Map.new<stelc.LocalId, stelc.LocalId>()
+    map.insert(q, stelc.Ordinal.of(0))
+    let locals = stelc.Column.new<stelc.LocalId, stelc.cfg.CfgLocal>()
+    stelc.Column.append(mut locals, stelc.cfg.CfgLocal { ty: u, binder: stelc.Binder.View })
+    let ids = Map.new<stelc.ClosureId, stelc.ClosureId>()
+    ids.insert(stelc.Ordinal.of(2), stelc.Ordinal.of(0))
+    let out = lift_project(src, map, locals, ids, .NoSelfRef)?
+    let s0: stelc.cfg.UseId = stelc.Ordinal.of(0)
+    assert out.ops.rows[0] == stelc.cfg.Op.Read { dst: t0, site: s0 }
+    assert out.ops.rows[1] == stelc.cfg.Op.Fill { dst: stelc.Ordinal.of(0), src: t0 }
+    assert out.ops.rows[2] == stelc.cfg.Op.Bind { local: stelc.Ordinal.of(0), site: s0 }
+    assert out.ops.rows[3] == stelc.cfg.Op.Call { dst: t0, callee: stelc.Callee.Local { local: 0 }, args: [.Site(s0), .Temp(t0)], type_args: [u], evidence: [stelc.Ordinal.of(0)], conventions: [.View, .Move] }
+    assert out.ops.rows[4] == stelc.cfg.Op.Intrinsic { dst: t0, row: .StrLen, args: [.Site(s0)], type_args: [u] }
+    assert out.ops.rows[5] == stelc.cfg.Op.Pure { dst: t0, scalar: .Const(.Local(0)), args: [.Site(s0)], traps: true }
+    assert out.ops.rows[6] == stelc.cfg.Op.Closure { dst: t0, closure: stelc.Ordinal.of(0), captures: [s0] }
+    assert out.ops.rows[7] == stelc.cfg.Op.ScopeEnd { locals: [stelc.Ordinal.of(0)] }
+
+    let bad = src.clone()
+    stelc.Column.append(mut bad.ops, stelc.cfg.Op.Call { dst: t0, callee: stelc.Callee.SelfRef, args: [], type_args: [], evidence: [], conventions: [] })
+    assert (try lift_project(bad, map, locals, ids, .NoSelfRef)) is .Err(_)
+
+    let bad_up = src.clone()
+    stelc.Column.append(mut bad_up.paths, stelc.cfg.Path { root: stelc.cfg.Root.Local { local: q }, steps: [], up: Option.Some(stelc.Ordinal.of(99)) })
+    assert (try lift_project(bad_up, map, locals, ids, .NoSelfRef)) is .Err(_)
+
+    let bad_path = src.clone()
+    stelc.Column.append(mut bad_path.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: q }, steps: [], ty: u, path: stelc.Ordinal.of(99), up: Option.None })
+    assert (try lift_project(bad_path, map, locals, ids, .NoSelfRef)) is .Err(_)
+
+    let bad_pup = src.clone()
+    stelc.Column.append(mut bad_pup.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: q }, steps: [], ty: u, path: stelc.Ordinal.of(1), up: Option.Some(stelc.Ordinal.of(99)) })
+    let bad_use = src.clone()
+    stelc.Column.append(mut bad_use.uses, stelc.cfg.UseSite { place: stelc.Ordinal.of(99), how: stelc.cfg.Use.View, op: stelc.Ordinal.of(0) })
+    let bad_sarg = src.clone()
+    bad_sarg.spliced_calls.push(stelc.cfg.SplicedCallSite {
+        callee: stelc.Callee.Local { local: 1 },
+        args: [stelc.cfg.SplicedArg { binder: .View, place: Option.Some(stelc.Ordinal.of(99)) }],
+    })
+    let bad_scap = src.clone()
+    bad_scap.capture_facts.push(stelc.cfg.CfgClosure { params: [], captures: [q], capture_modes: [stelc.Binder.View], ret: u, body: stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: lift_types() } })
+    bad_scap.spliced_calls.push(stelc.cfg.SplicedCallSite {
+        callee: stelc.Callee.Local { local: 1 },
+        captures: [stelc.cfg.SplicedCapture { place: stelc.Ordinal.of(99), facts: 0u32, row: 0u32 }],
+    })
+    for bg in [bad_pup, bad_use, bad_sarg, bad_scap] {
+        let r = try lift_project(bg, map, locals, ids, .NoSelfRef)
+        assert r is .Err(stelc.Unsupported { feature: .Link(.BadCallback), .. })
+    }
+}
+
+test "lift_cfg inserts publish bool before captures for adapted closures and keeps sig non-forwarding" {
+    let parent_h = stelc.Hash { a: 910, b: 0, c: 0, d: 0 }
+    let env = stelc.Sigs { defs: [], sigs: [], edges: [], slot: [] }
+    let enc_cfg = lift_test_cfg(true, [stelc.Ordinal.of(0)], [stelc.Binder.View])?
+    let cl0 = enc_cfg.closure(stelc.Ordinal.of(0))
+    cl0.adapter = stelc.cfg.CallbackAdapter.Infallible
+    stelc.put(mut enc_cfg.closures, stelc.Ordinal.of(0), move cl0) ?? { assert false; return () }
+    let lifted = lift_cfg(parent_h, enc_cfg, env, 0u32)?
+    assert lifted.cfg.header.adapter is stelc.cfg.CallbackAdapter.Infallible
+    assert lifted.cfg.header.publish_local == Option.Some(1u32)
+    assert lifted.cfg.header.lifted
+    assert lifted.cfg.header.param_count == 3u32
+    assert lifted.cfg.types.nodes[stelc.Ordinal.index(lifted.cfg.locals.rows[1].ty)] is stelc.TyNode.Bool
+    assert lifted.cfg.locals.rows[1].binder is stelc.Binder.View
+    assert lifted.cfg.locals.rows[2].binder is stelc.Binder.View
+    let stelc.SigNode.Fn { params, fails, forwards_fails, .. } = lifted.sig.node else { assert false; return () }
+    assert params.len() == 3 && fails.len() == 0 && !forwards_fails
+    assert lifted.sig.types.nodes[stelc.Ordinal.index(params[1].ty)] is stelc.TyNode.Bool
+}
+
+test "lift_cfg threads publish through Infallible adapters and binds pub_flag to own publish param" {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let b_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let cl_ty: stelc.TyId = stelc.Ordinal.of(2)
+    let types = stelc.Types {
+        nodes: [
+            stelc.TyNode.Int { signed: false, bits: 64 },
+            stelc.TyNode.Bool,
+            stelc.TyNode.Closure { params: [stelc.SigParam { binder: stelc.Binder.View, ty: u }], ret: u, forwards_fails: true },
+        ],
+    }
+    let env = stelc.Sigs { defs: [], sigs: [], edges: [], slot: [] }
+    // Enclosing fn with outer param p0, parent closure (Infallible/SuppressPublish/Forwarding)
+    // containing: (a) a pure Infallible child, (b) a forwarding-capable Infallible child wrapping a Forwarding grandchild.
+    let top = lift_builder(types.clone(), 0, 911)
+    let _p0 = lift_local(mut top, true)
+    let parent = top.detached(u, 1)
+    let px = lift_local(mut parent, false)
+    let pub_flag = parent.add_local(stelc.cfg.CfgLocal { ty: b_ty, binder: stelc.Binder.Move })
+    parent.g.header.publish_local = Option.Some(stelc.Ordinal.index(pub_flag).to_u32())
+    let t_one = parent.temp(b_ty)
+    let _ = parent.emit(stelc.cfg.Op.Pure { dst: t_one, scalar: stelc.cfg.Scalar.Lit { bits: 1 }, args: [], traps: false })?
+    let flag_pl = parent.local(pub_flag)?
+    let _ = parent.emit(stelc.cfg.Op.Fill { dst: flag_pl, src: t_one })?
+
+    // (a) Pure Infallible child: |y| y
+    let pure_c = parent.detached(u, 1)
+    let py = lift_local(mut pure_c, false)
+    lift_return_local(mut pure_c, py)?
+    let pure_frame = stelc.check.ClosureFrame { boundary: parent.g.locals.rows.len(), params: [py] }
+    let _pure_t = parent.closure_owned(move pure_frame, pure_c.finish(env)?, cl_ty, Option.None, stelc.cfg.CallbackAdapter.Infallible)?
+
+    // (b) Forwarding-capable Infallible child wrapping a Forwarding grandchild: |z| { || z; z }
+    let mid_c = parent.detached(u, 1)
+    let mz = lift_local(mut mid_c, false)
+    let gc = mid_c.detached(u, 1)
+    let gx = lift_local(mut gc, false)
+    lift_return_local(mut gc, gx)?
+    let gc_frame = stelc.check.ClosureFrame { boundary: mid_c.g.locals.rows.len(), params: [gx] }
+    let _gc_t = mid_c.closure_owned(move gc_frame, gc.finish(env)?, cl_ty, Option.None, stelc.cfg.CallbackAdapter.Forwarding)?
+    lift_return_local(mut mid_c, mz)?
+    let mid_frame = stelc.check.ClosureFrame { boundary: parent.g.locals.rows.len(), params: [mz] }
+    let _mid_t = parent.closure_owned(move mid_frame, mid_c.finish(env)?, cl_ty, Option.None, stelc.cfg.CallbackAdapter.Infallible)?
+
+    lift_return_local(mut parent, px)?
+    let p_frame = stelc.check.ClosureFrame { boundary: top.g.locals.rows.len(), params: [px] }
+    let _p_t = top.closure_owned(move p_frame, parent.finish(env)?, cl_ty, Option.None, stelc.cfg.CallbackAdapter.Forwarding)?
+    lift_return_local(mut top, _p0)?
+    let base_enc = top.finish(env)?
+
+    let parent_idx: u32 = (base_enc.closures.rows.len() - 1).to_u32()
+    // 1. Dynamic Forwarding parent: pure child stays Infallible, forwarding-capable child promotes
+    //    to PropagatePublish with pub_src appended, and parent's pub_flag copies own pub_id (local 1).
+    let lifted_fwd = lift_cfg(stelc.Hash { a: 911, b: 0, c: 0, d: 0 }, base_enc, env, parent_idx)?
+    assert lifted_fwd.cfg.header.adapter is stelc.cfg.CallbackAdapter.Forwarding
+    let saw_pure_inf = false
+    let saw_mid_prop = false
+    for cl in lifted_fwd.cfg.closures.rows {
+        if cl.adapter is stelc.cfg.CallbackAdapter.Infallible && cl.captures.len() == 0 { saw_pure_inf = true }
+        if cl.adapter is stelc.cfg.CallbackAdapter.PropagatePublish && cl.captures.len() == 1 { saw_mid_prop = true }
+    }
+    assert saw_pure_inf && saw_mid_prop
+    // Verify parent's Op.Fill into lifted pub_flag now reads pub_id (local 1) via Use.Copy.
+    let saw_copy_pub = false
+    for u_site in lifted_fwd.cfg.uses.rows {
+        let pv = lifted_fwd.cfg.place_view(u_site.place)
+        if u_site.how is stelc.cfg.Use.Copy && pv.steps.len() == 0 && pv.root is stelc.cfg.Root.Local { local } && stelc.Ordinal.index(local) == 1 {
+            saw_copy_pub = true
+        }
+    }
+    assert saw_copy_pub
+
+    // 2. SuppressPublish parent: downgrades BOTH direct child Infallible closures to SuppressPublish.
+    let sup_enc = base_enc.clone()
+    let pcl = sup_enc.closure(stelc.Ordinal.of(parent_idx.to_u64()))
+    pcl.adapter = stelc.cfg.CallbackAdapter.SuppressPublish
+    stelc.put(mut sup_enc.closures, stelc.Ordinal.of(parent_idx.to_u64()), move pcl) ?? { assert false; return () }
+    let lifted_sup = lift_cfg(stelc.Hash { a: 912, b: 0, c: 0, d: 0 }, sup_enc, env, parent_idx)?
+    assert lifted_sup.cfg.header.adapter is stelc.cfg.CallbackAdapter.SuppressPublish
+    let sup_children = 0u64
+    for op in lifted_sup.cfg.ops.rows {
+        if op is stelc.cfg.Op.Closure { closure, .. } {
+            assert lifted_sup.cfg.closure_view(closure).adapter is stelc.cfg.CallbackAdapter.SuppressPublish
+            sup_children += 1
+        }
+    }
+    assert sup_children == 2u64
+}
+
+test "b1219: lift_cfg populates TyNode.Bool in capture_facts and nested closures when no bool is in scope" {
+    // 1. Standard spliced closure from `lift_spliced_cfg()` (only u64 + closure in types, no bool).
+    let g = lift_spliced_cfg()?
+    g.validate()?
+    let cl = g.closures.rows[0].clone()
+    cl.adapter = stelc.cfg.CallbackAdapter.Infallible
+    // Also attach a nested inner closure inside `capture_facts[0].body` with an extra distinct type
+    // at index `pub_ty_idx` so the non-matching `types.len() != pub_ty_idx` branch is exercised too.
+    let inner_b = lift_builder(lift_types(), 0, 29)
+    let ip = lift_local(mut inner_b, true)
+    lift_return_local(mut inner_b, ip)?
+    let inner_cfg = inner_b.finish(stelc.Sigs.empty())?
+    inner_cfg.types.nodes.push(stelc.TyNode.Unit)
+    inner_cfg.locals = g.locals.clone()
+    stelc.Column.append(mut cl.body.capture_facts[0].body.closures, stelc.cfg.CfgClosure {
+        params: [],
+        captures: [stelc.Ordinal.of(0)],
+        capture_modes: [stelc.Binder.View],
+        ret: stelc.Ordinal.of(0),
+        body: inner_cfg,
+    })
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move cl)?
+    g.validate()?
+
+    let lifted = lift_cfg(stelc.Hash { a: 23, b: 0, c: 0, d: 0 }, g, stelc.Sigs.empty(), 0u32)?
+    let out = lifted.cfg
+    out.validate()?
+    // publish param sits at local index 1 (after single closure param `q` at 0); Bool appended at ty 2.
+    assert out.capture_facts.len() == 1
+    let cf = out.capture_facts[0].body
+    assert cf.types.nodes.len() == 3 && cf.types.nodes[2] is stelc.TyNode.Bool
+    assert cf.locals.rows[1].ty == stelc.Ordinal.of(2)
+    // Nested closure inside capture_facts kept `Unit` at ty 2 (no TyId shift), appended `Bool` at 3,
+    // and re-pointed its unreferenced publish local (index 1) to ty 3.
+    let nested = cf.closures.rows[0].body
+    assert nested.types.nodes[2] is stelc.TyNode.Unit
+    assert nested.types.nodes[3] is stelc.TyNode.Bool
+    assert nested.locals.rows[1].ty == stelc.Ordinal.of(3)
+}
+
+/// Build a flat `Cfg` for `lift_thread_publish` duplicate-`Op.Closure` tests:
+/// - closure 0 (`.Forwarding`, captures `[cap_x]`, implicit view mode) referenced by ops 0 and 1
+/// - closure 1 (forwarding-capable `.Infallible`, calls local 2) referenced by ops 2 and 3
+/// - closure 2 (already `.PropagatePublish`, captures `[cap_x]`) referenced by ops 4 and 5
+/// - closure 3 (non-forwarding `.Infallible`, no captures) referenced by op 6
+priv fn lift_thread_multi_op_fixture() -> stelc.cfg.Cfg {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let b_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let cl_ty: stelc.TyId = stelc.Ordinal.of(2)
+    let types = stelc.Types {
+        nodes: [
+            stelc.TyNode.Int { signed: false, bits: 64 },
+            stelc.TyNode.Bool,
+            stelc.TyNode.Closure { params: [stelc.SigParam { binder: stelc.Binder.View, ty: u }], ret: u, forwards_fails: true },
+        ],
+    }
+    let locals = stelc.Column.new<stelc.LocalId, stelc.cfg.CfgLocal>()
+    let cap_x = stelc.push_id(mut locals, stelc.cfg.CfgLocal { ty: u, binder: stelc.Binder.View })
+    let _pub_src = stelc.push_id(mut locals, stelc.cfg.CfgLocal { ty: b_ty, binder: stelc.Binder.View })
+    let _fwd_cb = stelc.push_id(mut locals, stelc.cfg.CfgLocal { ty: cl_ty, binder: stelc.Binder.View })
+    let p_loc = stelc.push_id(mut locals, stelc.cfg.CfgLocal { ty: u, binder: stelc.Binder.View })
+
+    let g = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: types.clone(), locals: locals.clone() }
+    let x_path = stelc.push_id(mut g.paths, stelc.cfg.Path { root: stelc.cfg.Root.Local { local: cap_x }, steps: [], up: Option.None })
+    let x_place = stelc.push_id(mut g.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: cap_x }, steps: [], ty: u, path: x_path, up: Option.None })
+
+    let empty_body = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: types.clone(), locals: locals.clone() }
+    let _ = stelc.push_id(mut empty_body.blocks, stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Unreachable, loop_head: Option.None })
+
+    let fwd_body = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: types.clone(), locals: locals.clone() }
+    let tu = stelc.push_id(mut fwd_body.temps, u)
+    let tr = stelc.push_id(mut fwd_body.temps, u)
+    let fo0 = stelc.push_id(mut fwd_body.ops, stelc.cfg.Op.Pure { dst: tu, scalar: stelc.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false })
+    let fo1 = stelc.push_id(mut fwd_body.ops, stelc.cfg.Op.Call { dst: tr, callee: stelc.Callee.Local { local: 2 }, args: [.Temp(tu)], type_args: [], evidence: [], conventions: [.View] })
+    let _ = stelc.push_id(mut fwd_body.blocks, stelc.cfg.Block { ops: [fo0, fo1], term: stelc.cfg.Term.Unreachable, loop_head: Option.None })
+
+    let c_fwd = stelc.push_id(mut g.closures, stelc.cfg.CfgClosure { params: [p_loc], captures: [cap_x], capture_modes: [], ret: u, body: empty_body.clone(), adapter: stelc.cfg.CallbackAdapter.Forwarding })
+    let c_inf_fwd = stelc.push_id(mut g.closures, stelc.cfg.CfgClosure { params: [p_loc], captures: [], capture_modes: [], ret: u, body: fwd_body, adapter: stelc.cfg.CallbackAdapter.Infallible })
+    let c_already = stelc.push_id(mut g.closures, stelc.cfg.CfgClosure { params: [p_loc], captures: [cap_x], capture_modes: [stelc.Binder.View], ret: u, body: empty_body.clone(), adapter: stelc.cfg.CallbackAdapter.PropagatePublish })
+    let c_pure = stelc.push_id(mut g.closures, stelc.cfg.CfgClosure { params: [p_loc], captures: [], capture_modes: [], ret: u, body: empty_body, adapter: stelc.cfg.CallbackAdapter.Infallible })
+
+    let sx0 = stelc.push_id(mut g.uses, stelc.cfg.UseSite { place: x_place, how: stelc.cfg.Use.View, op: stelc.Ordinal.of(0) })
+    let sx1 = stelc.push_id(mut g.uses, stelc.cfg.UseSite { place: x_place, how: stelc.cfg.Use.View, op: stelc.Ordinal.of(1) })
+    let sx4 = stelc.push_id(mut g.uses, stelc.cfg.UseSite { place: x_place, how: stelc.cfg.Use.View, op: stelc.Ordinal.of(4) })
+    let sx5 = stelc.push_id(mut g.uses, stelc.cfg.UseSite { place: x_place, how: stelc.cfg.Use.View, op: stelc.Ordinal.of(5) })
+
+    let t0 = stelc.push_id(mut g.temps, cl_ty)
+    let t1 = stelc.push_id(mut g.temps, cl_ty)
+    let t2 = stelc.push_id(mut g.temps, cl_ty)
+    let t3 = stelc.push_id(mut g.temps, cl_ty)
+    let t4 = stelc.push_id(mut g.temps, cl_ty)
+    let t5 = stelc.push_id(mut g.temps, cl_ty)
+    let t6 = stelc.push_id(mut g.temps, cl_ty)
+
+    let o0 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t0, closure: c_fwd, captures: [sx0] })
+    let o1 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t1, closure: c_fwd, captures: [sx1] })
+    let o2 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t2, closure: c_inf_fwd, captures: [] })
+    let o3 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t3, closure: c_inf_fwd, captures: [] })
+    let o4 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t4, closure: c_already, captures: [sx4] })
+    let o5 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t5, closure: c_already, captures: [sx5] })
+    let o6 = stelc.push_id(mut g.ops, stelc.cfg.Op.Closure { dst: t6, closure: c_pure, captures: [] })
+    let _ = stelc.push_id(mut g.blocks, stelc.cfg.Block { ops: [o0, o1, o2, o3, o4, o5, o6], term: stelc.cfg.Term.Unreachable, loop_head: Option.None })
+    g
+}
+
+test "lift_thread_publish appends pub_src to every Op.Closure sharing a promoted closure row" {
+    let g = lift_thread_multi_op_fixture()
+    g.validate()?
+    let cap_x: stelc.LocalId = stelc.Ordinal.of(0)
+    let pub_src: stelc.LocalId = stelc.Ordinal.of(1)
+    let b_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let places_before = g.places.rows.len()
+    let sx0: stelc.cfg.UseId = stelc.Ordinal.of(0)
+    let sx1: stelc.cfg.UseId = stelc.Ordinal.of(1)
+    let sx4: stelc.cfg.UseId = stelc.Ordinal.of(2)
+    let sx5: stelc.cfg.UseId = stelc.Ordinal.of(3)
+
+    lift_thread_publish(mut g, stelc.cfg.CallbackAdapter.Forwarding, pub_src, b_ty)?
+    g.validate()?
+    assert g.places.rows.len() == places_before + 1
+
+    // Closure 0 (.Forwarding): promoted once, capture_modes backfilled and pub_src appended once.
+    assert g.closures.rows[0].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[0].captures == [cap_x, pub_src]
+    assert g.closures.rows[0].capture_modes.len() == 2
+    assert g.closures.rows[0].capture_modes[0] is stelc.Binder.View
+    assert g.closures.rows[0].capture_modes[1] is stelc.Binder.View
+
+    // Both Op.Closure ops for closure 0 received a trailing Use.View site sharing pub_place.
+    let stelc.cfg.Op.Closure { captures: caps0, .. } = g.ops.rows[0] else { assert false; return () }
+    let stelc.cfg.Op.Closure { captures: caps1, .. } = g.ops.rows[1] else { assert false; return () }
+    assert caps0.len() == 2 && caps0[0] == sx0
+    assert caps1.len() == 2 && caps1[0] == sx1
+    let u0 = g.uses.rows[stelc.Ordinal.index(caps0[1])]
+    let u1 = g.uses.rows[stelc.Ordinal.index(caps1[1])]
+    assert u0.op == stelc.Ordinal.of(0) && u1.op == stelc.Ordinal.of(1)
+    assert u0.how is stelc.cfg.Use.View && u1.how is stelc.cfg.Use.View
+    assert u0.place == u1.place
+    let pub_place = u0.place
+    assert g.places.rows[stelc.Ordinal.index(pub_place)].root is stelc.cfg.Root.Local { local } && local == pub_src
+    assert g.places.rows[stelc.Ordinal.index(pub_place)].ty == b_ty
+
+    // Closure 1 (forwarding-capable .Infallible): promoted once, both Op.Closure ops updated.
+    assert g.closures.rows[1].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[1].captures == [pub_src]
+    assert g.closures.rows[1].capture_modes.len() == 1
+    assert g.closures.rows[1].capture_modes[0] is stelc.Binder.View
+    let stelc.cfg.Op.Closure { captures: caps2, .. } = g.ops.rows[2] else { assert false; return () }
+    let stelc.cfg.Op.Closure { captures: caps3, .. } = g.ops.rows[3] else { assert false; return () }
+    assert caps2.len() == 1 && caps3.len() == 1
+    let u2 = g.uses.rows[stelc.Ordinal.index(caps2[0])]
+    let u3 = g.uses.rows[stelc.Ordinal.index(caps3[0])]
+    assert u2.op == stelc.Ordinal.of(2) && u3.op == stelc.Ordinal.of(3)
+    assert u2.how is stelc.cfg.Use.View && u3.how is stelc.cfg.Use.View
+    assert u2.place == pub_place && u3.place == pub_place
+
+    // Closure 2 (already .PropagatePublish) and closure 3 (non-forwarding .Infallible) stay untouched.
+    assert g.closures.rows[2].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[2].captures == [cap_x]
+    assert g.closures.rows[2].capture_modes.len() == 1
+    let stelc.cfg.Op.Closure { captures: caps4, .. } = g.ops.rows[4] else { assert false; return () }
+    let stelc.cfg.Op.Closure { captures: caps5, .. } = g.ops.rows[5] else { assert false; return () }
+    assert caps4 == [sx4] && caps5 == [sx5]
+    assert g.closures.rows[3].adapter is stelc.cfg.CallbackAdapter.Infallible
+    assert g.closures.rows[3].captures.len() == 0
+    assert g.closures.rows[3].capture_modes.len() == 0
+    let stelc.cfg.Op.Closure { captures: caps6, .. } = g.ops.rows[6] else { assert false; return () }
+    assert caps6.len() == 0
+
+    // Re-running on already-promoted closures adds nothing because patched is per-call.
+    let uses_after = g.uses.rows.len()
+    lift_thread_publish(mut g, stelc.cfg.CallbackAdapter.PropagatePublish, pub_src, b_ty)?
+    assert g.uses.rows.len() == uses_after
+    assert g.places.rows.len() == places_before + 1
+    assert g.closures.rows[0].captures == [cap_x, pub_src]
+}
+
+test "lift_thread_publish under SuppressPublish downgrades shared closure without adding captures" {
+    let g = lift_thread_multi_op_fixture()
+    g.validate()?
+    let cap_x: stelc.LocalId = stelc.Ordinal.of(0)
+    let pub_src: stelc.LocalId = stelc.Ordinal.of(1)
+    let b_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let places_before = g.places.rows.len()
+    let uses_before = g.uses.rows.len()
+    let sx0: stelc.cfg.UseId = stelc.Ordinal.of(0)
+    let sx1: stelc.cfg.UseId = stelc.Ordinal.of(1)
+
+    lift_thread_publish(mut g, stelc.cfg.CallbackAdapter.SuppressPublish, pub_src, b_ty)?
+    g.validate()?
+    assert g.places.rows.len() == places_before
+    assert g.uses.rows.len() == uses_before
+
+    assert g.closures.rows[0].adapter is stelc.cfg.CallbackAdapter.SuppressPublish
+    assert g.closures.rows[0].captures == [cap_x]
+    assert g.closures.rows[0].capture_modes.len() == 0
+    assert g.closures.rows[1].adapter is stelc.cfg.CallbackAdapter.SuppressPublish
+    assert g.closures.rows[1].captures.len() == 0
+    assert g.closures.rows[2].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[2].captures == [cap_x]
+    assert g.closures.rows[3].adapter is stelc.cfg.CallbackAdapter.SuppressPublish
+    assert g.closures.rows[3].captures.len() == 0
+
+    let stelc.cfg.Op.Closure { captures: caps0, .. } = g.ops.rows[0] else { assert false; return () }
+    let stelc.cfg.Op.Closure { captures: caps1, .. } = g.ops.rows[1] else { assert false; return () }
+    let stelc.cfg.Op.Closure { captures: caps2, .. } = g.ops.rows[2] else { assert false; return () }
+    let stelc.cfg.Op.Closure { captures: caps3, .. } = g.ops.rows[3] else { assert false; return () }
+    assert caps0 == [sx0] && caps1 == [sx1]
+    assert caps2.len() == 0 && caps3.len() == 0
+}
+
+/// Append a valid `Op.Closure` referencing `target_idx` (using `host_idx`'s matching locals) to
+/// `g.closures.rows[host_idx].body` for nested shared-closure tests.
+priv fn lift_thread_append_nested_op(mut g: stelc.cfg.Cfg, host_idx: u64, target_idx: u64) fails { stelc.Unsupported } {
+    let cl_ty: stelc.TyId = stelc.Ordinal.of(2)
+    let target_caps: Vec<stelc.LocalId> = []
+    for cap in g.closures.rows[target_idx].captures { target_caps.push(cap) }
+    let crows = stelc.Column.take_rows(mut g.closures)
+    let op_id: stelc.cfg.OpId = stelc.Ordinal.of(crows[host_idx].body.ops.rows.len())
+    let cap_sites: Vec<stelc.cfg.UseId> = []
+    for cap in target_caps {
+        let ty = crows[host_idx].body.locals.rows[stelc.Ordinal.index(cap)].ty
+        let path = stelc.push_id(mut crows[host_idx].body.paths, stelc.cfg.Path { root: stelc.cfg.Root.Local { local: cap }, steps: [], up: Option.None })
+        let place = stelc.push_id(mut crows[host_idx].body.places, stelc.cfg.Place { root: stelc.cfg.Root.Local { local: cap }, steps: [], ty, path, up: Option.None })
+        cap_sites.push(stelc.push_id(mut crows[host_idx].body.uses, stelc.cfg.UseSite { place, how: stelc.cfg.Use.View, op: op_id }))
+    }
+    let dst = stelc.push_id(mut crows[host_idx].body.temps, cl_ty)
+    let _ = stelc.push_id(mut crows[host_idx].body.ops, stelc.cfg.Op.Closure { dst, closure: stelc.Ordinal.of(target_idx), captures: cap_sites })
+    let brows = stelc.Column.take_rows(mut crows[host_idx].body.blocks)
+    brows[0].ops.push(op_id)
+    crows[host_idx].body.blocks = stelc.Column.from_rows(move brows)
+    g.closures = stelc.Column.from_rows(move crows)
+}
+
+test "lift_thread_publish rejects promoted closure also referenced from nested closure body" {
+    let pub_src: stelc.LocalId = stelc.Ordinal.of(1)
+    let b_ty: stelc.TyId = stelc.Ordinal.of(1)
+
+    // Promoted .Forwarding closure 0 also built inside unpromoted .PropagatePublish closure 2.
+    let g = lift_thread_multi_op_fixture()
+    lift_thread_append_nested_op(mut g, 2, 0)?
+    g.validate()?
+    assert try { lift_thread_publish(mut g, stelc.cfg.CallbackAdapter.Forwarding, pub_src, b_ty)?; false } catch { stelc.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
+
+    // Promoted forwarding-capable .Infallible closure 1 also built inside closure 3 under .PropagatePublish.
+    let g2 = lift_thread_multi_op_fixture()
+    lift_thread_append_nested_op(mut g2, 3, 1)?
+    g2.validate()?
+    assert try { lift_thread_publish(mut g2, stelc.cfg.CallbackAdapter.PropagatePublish, pub_src, b_ty)?; false } catch { stelc.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
+
+    // Promoted closure 0 also referenced by its own body.
+    let g3 = lift_thread_multi_op_fixture()
+    lift_thread_append_nested_op(mut g3, 0, 0)?
+    g3.validate()?
+    assert try { lift_thread_publish(mut g3, stelc.cfg.CallbackAdapter.Forwarding, pub_src, b_ty)?; false } catch { stelc.Unsupported { feature, .. } => feature is .Link(.BadCallback) }
+}
+
+test "lift_thread_publish allows nested refs to unpromoted, disjoint, or suppressed closures" {
+    let cap_x: stelc.LocalId = stelc.Ordinal.of(0)
+    let pub_src: stelc.LocalId = stelc.Ordinal.of(1)
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let b_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let p_loc: stelc.LocalId = stelc.Ordinal.of(3)
+
+    // Disjoint nested .Forwarding closure 4 (not in top-level g.ops) plus nested refs to
+    // unpromoted closures 2 (already .PropagatePublish) and 3 (non-forwarding .Infallible).
+    let g = lift_thread_multi_op_fixture()
+    let nested_body = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: g.types.clone(), locals: g.locals.clone() }
+    let _ = stelc.push_id(mut nested_body.blocks, stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Unreachable, loop_head: Option.None })
+    let _ = stelc.push_id(mut g.closures, stelc.cfg.CfgClosure { params: [p_loc], captures: [], capture_modes: [], ret: u, body: nested_body, adapter: stelc.cfg.CallbackAdapter.Forwarding })
+    lift_thread_append_nested_op(mut g, 0, 4)?
+    lift_thread_append_nested_op(mut g, 2, 2)?
+    lift_thread_append_nested_op(mut g, 2, 3)?
+    g.validate()?
+
+    lift_thread_publish(mut g, stelc.cfg.CallbackAdapter.Forwarding, pub_src, b_ty)?
+    g.validate()?
+    assert g.closures.rows[0].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[0].captures == [cap_x, pub_src]
+    assert g.closures.rows[1].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[2].adapter is stelc.cfg.CallbackAdapter.PropagatePublish
+    assert g.closures.rows[2].captures == [cap_x]
+    assert g.closures.rows[3].adapter is stelc.cfg.CallbackAdapter.Infallible
+    assert g.closures.rows[3].captures.len() == 0
+    assert g.closures.rows[4].adapter is stelc.cfg.CallbackAdapter.Forwarding
+    assert g.closures.rows[4].captures.len() == 0
+
+    // Under .SuppressPublish, closure 0 is only downgraded (no capture appended), so nested reuse stays allowed.
+    let gs = lift_thread_multi_op_fixture()
+    lift_thread_append_nested_op(mut gs, 2, 0)?
+    gs.validate()?
+    let uses_before = gs.uses.rows.len()
+    lift_thread_publish(mut gs, stelc.cfg.CallbackAdapter.SuppressPublish, pub_src, b_ty)?
+    gs.validate()?
+    assert gs.uses.rows.len() == uses_before
+    assert gs.closures.rows[0].adapter is stelc.cfg.CallbackAdapter.SuppressPublish
+    assert gs.closures.rows[0].captures == [cap_x]
+}
+
+@derive(Copy)
+priv enum LiftUnitSeed { Absent, Present }
+
+priv fn lift_post_snapshot_check(ret_node: stelc.TyNode, env: stelc.Sigs, seed: LiftUnitSeed, adapter: stelc.cfg.CallbackAdapter) fails { stelc.Unsupported, NotFound } {
+    let g = lift_spliced_cfg()?
+    let cl = g.closures.rows[0].clone()
+    cl.adapter = adapter
+    // Snapshot keeps the 3 pre-splice locals [p, u, q] and sets header.ret to index 2 (ret_node).
+    let cf = cl.body.capture_facts[0].clone()
+    let ret_ty: stelc.TyId = stelc.Ordinal.of(cf.body.types.nodes.len())
+    cf.body.types.nodes.push(ret_node.clone())
+    if seed is .Present {
+        cf.body.types.nodes.push(.Unit)
+    }
+    let cf_types_before = cf.body.types.nodes.len()
+    cf.ret = ret_ty
+    cf.body.header.ret = ret_ty
+    cf.body.blocks = stelc.Column.from_rows([stelc.cfg.Block { ops: [], term: .Unreachable, loop_head: .None }])
+    cf.body.ops = stelc.Column.new<stelc.cfg.OpId, stelc.cfg.Op>()
+    cf.body.uses = stelc.Column.new<stelc.cfg.UseId, stelc.cfg.UseSite>()
+    cf.body.spans = stelc.Column.new<stelc.cfg.OpId, Option<u32>>()
+    cf.body.temps = stelc.Column.new<stelc.cfg.TempId, stelc.TyId>()
+
+    let inner_body = cf.body.clone()
+    stelc.Column.append(mut cf.body.closures, stelc.cfg.CfgClosure {
+        params: [],
+        captures: [stelc.Ordinal.of(0)],
+        capture_modes: [.View],
+        ret: ret_ty,
+        body: inner_body,
+    })
+    cl.body.capture_facts[0] = cf
+
+    // Post-snapshot enclosing closure adds three new types (index 2 collides with ret_ty; index 4 is
+    // strictly past cf.body.types even when Unit was seeded) and fills two post-snapshot locals.
+    let i32_node = stelc.TyNode.Int { signed: true, bits: 32 }
+    let i16_node = stelc.TyNode.Int { signed: true, bits: 16 }
+    let i8_node = stelc.TyNode.Int { signed: true, bits: 8 }
+    let t_collide: stelc.TyId = stelc.Ordinal.of(2)
+    let t_oob: stelc.TyId = stelc.Ordinal.of(4)
+    for node in [i32_node, i16_node, i8_node] {
+        g.types.nodes.push(node.clone())
+        cl.body.types.nodes.push(node.clone())
+    }
+    let r0 = stelc.push_id(mut cl.body.locals, stelc.cfg.CfgLocal { ty: t_collide, binder: .Move })
+    let r1 = stelc.push_id(mut cl.body.locals, stelc.cfg.CfgLocal { ty: t_oob, binder: .Move })
+    let _ = stelc.push_id(mut g.locals, stelc.cfg.CfgLocal { ty: t_collide, binder: .Move })
+    let _ = stelc.push_id(mut g.locals, stelc.cfg.CfgLocal { ty: t_oob, binder: .Move })
+    let ix = stelc.cfg.PlaceIndex.of(cl.body)
+    let p0 = ix.root(mut cl.body, .Local(r0), t_collide)
+    let p1 = ix.root(mut cl.body, .Local(r1), t_oob)
+    let v0 = stelc.push_id(mut cl.body.temps, t_collide)
+    let v1 = stelc.push_id(mut cl.body.temps, t_oob)
+    let o0 = stelc.cfg.cfg_append_op(mut cl.body, .Pure { dst: v0, scalar: .Lit(0), args: [], traps: false }, .None)
+    let o1 = stelc.cfg.cfg_append_op(mut cl.body, .Fill { dst: p0, src: v0 }, .None)
+    let o2 = stelc.cfg.cfg_append_op(mut cl.body, .Pure { dst: v1, scalar: .Lit(0), args: [], traps: false }, .None)
+    let o3 = stelc.cfg.cfg_append_op(mut cl.body, .Fill { dst: p1, src: v1 }, .None)
+    let blk0 = cl.body.blocks.rows[0].clone()
+    let ops: Vec<stelc.cfg.OpId> = [o0, o1, o2, o3]
+    for op in blk0.ops { ops.push(op) }
+    blk0.ops = ops
+    stelc.put(mut cl.body.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), move blk0)?
+    stelc.put(mut g.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move cl)?
+    g.validate()?
+
+    let lifted = lift_cfg(stelc.Hash { a: 41, b: 0, c: 0, d: 0 }, g, env, 0)?
+    let out = lifted.cfg
+    out.validate()?
+    let has_pub = !(adapter is .None)
+    let base: u64 = if has_pub { 3 } else { 2 }
+    assert out.locals.rows.len() == base + 2
+    let expected_unit_len = if seed is .Present { cf_types_before } else { cf_types_before + 1 }
+    let expected_len = if has_pub { expected_unit_len + 1 } else { expected_unit_len }
+    let out_cf = out.capture_facts[0].body
+    lift_assert_padded_snapshot(out_cf, ret_node, ret_ty, expected_len, adapter)
+    lift_assert_padded_snapshot(out_cf.closures.rows[0].body, ret_node, ret_ty, expected_len, adapter)
+}
+
+priv fn lift_assert_padded_snapshot(snap: stelc.cfg.Cfg, ret_node: stelc.TyNode, ret_ty: stelc.TyId, expected_len: u64, adapter: stelc.cfg.CallbackAdapter) {
+    let has_pub = !(adapter is .None)
+    let base: u64 = if has_pub { 3 } else { 2 }
+    assert snap.types.nodes.len() == expected_len
+    assert snap.types.nodes[2] == ret_node
+    assert snap.locals.rows[0].ty == stelc.Ordinal.of(0)
+    let cap_idx: u64 = if has_pub { 2 } else { 1 }
+    assert snap.locals.rows[cap_idx].ty == stelc.Ordinal.of(0)
+    if has_pub {
+        let pub_ty = stelc.Ordinal.index(snap.locals.rows[1].ty)
+        assert snap.types.nodes[pub_ty] is .Bool
+    }
+    for k in [base, base + 1] {
+        let loc = snap.locals.rows[k]
+        assert loc.ty != ret_ty
+        assert snap.types.nodes[stelc.Ordinal.index(loc.ty)] is .Unit
+        assert loc.binder is .View
+    }
+}
+
+test "lift_fact_locals pads post-snapshot locals with Unit instead of linear, view, or Never header.ret" {
+    let lin_sig = stelc.Sig {
+        hash: stelc.zero_hash(),
+        generics: [],
+        types: stelc.Types { nodes: [.Int { signed: false, bits: 64 }] },
+        node: .Struct {
+            origin: stelc.NominalOrigin { a: 77, b: 1 },
+            fields: [stelc.SigField { name: "raw", ty: stelc.Ordinal.of(0), has_default: false, private: false }],
+            ownership: .Linear,
+        },
+    }
+    let lin_env = stelc.Sigs {
+        defs: [stelc.Hash { a: 77, b: 0, c: 0, d: 0 }],
+        sigs: [lin_sig],
+        edges: [[]],
+        slot: [0],
+    }
+    let lin_node = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }
+    let view_node = stelc.TyNode.View(stelc.Ordinal.of(0))
+    let never_node = stelc.TyNode.Never
+    lift_post_snapshot_check(lin_node, lin_env, .Absent, .None)?
+    lift_post_snapshot_check(view_node, stelc.Sigs.empty(), .Absent, .None)?
+    lift_post_snapshot_check(view_node, stelc.Sigs.empty(), .Present, .None)?
+    lift_post_snapshot_check(never_node, stelc.Sigs.empty(), .Absent, .Infallible)?
+
+    // Out-of-range destination local fails closed with Unsupported.
+    let oob_body = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0) }
+    let oob_map = Map.new<stelc.LocalId, stelc.LocalId>()
+    oob_map.insert(stelc.Ordinal.of(0), stelc.Ordinal.of(1))
+    let oob_refused = try {
+        lift_fact_locals(mut oob_body, stelc.Column.new<stelc.LocalId, stelc.cfg.CfgLocal>(), oob_map)?
+        false
+    } catch {
+        stelc.Unsupported { .. } => true
+    }
+    assert oob_refused
+}
+
+priv fn lift_self_fn_sig(
+    move generics: Vec<stelc.SigGeneric>, move needs: Vec<stelc.SlotPath>,
+) -> stelc.Sig {
+    let types = lift_types()
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let node = stelc.SigNode.Fn {
+        params: [stelc.SigParam { binder: .View, ty: u }], ret: u, needs, fails: [],
+        has_requires: false, inline: false, budget: .None, intrinsic: .None, from: [],
+    }
+    stelc.Sig {
+        hash: stelc.check.sig_digest(generics, types, node, [], [], []),
+        generics, types, node,
+    }
+}
+
+priv fn lift_self_env(
+    lin: stelc.DefSubject, move sig: stelc.Sig, move slot: Vec<u32>,
+) -> stelc.Sigs {
+    stelc.Sigs {
+        lineages: [lin], slot, defs: [stelc.Hash { a: 42, b: 0, c: 0, d: 0 }],
+        sigs: [sig], edges: [[]],
+    }
+}
+
+priv fn lift_self_services_env(
+    lin: stelc.DefSubject, move sig: stelc.Sig, move services: Vec<stelc.Sig>,
+) -> stelc.Sigs {
+    let env = lift_self_env(lin, move sig, [])
+    let i: u64 = 0
+    for svc in move services {
+        let row = (i + 1).to_u32()
+        env.lineages.push(.Definition { hi: 0, lo: 100 + i })
+        env.defs.push(stelc.Hash { a: 100 + i, b: 0, c: 0, d: 0 })
+        env.sigs.push(move svc)
+        env.edges.push([])
+        env.edges[0].push(.Some(row))
+        i += 1
+    }
+    env
+}
+
+priv fn lift_self_leaf(call_self: bool) -> stelc.cfg.Cfg {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let b = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: lift_types() }
+    b.header.ret = u
+    let t0 = stelc.push_id(mut b.temps, u)
+    let ops: Vec<stelc.cfg.OpId> = []
+    if call_self {
+        ops.push(stelc.push_id(mut b.ops, stelc.cfg.Op.Call {
+            dst: t0, callee: .SelfRef, args: [], type_args: [], evidence: [], conventions: [],
+        }))
+    }
+    stelc.Column.append(mut b.blocks, stelc.cfg.Block {
+        ops, term: .Return { value: t0 }, loop_head: .None,
+    })
+    b
+}
+
+priv fn lift_self_enclosing(with_self_call: bool, nested: bool) -> stelc.cfg.Cfg {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let g = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: lift_types() }
+    if nested {
+        let outer = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), types: lift_types() }
+        outer.header.ret = u
+        let t0 = stelc.push_id(mut outer.temps, u)
+        let oi = stelc.push_id(mut outer.ops, stelc.cfg.Op.Closure {
+            dst: t0, closure: stelc.Ordinal.of(1), captures: [],
+        })
+        stelc.Column.append(mut outer.blocks, stelc.cfg.Block {
+            ops: [oi], term: .Return { value: t0 }, loop_head: .None,
+        })
+        stelc.Column.append(mut g.closures, stelc.cfg.CfgClosure {
+            params: [], captures: [], ret: u, body: outer,
+        })
+    }
+    stelc.Column.append(mut g.closures, stelc.cfg.CfgClosure {
+        params: [], captures: [], ret: u, body: lift_self_leaf(with_self_call),
+    })
+    g
+}
+
+test "lift_cfg rewrites SelfRef to a plain Fn parent slot and fails closed otherwise" {
+    let sub = stelc.DefSubject.Definition { hi: 0, lo: 42 }
+    let parent = stelc.DefSubject.id(sub)
+    let plain_sig = lift_self_fn_sig([], [])
+
+    // Non-recursive closure leaves `env.slot` untouched.
+    let e0 = lift_self_env(sub, plain_sig.clone(), [])
+    let quiet = lift_cfg(parent, lift_self_enclosing(false, false), e0, 0)?
+    assert quiet.env.slot.is_empty()
+
+    // Recursive closure (direct and nested) appends a slot when absent and reuses it when present.
+    let e1 = lift_self_env(sub, plain_sig.clone(), [])
+    let added = lift_cfg(parent, lift_self_enclosing(true, true), e1, 0)?
+    assert added.env.slot == [0u32]
+    assert added.cfg.closures.rows[0].body.ops.rows[0] is .Call { callee: .Slot { slot: 0 }, .. }
+
+    let e2 = lift_self_env(sub, plain_sig.clone(), [0u32])
+    let reused = lift_cfg(parent, lift_self_enclosing(true, false), e2, 0)?
+    assert reused.env.slot == [0u32]
+    assert reused.cfg.ops.rows[0] is .Call { callee: .Slot { slot: 0 }, .. }
+
+    // Resolved foreign and zero-op marker `needs` carry no evidence and lift as plain `Fn`s.
+    let rec = lift_self_enclosing(true, false)
+    let u_ty: stelc.TyId = stelc.Ordinal.of(0)
+    let one_op = stelc.SigOp { name: "op", params: [], ret: u_ty, fails: [], symbol: .None }
+    let foreign_svc = stelc.Sig {
+        hash: stelc.zero_hash(), generics: [], types: lift_types(),
+        node: .Service {
+            origin: stelc.NominalOrigin { a: 3, b: 1 }, ops: [one_op.clone()], foreign: true,
+        },
+    }
+    let marker_svc = stelc.Sig {
+        hash: stelc.zero_hash(), generics: [], types: lift_types(),
+        node: .Service { origin: stelc.NominalOrigin { a: 3, b: 2 }, ops: [], foreign: false },
+    }
+    let ev_svc = stelc.Sig {
+        hash: stelc.zero_hash(), generics: [], types: lift_types(),
+        node: .Service {
+            origin: stelc.NominalOrigin { a: 3, b: 3 }, ops: [one_op], foreign: false,
+        },
+    }
+    let need_sig = lift_self_fn_sig([], [stelc.SlotPath { slots: [0] }])
+    let two_need_sig = lift_self_fn_sig(
+        [], [stelc.SlotPath { slots: [0] }, stelc.SlotPath { slots: [1] }],
+    )
+    let fwd_need_sig = lift_self_fn_sig([], [stelc.SlotPath { slots: [0], forwarded: true }])
+    let ok_need_envs: Vec<stelc.Sigs> = [
+        lift_self_services_env(sub, need_sig.clone(), [foreign_svc.clone()]),
+        lift_self_services_env(sub, need_sig.clone(), [marker_svc.clone()]),
+        lift_self_services_env(sub, two_need_sig.clone(), [foreign_svc.clone(), marker_svc]),
+    ]
+    for env in ok_need_envs {
+        let lifted = lift_cfg(parent, rec, env, 0)?
+        assert lifted.env.slot == [0u32]
+        assert lifted.cfg.ops.rows[0] is .Call { callee: .Slot { slot: 0 }, .. }
+    }
+
+    // Fail closed with BadCallback on missing, generic, unresolved/forwarded/evidence-bearing
+    // needs, non-Fn, Lifted, or full slot table.
+    let gen_sig = lift_self_fn_sig([stelc.SigGeneric { bounds: [] }], [])
+    let none_edge_env = lift_self_env(sub, need_sig.clone(), [])
+    none_edge_env.edges[0] = [.None]
+    let st_sig = stelc.Sig {
+        hash: stelc.zero_hash(), generics: [], types: lift_types(),
+        node: .Struct {
+            origin: stelc.NominalOrigin { a: 1, b: 2 }, fields: [], ownership: .Affine,
+        },
+    }
+    let lifted_sub = stelc.DefSubject.Lifted { parent, ordinal: 9 }
+    let max_slots = std.u16.MAX.to_u64() + 1
+    assert stelc.slot_rows_ok(max_slots) && !stelc.slot_rows_ok(max_slots + 1)
+    let full_env = stelc.Sigs {
+        lineages: [stelc.DefSubject.Definition { hi: 0, lo: 1 }, sub],
+        slot: Vec.filled(max_slots, 0u32),
+        defs: [stelc.Hash { a: 1, b: 0, c: 0, d: 0 }, stelc.Hash { a: 42, b: 0, c: 0, d: 0 }],
+        sigs: [plain_sig.clone(), plain_sig.clone()],
+        edges: [[], []],
+    }
+    let bad_cases: Vec<(stelc.Hash, stelc.Sigs)> = [
+        (parent, stelc.Sigs.empty()),
+        (parent, lift_self_env(sub, gen_sig, [])),
+        (parent, lift_self_env(sub, need_sig.clone(), [])),
+        (parent, none_edge_env),
+        (parent, lift_self_services_env(sub, fwd_need_sig, [foreign_svc.clone()])),
+        (parent, lift_self_services_env(sub, need_sig, [ev_svc.clone()])),
+        (parent, lift_self_services_env(sub, two_need_sig, [foreign_svc, ev_svc])),
+        (parent, lift_self_env(sub, st_sig, [])),
+        (stelc.DefSubject.id(lifted_sub), lift_self_env(lifted_sub, plain_sig, [])),
+        (parent, full_env),
+    ]
+    for i in 0..bad_cases.len() {
+        let (pid, env) = bad_cases[i]
+        let refused = try { let _ = lift_cfg(pid, rec, env, 0)?; false } catch {
+            stelc.Unsupported { feature, .. } => feature is .Link(.BadCallback)
+        }
+        assert refused
+    }
+}
+
+@derive(Copy)
+priv enum AliasCapShape {
+    TwoLevel
+    ThreeLevel
+    OverlapSource
+    DirectUnadmitted
+}
+
+/// `fn(p: u64, mut v: [u64; 2]) -> u64` with an outer closure aliasing `e` to `v[0]` (as
+/// `for e in mut v` does, with no `Bind` or `Fill` of `e`) and a nested closure capturing `e`.
+priv fn lift_alias_cap_cfg(
+    outer_mode: stelc.Binder, inner_mode: stelc.Binder, shape: AliasCapShape,
+) -> stelc.cfg.Cfg fails { stelc.Unsupported } {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let cl_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let arr_ty: stelc.TyId = stelc.Ordinal.of(2)
+    let types = lift_types()
+    types.nodes.push(stelc.TyNode.Array { len: 2, elem: u })
+    if shape is .OverlapSource {
+        types.nodes.push(stelc.TyNode.Closure {
+            params: [stelc.SigParam { binder: .View, ty: cl_ty }],
+            ret: u,
+            forwards_fails: false,
+        })
+    }
+    let b = lift_builder(types, 0, 53)
+    let p = lift_local(mut b, true)
+    let v = b.add_local(stelc.cfg.CfgLocal { ty: arr_ty, binder: .Mut })
+    b.g.header.param_count += 1
+    let c1 = b.detached(u, if shape is .OverlapSource { 2 } else { 1 })
+    let a = lift_local(mut c1, false)
+    let c1_params: Vec<stelc.LocalId> = [a]
+    let run_opt: Option<stelc.LocalId> = if shape is .OverlapSource {
+        let run = c1.add_local(stelc.cfg.CfgLocal { ty: stelc.Ordinal.of(3), binder: .View })
+        c1_params.push(run)
+        .Some(run)
+    } else {
+        .None
+    }
+    let e = lift_local(mut c1, false)
+    let vp = c1.local(v)?
+    let idx = c1.pure(u, .Lit { bits: 0 }, [])?
+    let elem = c1.step(vp, .Element { at: idx }, u)
+    c1.alias_local(e, elem)
+    let c2 = c1.detached(u, 1)
+    let q = lift_local(mut c2, false)
+    let target = if shape is .DirectUnadmitted { p } else { e }
+    if shape is .ThreeLevel {
+        let c3 = c2.detached(u, 1)
+        let r = lift_local(mut c3, false)
+        lift_return_local(mut c3, e)?
+        let f3 = stelc.check.ClosureFrame {
+            boundary: c2.g.locals.rows.len(), params: [r], captures: [e], modes: [.View],
+        }
+        let _ = c2.closure(f3, c3.finish(stelc.Sigs.empty())?, cl_ty)?
+        lift_return_local(mut c2, q)?
+    } else {
+        lift_return_local(mut c2, target)?
+    }
+    let f2 = stelc.check.ClosureFrame {
+        boundary: c1.g.locals.rows.len(), params: [q], captures: [target], modes: [inner_mode],
+    }
+    let t2 = c1.closure(f2, c2.finish(stelc.Sigs.empty())?, cl_ty)?
+    if run_opt is .Some(run) {
+        let _ = c1.emit(stelc.cfg.Op.Fill { dst: elem, src: idx })?
+        let callee = stelc.Callee.Local { local: stelc.Ordinal.index(run).to_u32() }
+        let _ = c1.call(u, callee, [.Temp { temp: t2 }], [.View], [], [])?
+    }
+    let _ = c1.emit(stelc.cfg.Op.ScopeEnd { locals: [e] })?
+    lift_return_local(mut c1, a)?
+    let f1 = stelc.check.ClosureFrame {
+        boundary: b.g.locals.rows.len(), params: c1_params, captures: [v], modes: [outer_mode],
+    }
+    let _ = b.closure(f1, c1.finish(stelc.Sigs.empty())?, cl_ty)?
+    lift_return_local(mut b, p)?
+    b.finish(stelc.Sigs.empty())?
+}
+
+test "lift cfg admits nested read-only alias-backed captures and passes ownership and BIR" {
+    let g = lift_alias_cap_cfg(.Mut, .View, .TwoLevel)?
+    lift_judge(g)?
+    let out = lift_closure(g, 1) ?? fail link_stop(.BadCallback)
+    assert out.header.param_count == 2
+    assert out.locals.rows.len() == 4
+    lift_assert_flat(out)
+    lift_judge(out)?
+    let inner = lift_closure(out, 0) ?? fail link_stop(.BadCallback)
+    assert inner.header.param_count == 2
+    lift_judge(inner)?
+
+    let g3 = lift_alias_cap_cfg(.Mut, .View, .ThreeLevel)?
+    lift_judge(g3)?
+    let one = lift_closure(g3, 2) ?? fail link_stop(.BadCallback)
+    lift_assert_flat(one)
+    lift_judge(one)?
+    let two = lift_closure(one, 0) ?? fail link_stop(.BadCallback)
+    lift_assert_flat(two)
+    lift_judge(two)?
+    let three = lift_closure(two, 0) ?? fail link_stop(.BadCallback)
+    lift_judge(three)?
+}
+
+test "lift cfg refuses invalid, mismatched, mutating, and overlapping alias-backed captures" {
+    let direct = lift_alias_cap_cfg(.Mut, .View, .DirectUnadmitted)?
+    assert lift_closure(direct, 1) is .None
+
+    let base = lift_alias_cap_cfg(.Mut, .View, .TwoLevel)?
+    let no_root = base.clone()
+    let outer = no_root.closures.rows[1].clone()
+    outer.captures = []
+    outer.capture_modes = []
+    stelc.put(mut no_root.closures, stelc.Ordinal.of<stelc.ClosureId>(1), move outer)?
+    assert lift_closure(no_root, 1) is .None
+
+    let mismatches: Vec<(stelc.Binder, stelc.Binder)> = [
+        (.View, .Move), (.View, .Mut), (.Mut, .View),
+    ]
+    for (site_mode, bad_mode) in mismatches {
+        let bad = lift_alias_cap_cfg(.Mut, site_mode, .TwoLevel)?
+        let inner = bad.closures.rows[0].clone()
+        inner.capture_modes = [bad_mode]
+        stelc.put(mut bad.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move inner)?
+        assert lift_closure(bad, 1) is .None
+    }
+
+    let wrong_ty = base.clone()
+    let outer_ty = wrong_ty.closures.rows[1].clone()
+    let redirected = false
+    for oi in 0..outer_ty.body.ops.rows.len() {
+        if outer_ty.body.ops.rows[oi] is .Closure { captures, .. } {
+            let uid = captures[0]
+            let site = outer_ty.body.use_site(uid)
+            site.place = outer_ty.body.place(site.place).up ?? fail link_stop(.BadCallback)
+            stelc.put(mut outer_ty.body.uses, uid, site)?
+            redirected = true
+        }
+    }
+    assert redirected
+    stelc.put(mut wrong_ty.closures, stelc.Ordinal.of<stelc.ClosureId>(1), move outer_ty)?
+    assert lift_closure(wrong_ty, 1) is .None
+
+    let late_mismatch = lift_alias_cap_cfg(.Mut, .View, .ThreeLevel)?
+    let innermost = late_mismatch.closures.rows[0].clone()
+    innermost.capture_modes = [.Mut]
+    stelc.put(mut late_mismatch.closures, stelc.Ordinal.of<stelc.ClosureId>(0), move innermost)?
+    assert lift_closure(late_mismatch, 2) is .None
+
+    let outer_len = base.closures.rows[1].clone()
+    for oi in 0..outer_len.body.ops.rows.len() {
+        if outer_len.body.ops.rows[oi] is .Closure { dst, closure, .. } {
+            let op = stelc.cfg.Op.Closure { dst, closure, captures: [] }
+            stelc.put(mut outer_len.body.ops, stelc.Ordinal.of(oi), move op)?
+        }
+    }
+    stelc.put(mut base.closures, stelc.Ordinal.of<stelc.ClosureId>(1), move outer_len)?
+    assert lift_closure(base, 1) is .None
+
+    let own_bad: Vec<(stelc.Binder, stelc.Binder, AliasCapShape)> = [
+        (.View, .Mut, .TwoLevel), (.Mut, .View, .OverlapSource),
+    ]
+    for (om, im, shape) in own_bad {
+        let g = lift_alias_cap_cfg(om, im, shape)?
+        let lifted = lift_closure(g, 1) ?? fail link_stop(.BadCallback)
+        let rejected = try {
+            let _ = stelc.own.check_body_full(lifted, stelc.Sigs.empty(), [], .None)?
+            false
+        } catch {
+            stelc.Rejected { diags } => if shape is .OverlapSource {
+                diags.any({ d => d.code is .LiveView })
+            } else {
+                diags.any({ d => d.code is .CannotMutateImmutableBorrow })
+            }
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+priv fn lift_named_alias_cap_cfg(
+    place_slot: stelc.SlotPath, cap_slot: stelc.SlotPath,
+) -> stelc.cfg.Cfg fails { stelc.Unsupported } {
+    let u: stelc.TyId = stelc.Ordinal.of(0)
+    let cl_ty: stelc.TyId = stelc.Ordinal.of(1)
+    let place_ty: stelc.TyId = stelc.Ordinal.of(2)
+    let cap_ty: stelc.TyId = stelc.Ordinal.of(3)
+    let arr_ty: stelc.TyId = stelc.Ordinal.of(4)
+    let types = lift_types()
+    types.nodes.push(.Named { slot: place_slot.clone(), args: [] })
+    types.nodes.push(.Named { slot: cap_slot.clone(), args: [] })
+    types.nodes.push(.Array { len: 2, elem: place_ty })
+    let b = lift_builder(types, 0, 59)
+    let p = lift_local(mut b, true)
+    let v = b.add_local(stelc.cfg.CfgLocal { ty: arr_ty, binder: .Mut })
+    b.g.header.param_count += 1
+    let c1 = b.detached(u, 1)
+    let a = lift_local(mut c1, false)
+    let e = c1.add_local(stelc.cfg.CfgLocal { ty: cap_ty, binder: .View })
+    let vp = c1.local(v)?
+    let idx = c1.pure(u, .Lit { bits: 0 }, [])?
+    let elem = c1.step(vp, .Element { at: idx }, place_ty)
+    c1.alias_local(e, elem)
+    let c2 = c1.detached(u, 1)
+    let q = lift_local(mut c2, false)
+    let ep = c2.local(e)?
+    let fp = c2.step(ep, .Field { index: 0 }, u)
+    let rv = c2.read(fp, .Value)?
+    c2.return_value(rv)?
+    let f2 = stelc.check.ClosureFrame {
+        boundary: c1.g.locals.rows.len(), params: [q], captures: [e], modes: [.View],
+    }
+    let _ = c1.closure(f2, c2.finish(stelc.Sigs.empty())?, cl_ty)?
+    let _ = c1.emit(stelc.cfg.Op.ScopeEnd { locals: [e] })?
+    lift_return_local(mut c1, a)?
+    let f1 = stelc.check.ClosureFrame {
+        boundary: b.g.locals.rows.len(), params: [a], captures: [v], modes: [.Mut],
+    }
+    let _ = b.closure(f1, c1.finish(stelc.Sigs.empty())?, cl_ty)?
+    lift_return_local(mut b, p)?
+    b.finish(stelc.Sigs.empty())?
+}
+
+priv fn lift_named_struct_sig(id: u64) -> stelc.Sig {
+    let field = stelc.SigField {
+        name: "x", ty: stelc.Ordinal.of(0), has_default: false, private: false,
+    }
+    stelc.Sig {
+        hash: stelc.Hash { a: id, b: 0, c: 0, d: 0 },
+        generics: [],
+        types: lift_types(),
+        node: .Struct {
+            origin: stelc.NominalOrigin { a: 9, b: id },
+            fields: [field],
+            ownership: .Affine,
+        },
+    }
+}
+
+test "lift cfg compares alias-backed capture types through env across distinct SlotPaths" {
+    let env = stelc.Sigs {
+        lineages: [
+            .Definition { hi: 0, lo: 10 },
+            .Definition { hi: 0, lo: 11 },
+            .Definition { hi: 0, lo: 12 },
+        ],
+        slot: [0u32, 1u32, 0u32, 2u32],
+        defs: [
+            stelc.Hash { a: 10, b: 0, c: 0, d: 0 },
+            stelc.Hash { a: 11, b: 0, c: 0, d: 0 },
+            stelc.Hash { a: 12, b: 0, c: 0, d: 0 },
+        ],
+        sigs: [lift_named_struct_sig(10), lift_named_struct_sig(11), lift_named_struct_sig(12)],
+        edges: [[], [.Some(0u32)], []],
+    }
+    let parent = stelc.Hash { a: 59, b: 0, c: 0, d: 0 }
+    let direct = stelc.SlotPath { slots: [0] }
+    let via_hop = stelc.SlotPath { slots: [1, 0] }
+    let dup_slot = stelc.SlotPath { slots: [2] }
+    let other = stelc.SlotPath { slots: [3] }
+    let fwd = stelc.SlotPath { slots: [0], forwarded: true }
+
+    for cap_slot in [via_hop.clone(), dup_slot] {
+        let g = lift_named_alias_cap_cfg(direct, cap_slot)?
+        let lifted = lift_cfg(parent, g, env, 1)?
+        let out = lifted.cfg
+        out.validate()?
+        assert out.header.param_count == 2
+        assert out.locals.rows.len() == 4
+        lift_assert_flat(out)
+        let inner = lift_cfg(lifted.target, out, lifted.env, 0)?
+        inner.cfg.validate()?
+        assert inner.cfg.header.param_count == 2
+        let _ = stelc.own.check_body_full(out, lifted.env, [], .None)?
+    }
+
+    let bad_cases: Vec<(stelc.SlotPath, stelc.Sigs)> = [
+        (other, env.clone()),
+        (via_hop, stelc.Sigs.empty()),
+        (fwd, env),
+    ]
+    for (cap_slot, case_env) in bad_cases {
+        let g = lift_named_alias_cap_cfg(direct, cap_slot)?
+        let refused = try {
+            let _ = lift_cfg(parent, g, case_env, 1)?
+            false
+        } catch {
+            stelc.Unsupported { feature, .. } => feature is .Link(.BadCallback)
+        }
+        assert refused
+    }
+}

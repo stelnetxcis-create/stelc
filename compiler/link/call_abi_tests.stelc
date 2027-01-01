@@ -1,0 +1,508 @@
+namespace stelc.link;
+
+priv fn abi_case() -> compiler.BirModule {
+    let m = compiler.empty_module()
+    m.refs = [local_symbol_ref("fixture", 1)]
+    m.types = [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Scalar(.U8), compiler.BirTypeNode.Scalar(.U64)]
+    let f = compiler.BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [compiler.BirParam { name: "x", slot: 0, ty: 1, convention: compiler.ParamConvention.Move }], return_type: 1, slots: [], reg_types: [1, 2], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    m.functions = [compiler.BirFunctionEntry { def: 0, function: f }]
+    m
+}
+
+priv fn abi_test_module(extra: Vec<compiler.BirTypeNode>) -> compiler.BirModule {
+    let m = abi_case()
+    for node in extra { m.types.push(node.clone()) }
+    m
+}
+
+priv fn abi_test_caller(
+    m: compiler.BirModule, move regs: Vec<u32>, slots: Vec<u32>,
+) -> compiler.BirFunction {
+    let f = m.functions[0].function.clone()
+    f.reg_types = regs
+    for i in 0..slots.len() {
+        let id = i.to_u32()
+        f.slots.push(compiler.BirSlot { id, name: "v", ty: slots[i], kind: .ParamValue })
+    }
+    f
+}
+
+priv fn abi_test_read_val(reg: u32) -> compiler.BirCallArg { .ByValue { reg, convention: .Read } }
+
+priv fn abi_test_read_place(root: u32) -> compiler.BirCallArg {
+    .ByPlace { place: compiler.BirPlace { root, projections: [] }, convention: .Read }
+}
+
+priv fn abi_test_read_ok(
+    m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, want: u32,
+) -> bool {
+    let memo = compiler.abi_memo(m)
+    let wanted = compiler.param_abi(m, mut memo, want, .Read)
+    call_param_matches(m, mut memo, f, arg, want, wanted)
+}
+
+test "call ABI rejects equal convention tags with different scalar widths" {
+    let m = abi_case()
+    let memo = compiler.abi_memo(m)
+    let f = m.functions[0].function
+    let good: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Move }]
+    let bad: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByValue { reg: 1, convention: compiler.ParamConvention.Move }]
+    assert call_signature_matches(m, mut memo, f, 0, good, 0)
+    assert !call_signature_matches(m, mut memo, f, 0, bad, 0)
+}
+
+test "call ABI checks the destination return storage" {
+    let m = abi_case()
+    let memo = compiler.abi_memo(m)
+    let args: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Move }]
+    assert !call_signature_matches(m, mut memo, m.functions[0].function, 0, args, 1)
+}
+
+test "call ABI preserves convention count and missing callee checks" {
+    let m = abi_case()
+    let memo = compiler.abi_memo(m)
+    let f = m.functions[0].function
+    assert !call_signature_matches(m, mut memo, f, 0, [], 0)
+    assert !call_signature_matches(m, mut memo, f, 9, [], 0)
+    assert !call_signature_matches(m, mut memo, f, 0, [compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Read }], 0)
+}
+
+test "call ABI: read homes, text adapters, and thin projections keep their pointee" {
+    let m = abi_test_module([.Str, .View { elem: 3 }, .View { elem: 1 }, .View { elem: 2 }])
+    let f = abi_test_caller(m, [3, 4, 5, 6], [])
+    assert abi_test_read_ok(m, f, abi_test_read_val(0), 3)
+    assert abi_test_read_ok(m, f, abi_test_read_val(1), 3)
+    assert abi_test_read_ok(m, f, abi_test_read_val(0), 4)
+    assert abi_test_read_ok(m, f, abi_test_read_val(2), 1)
+    assert !abi_test_read_ok(m, f, abi_test_read_val(3), 1)
+    assert !abi_test_read_ok(m, f, .ByValue { reg: 0, convention: .Inout }, 3)
+}
+
+test "call ABI: a by-value view crosses one thin depth and a place peels every level" {
+    // 3: view u64, 4: view (view u64); regs: [deep, one, word], slot 0: view (view u64).
+    let m = abi_test_module([.View { elem: 2 }, .View { elem: 3 }])
+    let f = abi_test_caller(m, [4, 3, 2], [4])
+    // A register holds the view's word: `view (view u64)` would arrive as a `u64**`.
+    assert abi_test_read_ok(m, f, abi_test_read_val(1), 3)
+    assert !abi_test_read_ok(m, f, abi_test_read_val(0), 3)
+    // One view read through is its word, two would hand the callee that `u64**`.
+    assert abi_test_read_ok(m, f, abi_test_read_val(1), 2)
+    assert !abi_test_read_ok(m, f, abi_test_read_val(0), 2)
+    // A word spills to a slot to become the view the callee reads.
+    assert abi_test_read_ok(m, f, abi_test_read_val(2), 3)
+    // A `view u64` register spills to a slot to become the `view (view u64)` the callee reads;
+    // the same cell holding a bare word would be a `u64` where the callee reads a `u64*`.
+    assert abi_test_read_ok(m, f, abi_test_read_val(1), 4)
+    assert !abi_test_read_ok(m, f, abi_test_read_val(2), 4)
+    // A place is read through, and a scalar parameter peels every level before its load: both of
+    // the place's views reach a `view u64` callee and the `u64` one.
+    assert abi_test_read_ok(m, f, abi_test_read_place(0), 3)
+    assert abi_test_read_ok(m, f, abi_test_read_place(0), 2)
+}
+
+/// `abi_case` plus a four-word aggregate (5) and its one- and two-deep views (6, 7). A read
+/// parameter of a type too wide to read by value takes the aggregate's own pointer
+/// (`ParamAbi.RefPtr` with `via: .Place`), which a place may reach through any depth.
+priv fn abi_aggregate_case() -> compiler.BirModule {
+    let m = abi_case()
+    m.types.push(compiler.BirTypeNode.View { elem: 2 })
+    m.types.push(compiler.BirTypeNode.View { elem: 3 })
+    m.types.push(compiler.BirTypeNode.Struct { def: 0 })
+    m.types.push(compiler.BirTypeNode.View { elem: 5 })
+    m.types.push(compiler.BirTypeNode.View { elem: 6 })
+    m.structs = [compiler.BirStructDef { def: 0, fields: [
+        compiler.BirField { name: "a", ty: 2, align: 0 }, compiler.BirField { name: "b", ty: 2, align: 0 },
+        compiler.BirField { name: "c", ty: 2, align: 0 }, compiler.BirField { name: "d", ty: 2, align: 0 },
+    ], field_ranges: [Option.None, Option.None, Option.None, Option.None] }]
+    m.struct_order = [0u32]
+    m
+}
+
+test "call ABI: a place reads through every view depth an aggregate pointer reaches" {
+    let m = abi_aggregate_case()
+    let memo = compiler.abi_memo(m)
+    let f = abi_test_caller(m, [6, 7], [7])
+    let wanted = compiler.param_abi(m, mut memo, 5, .Read)
+    // The parameter is the aggregate's own pointer, never a thin view's: that difference is what
+    // lets a place be read through more than one view.
+    assert wanted == compiler.ParamAbi.RefPtr { align: 8, access: compiler.RefAccess.Read, size: 32 }
+    // A register hands the one pointer it holds: a view of a view is the aggregate's pointer's
+    // own address, which is not the aggregate's pointer.
+    assert call_param_matches(m, mut memo, f, abi_test_read_val(0), 5, wanted)
+    assert !call_param_matches(m, mut memo, f, abi_test_read_val(1), 5, wanted)
+    // A place is read through, so both of its depths reach the aggregate.
+    assert call_param_matches(m, mut memo, f, abi_test_read_place(0), 5, wanted)
+}
+
+test "call ABI: twin-interned views are the same view by type, not by id" {
+    // 3, 4: view u64; 5, 6: view u8; 7: view (view u8).
+    let m = abi_test_module([
+        .View { elem: 2 }, .View { elem: 2 }, .View { elem: 1 },
+        .View { elem: 1 }, .View { elem: 6 },
+    ])
+    let f = abi_test_caller(m, [3], [5])
+    assert compiler.same_bir_ty(m, 3, 4) && compiler.same_bir_ty(m, 5, 6)
+    // The register holds the `u64*` the callee's other copy of the same view takes.
+    assert abi_test_read_ok(m, f, abi_test_read_val(0), 4)
+    // The place holds a `u8*`, whose address is the second view the callee's `view (view u8)`
+    // reads: equal by structure, distinct by id.
+    assert abi_test_read_ok(m, f, abi_test_read_place(0), 7)
+}
+
+test "call ABI: a pair takes the thin view of itself and every unreadable depth is refused" {
+    // 3: view u8, 4: view u64, 5: view (view u8), 6: str, 7: view str, 8: view (view str).
+    let m = abi_test_module([
+        .View { elem: 1 }, .View { elem: 2 }, .View { elem: 3 },
+        .Str, .View { elem: 6 }, .View { elem: 7 },
+    ])
+    let f = abi_test_caller(m, [8], [5, 8, 2])
+    // `view (view u8)` read once is a `u8*`, never the `u64*` a `view u64` callee takes.
+    assert abi_test_read_ok(m, f, abi_test_read_place(0), 3)
+    assert !abi_test_read_ok(m, f, abi_test_read_place(0), 4)
+    // A `view str` parameter takes the pair the thin view names, by place and by value.
+    assert abi_test_read_ok(m, f, abi_test_read_place(1), 7)
+    assert abi_test_read_ok(m, f, abi_test_read_val(0), 7)
+    // A `str` formal reads a 24-byte handle, so neither form is its address.
+    assert !abi_test_read_ok(m, f, abi_test_read_place(1), 6)
+    assert !abi_test_read_ok(m, f, abi_test_read_val(0), 6)
+    // A scalar parameter peels to the base, so a `u64` place is still not a `u8`.
+    assert !abi_test_read_ok(m, f, abi_test_read_place(2), 1)
+}
+
+/// `abi_case` with its one callee's return type and single parameter type past its type table,
+/// and one recursive call in the entry block for the detail to name.
+priv fn abi_oob_case(return_type: u32, param_ty: u32) -> compiler.BirModule {
+    let m = abi_case()
+    m.functions[0].function.return_type = return_type
+    m.functions[0].function.params[0].ty = param_ty
+    m.functions[0].function.blocks = [compiler.BirBlock {
+        id: 0, label: "entry", loop_origin: Option.None,
+        insts: [compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.Call { callee: 0, args: [compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Move }], dst: 0 } }],
+        term: compiler.BirTerminator.Return { value: 0, origin: Option.None },
+    }]
+    m
+}
+
+test "call ABI: a callee row past the linked types is a miss, never an out-of-bounds read" {
+    let args: Vec<compiler.BirCallArg> = [compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Move }]
+    let bad_ret = abi_oob_case(9, 1)
+    let ret_memo = compiler.abi_memo(bad_ret)
+    assert !call_signature_matches(bad_ret, mut ret_memo, bad_ret.functions[0].function, 0, args, 0)
+    assert call_abi_miss(bad_ret) is Option.Some
+    assert call_miss_detail(bad_ret, CallMiss { function: 0, block: 0, inst: 0 }).contains("result type 9")
+    let bad_param = abi_oob_case(1, 9)
+    let param_memo = compiler.abi_memo(bad_param)
+    assert !call_signature_matches(bad_param, mut param_memo, bad_param.functions[0].function, 0, args, 0)
+    assert call_abi_miss(bad_param) is Option.Some
+    assert call_miss_detail(bad_param, CallMiss { function: 0, block: 0, inst: 0 }).contains("argument 0 type 9")
+}
+
+/// `abi_case` with a `[u8]` slice (3), its `view [u8]` pair view (4), the pair view's own thin
+/// view (5) and a mismatched `view u64` (6), so a pair parameter and a shallow pointer can be
+/// told apart.
+test "call ABI: a thin view of a pair answers it by value and by place, never another base" {
+    let m = abi_test_module([
+        .Slice { elem: 1 }, .View { elem: 3 }, .View { elem: 4 }, .View { elem: 2 },
+    ])
+    let memo = compiler.abi_memo(m)
+    let f = abi_test_caller(m, [5, 4, 6], [5])
+    let want_pair = compiler.param_abi(m, mut memo, 4, .Read)
+    assert want_pair is compiler.ParamAbi.UnpackedSlice
+    // `view [u8]` itself, the pair view's own thin view, and the same pair by place all cross.
+    assert call_param_matches(m, mut memo, f, abi_test_read_val(1), 4, want_pair)
+    assert call_param_matches(m, mut memo, f, abi_test_read_val(0), 4, want_pair)
+    assert call_param_matches(m, mut memo, f, abi_test_read_place(0), 4, want_pair)
+    // A thin view of a `u64` names no pair, and a pair is not the `u64` a scalar loads.
+    assert !call_param_matches(m, mut memo, f, abi_test_read_val(2), 4, want_pair)
+    assert !abi_test_read_ok(m, f, abi_test_read_val(0), 2)
+}
+
+/// `abi_case` with a chain of eight thin views over `u64` (3) and a ninth (4): the peel bound is
+/// the same eight `thin_depth` walks, so the last layer is refused rather than read as a word.
+test "call ABI: a thin-view chain deeper than the peel bound is refused, never walked past it" {
+    let m = abi_case()
+    let at = 2u32
+    for i in 0..8 { m.types.push(compiler.BirTypeNode.View { elem: at }); at = (m.types.len() - 1).to_u32() }
+    let eight = at
+    m.types.push(compiler.BirTypeNode.View { elem: eight })
+    let nine = (m.types.len() - 1).to_u32()
+    let f = abi_test_caller(m, [0], [eight, nine])
+    assert abi_test_read_ok(m, f, abi_test_read_place(0), 2)
+    assert !abi_test_read_ok(m, f, abi_test_read_place(1), 2)
+    // Equality is not a pointer depth either: a nine-deep place is refused against the identical
+    // nine-deep formal and against eight, and an eight-deep register never answers nine.
+    assert !abi_test_read_ok(m, f, abi_test_read_place(1), nine)
+    assert !abi_test_read_ok(m, f, abi_test_read_place(1), eight)
+    f.reg_types = [eight]
+    assert !abi_test_read_ok(m, f, abi_test_read_val(0), nine)
+}
+
+/// Soundness: a cyclic `View { elem: self }` row names a pointer chain no arm can end, so neither
+/// a register nor a place may answer it — equal types or not — rather than spin past the bound.
+test "call ABI: a cyclic view chain is refused at every arm" {
+    let m = abi_case()
+    let cyc = m.types.len().to_u32()
+    m.types.push(compiler.BirTypeNode.View { elem: cyc })
+    let f = abi_test_caller(m, [cyc], [cyc])
+    assert !abi_test_read_ok(m, f, abi_test_read_val(0), cyc)
+    assert !abi_test_read_ok(m, f, abi_test_read_place(0), cyc)
+}
+
+/// Helper calling a zero-arg callee returning `ret_ty` into destination register type `dst_ty`.
+priv fn abi_ret_check(base: compiler.BirModule, dst_ty: u32, ret_ty: u32) -> (bool, bool, str) {
+    let m = base.clone()
+    let f = m.functions[0].function.clone()
+    f.params = []
+    f.return_type = ret_ty
+    f.reg_types = [dst_ty]
+    f.blocks = [compiler.BirBlock {
+        id: 0, label: "entry", loop_origin: Option.None,
+        insts: [compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.Call { callee: 0, args: [], dst: 0 } }],
+        term: compiler.BirTerminator.Return { value: 0, origin: Option.None },
+    }]
+    m.functions = [compiler.BirFunctionEntry { def: 0, function: f.clone() }]
+    let memo = compiler.abi_memo(m)
+    let ok = call_signature_matches(m, mut memo, f, 0, [], 0)
+    match call_abi_miss(m) {
+        Option.Some(miss) => (ok, true, call_miss_detail(m, miss))
+        Option.None => (ok, false, "")
+    }
+}
+
+priv fn abi_test_assert_ret_ok(
+    m: compiler.BirModule, pairs: Vec<(u32, u32)>,
+) needs { std.test.Asserts } {
+    for (dst_ty, ret_ty) in pairs {
+        let (ok, miss, detail) = abi_ret_check(m, dst_ty, ret_ty)
+        std.test.assert_msg(ok && !miss, "expected match $dst_ty vs $ret_ty: $detail")
+    }
+}
+
+priv fn abi_test_assert_ret_miss(
+    m: compiler.BirModule, pairs: Vec<(u32, u32)>,
+) needs { std.test.Asserts } {
+    for (dst_ty, ret_ty) in pairs {
+        let (ok, miss, detail) = abi_ret_check(m, dst_ty, ret_ty)
+        let want = "result $dst_ty expected $ret_ty"
+        std.test.assert_msg(!ok && miss && detail.contains(want), "want `$want`, got `$detail`")
+    }
+}
+
+priv fn abi_push_ty(mut m: compiler.BirModule, node: compiler.BirTypeNode) -> u32 {
+    m.types.push(node.clone())
+    (m.types.len() - 1).to_u32()
+}
+
+test "call ABI: returned thin views check depth, pointee, and structural equality" {
+    let m = abi_case()
+    m.refs.push(local_symbol_ref("fixture", 2))
+    m.refs.push(local_symbol_ref("fixture", 3))
+    let u8_ty = 1u32
+    let u64_ty = 2u32
+    let v_u8 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: u8_ty })
+    let v_u64_a = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: u64_ty })
+    let v_u64_b = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: u64_ty })
+    let vv_u64 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: v_u64_a })
+    let m_u8 = abi_push_ty(mut m, compiler.BirTypeNode.Mut { elem: u8_ty })
+    let m_u64_a = abi_push_ty(mut m, compiler.BirTypeNode.Mut { elem: u64_ty })
+    let m_u64_b = abi_push_ty(mut m, compiler.BirTypeNode.Mut { elem: u64_ty })
+    let v_m_u64 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: m_u64_a })
+    let cell_u64 = abi_push_ty(mut m, compiler.BirTypeNode.RuntimeCell { kind: compiler.RuntimeCellKind.Shared, elem: u64_ty })
+    let s_a = abi_push_ty(mut m, compiler.BirTypeNode.Struct { def: 1 })
+    let s_b = abi_push_ty(mut m, compiler.BirTypeNode.Struct { def: 2 })
+    let v_sa_1 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: s_a })
+    let v_sa_2 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: s_a })
+    let v_sb = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: s_b })
+    m.structs = [
+        compiler.BirStructDef { def: 1, fields: [compiler.BirField { name: "x", ty: u64_ty, align: 0 }], field_ranges: [Option.None], repr: compiler.BirRepr.Transparent },
+        compiler.BirStructDef { def: 2, fields: [compiler.BirField { name: "x", ty: u64_ty, align: 0 }], field_ranges: [Option.None], repr: compiler.BirRepr.Transparent },
+    ]
+    m.struct_order = [0u32, 1u32]
+
+    // Same id, twin-interned views/muts, and `@repr(transparent)` vs `u64` match.
+    abi_test_assert_ret_ok(m, [
+        (v_u64_a, v_u64_a), (v_u64_a, v_u64_b), (m_u64_a, m_u64_b),
+        (v_sa_1, v_sa_2), (s_a, u64_ty),
+    ])
+
+    // Mismatched pointees and depths under the same coarse `AbiValue.Pointer` are rejected,
+    // and `call_miss_detail` names the result mismatch.
+    abi_test_assert_ret_miss(m, [
+        (v_u8, v_u64_a), (v_u64_a, vv_u64), (vv_u64, v_u64_a), (v_u64_a, u64_ty),
+        (v_u64_a, m_u64_a), (v_m_u64, v_u64_a), (v_u64_a, cell_u64),
+        (m_u8, m_u64_a), (v_sa_1, v_sb), (v_sa_1, v_u64_a),
+    ])
+}
+
+test "call ABI: returned pair views, peel-bound overflow, and cyclic views" {
+    let m = abi_case()
+    let u8_ty = 1u32
+    let u64_ty = 2u32
+    let str_ty = abi_push_ty(mut m, compiler.BirTypeNode.Str)
+    let v_str_a = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: str_ty })
+    let v_str_b = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: str_ty })
+    let m_str = abi_push_ty(mut m, compiler.BirTypeNode.Mut { elem: str_ty })
+    let vv_str_a = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: v_str_a })
+    let vv_str_b = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: v_str_b })
+    let sl_u8 = abi_push_ty(mut m, compiler.BirTypeNode.Slice { elem: u8_ty })
+    let sl_u64 = abi_push_ty(mut m, compiler.BirTypeNode.Slice { elem: u64_ty })
+    let v_sl_u8 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: sl_u8 })
+    let v_sl_u64 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: sl_u64 })
+    let vv_sl_u8 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: v_sl_u8 })
+
+    // Twin-interned pair views and thin views of pair views match.
+    abi_test_assert_ret_ok(m, [(v_str_a, v_str_b), (vv_str_a, vv_str_b)])
+
+    // Mismatched pair views under `AbiValue.Slice` (or `view str` vs `str`) are rejected.
+    abi_test_assert_ret_miss(m, [
+        (v_str_a, str_ty), (v_str_a, v_sl_u8), (v_sl_u8, v_sl_u64),
+        (v_sl_u8, sl_u8), (v_str_a, m_str), (vv_str_a, vv_sl_u8),
+    ])
+
+    // Depth 8 is accepted (and checked by base); depth 9, cyclic, and dangling views are rejected
+    // even when destination and callee share the exact same type id.
+    let at64 = u64_ty
+    let at8 = u8_ty
+    for _i in 0..8 {
+        at64 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: at64 })
+        at8 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: at8 })
+    }
+    let eight64 = at64
+    let eight8 = at8
+    let nine64 = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: eight64 })
+    let cyc = m.types.len().to_u32()
+    m.types.push(compiler.BirTypeNode.View { elem: cyc })
+    let dangling = abi_push_ty(mut m, compiler.BirTypeNode.View { elem: 999u32 })
+
+    abi_test_assert_ret_ok(m, [(eight64, eight64)])
+    abi_test_assert_ret_miss(m, [
+        (eight64, eight8), (nine64, nine64), (cyc, cyc), (dangling, dangling),
+    ])
+}
+
+test "call ABI: returned sret aggregates over duplicate-interned views and callables match structurally" {
+    let m = abi_case()
+    m.refs.push(local_symbol_ref("fixture", 2))
+    m.refs.push(local_symbol_ref("fixture", 3))
+    let u8_ty: u32 = 1
+    let u64_ty: u32 = 2
+    let str_ty = abi_push_ty(mut m, .Str)
+    let v_str_a = abi_push_ty(mut m, .View { elem: str_ty })
+    let v_str_b = abi_push_ty(mut m, .View { elem: str_ty })
+    let sl_u8 = abi_push_ty(mut m, .Slice { elem: u8_ty })
+    let v_sl_u8 = abi_push_ty(mut m, .View { elem: sl_u8 })
+    let v_u8 = abi_push_ty(mut m, .View { elem: u8_ty })
+    let v_u64_a = abi_push_ty(mut m, .View { elem: u64_ty })
+    let v_u64_b = abi_push_ty(mut m, .View { elem: u64_ty })
+    let m_u64_a = abi_push_ty(mut m, .Mut { elem: u64_ty })
+    let m_u64_b = abi_push_ty(mut m, .Mut { elem: u64_ty })
+    let fn_a = abi_push_ty(mut m, .Fn { params: [], ret: u64_ty })
+    let fn_b = abi_push_ty(mut m, .Fn { params: [], ret: u64_ty })
+    let clo_a = abi_push_ty(mut m, .Closure { params: [], ret: u64_ty, forwards_fails: false })
+    let clo_b = abi_push_ty(mut m, .Closure { params: [], ret: u64_ty, forwards_fails: false })
+    let clo_fwd = abi_push_ty(mut m, .Closure { params: [], ret: u64_ty, forwards_fails: true })
+
+    // Duplicate-interned sret (large or padded) and dense register-returned aggregates match.
+    let arr2_vs_a = abi_push_ty(mut m, .Array { elem: v_str_a, len: 2 })
+    let arr2_vs_b = abi_push_ty(mut m, .Array { elem: v_str_b, len: 2 })
+    let arr3_vs_a = abi_push_ty(mut m, .Array { elem: v_str_a, len: 3 })
+    let arr3_vs_b = abi_push_ty(mut m, .Array { elem: v_str_b, len: 3 })
+    let nest_vs_a = abi_push_ty(mut m, .Array { elem: arr2_vs_a, len: 2 })
+    let nest_vs_b = abi_push_ty(mut m, .Array { elem: arr2_vs_b, len: 2 })
+    let tup24_a = abi_push_ty(mut m, .Tuple { items: [v_str_a, u64_ty] })
+    let tup24_b = abi_push_ty(mut m, .Tuple { items: [v_str_b, u64_ty] })
+    let tup_pad_a = abi_push_ty(mut m, .Tuple { items: [v_str_a, u8_ty] })
+    let tup_pad_b = abi_push_ty(mut m, .Tuple { items: [v_str_b, u8_ty] })
+    let tup_pad_vsl = abi_push_ty(mut m, .Tuple { items: [v_sl_u8, u8_ty] })
+    let tup32_a = abi_push_ty(mut m, .Tuple { items: [v_str_a, v_str_a] })
+    let tup32_b = abi_push_ty(mut m, .Tuple { items: [v_str_b, v_str_b] })
+    let arr4_vu64_a = abi_push_ty(mut m, .Array { elem: v_u64_a, len: 4 })
+    let arr4_vu64_b = abi_push_ty(mut m, .Array { elem: v_u64_b, len: 4 })
+    let arr4_mu64_a = abi_push_ty(mut m, .Array { elem: m_u64_a, len: 4 })
+    let arr4_mu64_b = abi_push_ty(mut m, .Array { elem: m_u64_b, len: 4 })
+    let arr2_fn_a = abi_push_ty(mut m, .Array { elem: fn_a, len: 2 })
+    let arr2_fn_b = abi_push_ty(mut m, .Array { elem: fn_b, len: 2 })
+    let arr2_clo_a = abi_push_ty(mut m, .Array { elem: clo_a, len: 2 })
+    let arr2_clo_b = abi_push_ty(mut m, .Array { elem: clo_b, len: 2 })
+    let arr2_clo_fwd = abi_push_ty(mut m, .Array { elem: clo_fwd, len: 2 })
+    let arr2_str = abi_push_ty(mut m, .Array { elem: str_ty, len: 2 })
+    let pair_s_a = abi_push_ty(mut m, .Struct { def: 1 })
+    let pair_s_b = abi_push_ty(mut m, .Struct { def: 1 })
+    let coerced_e = abi_push_ty(mut m, .Enum { def: 2 })
+    m.structs = [
+        compiler.BirStructDef {
+            def: 1,
+            fields: [compiler.BirField { name: "a", ty: v_str_a, align: 0 }, compiler.BirField { name: "b", ty: v_str_a, align: 0 }],
+            field_ranges: [.None, .None],
+        },
+    ]
+    m.struct_order = [0]
+    m.enums = [
+        compiler.BirEnumDef {
+            def: 2,
+            variants: [
+                compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                compiler.BirVariantDef { name: "Some", fields: [compiler.BirField { name: "v", ty: u64_ty, align: 0 }], field_ranges: [.None] },
+            ],
+            group: [],
+        },
+    ]
+    m.enum_order = [0]
+
+    assert abi_ret_check(m, arr2_vs_a, arr2_vs_b).0
+    assert abi_ret_check(m, arr3_vs_a, arr3_vs_b).0
+    assert abi_ret_check(m, nest_vs_a, nest_vs_b).0
+    assert abi_ret_check(m, tup24_a, tup24_b).0
+    assert abi_ret_check(m, tup_pad_a, tup_pad_b).0
+    assert abi_ret_check(m, tup32_a, tup32_b).0
+    assert abi_ret_check(m, arr4_vu64_a, arr4_vu64_b).0
+    assert abi_ret_check(m, arr4_mu64_a, arr4_mu64_b).0
+    assert abi_ret_check(m, arr2_fn_a, arr2_fn_b).0
+    assert abi_ret_check(m, arr2_clo_a, arr2_clo_b).0
+    assert abi_ret_check(m, pair_s_a, pair_s_b).0
+
+    // Same-size/same-align sret aggregates with distinct element types stay rejected.
+    let arr2_vsl = abi_push_ty(mut m, .Array { elem: v_sl_u8, len: 2 })
+    let arr4_vu8 = abi_push_ty(mut m, .Array { elem: v_u8, len: 4 })
+    let arr4_u64 = abi_push_ty(mut m, .Array { elem: u64_ty, len: 4 })
+    let tup_str_u64 = abi_push_ty(mut m, .Tuple { items: [str_ty, u64_ty] })
+
+    abi_test_assert_ret_miss(m, [
+        (arr2_vs_a, arr2_vsl), (arr4_vu8, arr4_vu64_a), (arr4_vu64_a, arr4_mu64_a),
+        (arr2_clo_a, arr2_clo_fwd), (arr4_u64, tup_str_u64), (tup_pad_a, tup_pad_vsl),
+    ])
+
+    // Different sret sizes and cross-variant return ABIs (Sret vs Scalar / Coerced) stay rejected.
+    assert !abi_ret_check(m, arr2_vs_a, arr3_vs_a).0
+    assert !abi_ret_check(m, arr2_vs_a, arr2_str).0
+    assert !abi_ret_check(m, arr2_vs_a, tup24_a).0
+    assert !abi_ret_check(m, tup24_a, arr2_vs_a).0
+    assert !abi_ret_check(m, arr2_vs_a, coerced_e).0
+    assert !abi_ret_check(m, coerced_e, arr2_vs_a).0
+
+    // Pin each fixture's return class so the checks above exercise the intended RetAbi arm.
+    let memo = compiler.abi_memo(m)
+    assert compiler.return_abi(m, mut memo, tup24_a) is .Scalar { .. }
+    assert compiler.return_abi(m, mut memo, coerced_e) is .Coerced
+    assert compiler.return_abi(m, mut memo, tup_pad_a) is .Sret { .. }
+    assert compiler.return_abi(m, mut memo, arr2_vs_a) is .Sret { .. }
+    assert compiler.return_abi(m, mut memo, arr4_mu64_a) is .Sret { .. }
+    assert compiler.return_abi(m, mut memo, arr2_fn_a) is .Sret { .. }
+    assert compiler.return_abi(m, mut memo, arr2_clo_a) is .Sret { .. }
+    assert compiler.return_abi(m, mut memo, pair_s_a) is .Sret { .. }
+    assert compiler.return_abi(m, mut memo, arr4_u64) is .Sret { size: 32, align: 8, .. }
+    assert compiler.return_abi(m, mut memo, tup_str_u64) is .Sret { size: 32, align: 8, .. }
+    assert compiler.ret_abi_matches(m, .Coerced, .Coerced)
+
+    // Sibling parameter ABI checks accept duplicate-interned sret aggregates across conventions.
+    let f = m.functions[0].function.clone()
+    f.reg_types = [arr2_vs_a]
+    f.slots = [compiler.BirSlot { id: 0, name: "s", ty: arr2_vs_a, kind: .Local }]
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let move_abi = compiler.param_abi(m, mut memo, arr2_vs_b, .Move)
+    let read_abi = compiler.param_abi(m, mut memo, arr2_vs_b, .Read)
+    let inout_abi = compiler.param_abi(m, mut memo, arr2_vs_b, .Inout)
+    assert call_param_matches(m, mut memo, f, .ByValue { reg: 0, convention: .Move }, arr2_vs_b, move_abi)
+    assert call_param_matches(m, mut memo, f, .ByPlace { place: place.clone(), convention: .Read }, arr2_vs_b, read_abi)
+    assert call_param_matches(m, mut memo, f, .ByPlace { place, convention: .Inout }, arr2_vs_b, inout_abi)
+}

@@ -1,0 +1,32 @@
+/// Tests for the `.stelc` source-file extension helpers, test-file
+/// classification, discovery/collision/manifest rules, CLI dispatch, and LSP URI round-trips.
+namespace stelc.host
+
+priv fn ext_test_stem(path: str) -> str {
+    match strip_stelc_source_ext(path) {
+        .Some(s) => s.to_owned()
+        .None => ""
+    }
+}
+
+priv fn ext_test_discover_err(root: str) -> str needs { std.os.Libc } fails { stelc.drive.ManifestRefusal } {
+    let disk = stelc.drive_core.system_disk()
+    try {
+        let _ = stelc.drive_core.pkg_discover_tool(mut disk, root, [])?
+        ""
+    } catch {
+        stelc.drive_core.WorkspaceFault.Malformed { path, at } => "$path: $at"
+        stelc.drive_core.WorkspaceFault.Missing { path } => "missing:$path"
+        stelc.drive_core.WorkspaceFault.Unreadable { path } => "unreadable:$path"
+        _ => ?
+    }
+}
+
+
+test "source_ext accepts only .stelc and rejects empty stems" {
+    assert STELC_SOURCE_EXTS.len() == 1u64
+    assert ext_test_stem("a/foo.stelc") == "a/foo"
+    assert has_stelc_source_ext("x.stelc")
+    assert !has_stelc_source_ext("x.rs")
+    assert !has_stelc_source_ext("dir/.stelc")
+}

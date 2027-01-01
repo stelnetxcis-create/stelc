@@ -1,0 +1,6 @@
+Package {
+    name: "stelc_swift"
+    entry: "stelc_swift.main"
+    deps: [Dep { name: "abi", caps: [] }]
+    ffi: Ffi {}
+}

@@ -1,0 +1,19 @@
+namespace resolver_probe;
+
+@export("probe_root")
+pub fn root() -> u8 { probe_resolve("fn main() -> u8 { 0u8 }").to_u8() }
+
+@export("probe_resolve")
+pub fn probe_resolve(data: [u8]) -> u64 {
+    try {
+        let src = std.text.from_utf8_slice(data)?
+        let surface = stelc.parse(src)?
+        let names = stelc.Names { bindings: Map.new<str, stelc.Hash>(), by_hash: Map.new<stelc.Hash, Vec<str>>(), prelude: [] }
+        let presented = stelc.resolve.resolve_presented_at(surface, 0u32, names, "")?
+        presented.draft.def.exprs.len()
+    } catch {
+        std.Malformed { .. } => 999999u64,
+        stelc.Rejected { .. } => 999999u64,
+        stelc.Unsupported { .. } => 999999u64,
+    }
+}

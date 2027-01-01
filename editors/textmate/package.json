@@ -1,0 +1,51 @@
+{
+  "name": "stelc",
+  "displayName": "Stelc",
+  "description": "Stelc language support: syntax highlighting via TextMate",
+  "version": "0.1.0",
+  "publisher": "stelnet",
+  "license": "MIT",
+  "homepage": "https://github.com/stelnetxcis-create/stelc#readme",
+  "bugs": {
+    "url": "https://github.com/stelnetxcis-create/stelc/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/stelnetxcis-create/stelc.git",
+    "directory": "editors/textmate"
+  },
+  "keywords": [
+    "stelc",
+    "stelc-lang",
+    "syntax-highlighting",
+    "grammar"
+  ],
+  "engines": {
+    "vscode": "^1.70.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "stelc",
+        "aliases": ["Stelc"],
+        "extensions": [".stelc"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "stelc",
+        "scopeName": "source.stelc",
+        "path": "./stelc.tmLanguage.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "stelc"
+      }
+    ]
+  }
+}

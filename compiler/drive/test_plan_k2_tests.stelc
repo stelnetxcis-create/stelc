@@ -1,0 +1,53 @@
+/// Regression tests for `k2_name` raw-identifier normalization on `.stelc` symbol names.
+namespace stelc.drive
+
+test "k2_name normalizes r# segments on symbols ending in .stelc outside replay" {
+    let id_sym = stelc_core.DefId { hi: 10, lo: 1 }
+    let id_file = stelc_core.DefId { hi: 10, lo: 2 }
+    let roots: Vec<K2TestRoot> = [
+        K2TestRoot { id: id_sym, name: "tns.stelc", path: "src/lib.stelc", kind: .Plain },
+        K2TestRoot { id: id_file, name: "other.ok", path: "other.stelc", kind: .Plain },
+    ]
+    let hit = K2Targets {}
+    k2_name(mut hit, roots, "r#tns.stelc", .Default)
+    assert hit.direct.contains(id_sym)
+    assert hit.refused.len() == 0
+    let miss = K2Targets {}
+    k2_name(mut miss, roots, "r#other.stelc", .Default)
+    assert miss.direct.len() == 0
+    assert miss.refused.len() == 1
+    let replay = K2Targets {}
+    let witness = std.tape.Replay { suite: "r#tns.stelc", seed: 1, draws: [] }
+    k2_name(mut replay, roots, "r#tns.stelc", .Replay { witness })
+    assert replay.direct.len() == 0
+    assert replay.refused.len() == 1
+
+    // Under a campaign, a live definition-only `r#foo.stelc` must refuse instead of normalizing
+    // onto an unrelated test named `foo.stelc`, while an unmatched `r#tns.stelc` still resolves.
+    let id_def = stelc_core.DefId { hi: 10, lo: 3 }
+    let id_foo = stelc_core.DefId { hi: 10, lo: 4 }
+    let camp_roots: Vec<K2TestRoot> = [
+        K2TestRoot { id: id_def, name: "helper.x", path: "r#foo.stelc", kind: .Definition },
+        K2TestRoot { id: id_foo, name: "foo.stelc", path: "src/foo_tests.stelc", kind: .Plain },
+        K2TestRoot { id: id_sym, name: "tns.stelc", path: "src/lib.stelc", kind: .Plain },
+    ]
+    let span = stelc.runner.SimSpan { start: 1, count: 1 }
+    let file_req = TestRequest { targets: ["r#foo.stelc"], cases: .Seeds(span) }
+    let file_sel = k2_targets(camp_roots, file_req, k2_local_args(file_req), K2Change {})
+    assert file_sel.direct.len() == 0
+    assert file_sel.refused.len() == 1
+    let sym_req = TestRequest { targets: ["r#tns.stelc"], cases: .Seeds(span) }
+    let sym_sel = k2_targets(camp_roots, sym_req, k2_local_args(sym_req), K2Change {})
+    assert sym_sel.direct.contains(id_sym)
+    assert sym_sel.refused.len() == 0
+
+    // A captured zero-declaration `r#foo.stelc` has no roots and must still refuse in Default.
+    let zero_roots: Vec<K2TestRoot> = [
+        K2TestRoot { id: id_foo, name: "foo.stelc", path: "src/foo_tests.stelc", kind: .Plain },
+    ]
+    let zero_req = TestRequest { targets: ["r#foo.stelc"] }
+    let zero_arg = K2TargetArg { raw: "r#foo.stelc", path_key: "r#foo.stelc", captured_file: true }
+    let zero_sel = k2_targets(zero_roots, zero_req, [zero_arg], K2Change {})
+    assert zero_sel.direct.len() == 0
+    assert zero_sel.refused.len() == 1
+}

@@ -1,0 +1,6 @@
+/// `stelc_binsec`: BINSEC/Rel constant-time verification driver for `std.crypto`.
+Package {
+    name: "stelc_binsec"
+    src: "src"
+    entry: "stelc_binsec.main"
+}

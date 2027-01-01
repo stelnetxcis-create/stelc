@@ -1,0 +1,6 @@
+/// Relocatable workspace member: consumers can mount this directory under any name.
+Package {
+    name: "stelc_core"
+    src: "."
+    caps: []
+}

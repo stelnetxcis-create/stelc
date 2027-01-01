@@ -1,0 +1,1971 @@
+/// Transitive helper checks and candidate selection for `stelc lint`.
+namespace stelc.drive;
+
+/// Package and file identity for restricting transitive local-helper checks to one file.
+priv struct LintFileKey { path: str, pkg: str }
+
+@derive(Copy, Eq)
+priv enum LintSpanMode {
+    Checked
+    Unchecked
+}
+
+@derive(Copy, Eq)
+priv enum LintDomainScan {
+    FullBranch
+    Scoped
+}
+
+/// Per-expression spans for `BareInterpAccess` and `CacheKeySortInHash` waiver comments, cloned
+/// only when an enabled rule can read them.
+priv fn lint_subject_spans(
+    ctx: view Option<stelc.diag.StoreSpanContext>,
+    path: str,
+    source: str,
+    cfg: stelc.lint.LintConfig,
+    mode: LintSpanMode,
+) -> (Vec<stelc.ingest.ExprSpan>, u32) {
+    if source.len() == 0 { return ([], 0) }
+    let want_interp = mode is .Checked
+        && !stelc.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
+        && source.contains("$")
+    let want_sort_waiver = stelc.lint.cache_key_needs_spans(cfg, path, source)
+    if !want_interp && !want_sort_waiver { return ([], 0) }
+    match ctx {
+        .Some(c) => (c.smap.expr_spans.clone(), c.smap.prefix_bytes)
+        .None => ([], 0)
+    }
+}
+
+priv fn lint_k2_same_file_name(
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    cid: stelc_core.DefId,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+) -> Option<str> {
+    let Option.Some(ci) = entry_at.get_cloned(cid) else { return Option<str>.None }
+    let centry = entries[ci]
+    if mounted_std && centry.id.hi == stelc.query.LIBRARY_WRITER { return Option<str>.None }
+    if centry.name.pkg != file.pkg { return Option<str>.None }
+    let cpath = lint_k2_entry_path(sites, decls, centry.name, decl_at)
+    if cpath != file.path { return Option<str>.None }
+    Option.Some(stelc.declared_join(centry.name.ns, centry.name.label))
+}
+
+/// Direct facts and outgoing same-file edges for one `DefKind.Fn` helper. `contract_check_callees`
+/// carries checked `requires`/`ensures`-only callees (disjoint from `body_callees`) so `checks`
+/// preserves full-CFG reachability while `hashes` and `sorts` stay restricted to `func.body`.
+priv struct LintHelperStep {
+    priv facts: stelc.lint.HelperFacts = stelc.lint.HelperFacts {}
+    priv body_callees: Vec<stelc_core.DefId> = []
+    priv contract_check_callees: Vec<stelc_core.DefId> = []
+}
+
+priv fn lint_k2_intern_helper_node(
+    id: stelc_core.DefId,
+    mut nodes: Vec<stelc_core.DefId>,
+    mut node_index: Map<stelc_core.DefId, u64>,
+) -> u64 {
+    match node_index.get_cloned(id) {
+        .Some(existing) => existing
+        .None => {
+            let added = nodes.len()
+            node_index.insert(id, added)
+            nodes.push(id)
+            added
+        }
+    }
+}
+
+priv fn lint_k2_slot_names(
+    targets: [stelc.ingest.Target],
+    direct: u64,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+) -> Vec<str> {
+    let count = std.num.min(direct, targets.len())
+    let out: Vec<str> = Vec.with_capacity(count)
+    for index in 0..count {
+        out.push(match targets[index] {
+            .Follow { lineage } => lint_k2_name(entries, entry_at, stelc.query.as_id(lineage), mut names)
+            .Pinned => ""
+        })
+    }
+    out
+}
+
+priv fn lint_k2_def_slot_names(
+    def: stelc.Def,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(def.slots.len())
+    for slot in def.slots {
+        out.push(match stelc.ingest.slot_handle_lineage(slot.target) {
+            .Some(lineage) => lint_k2_name(entries, entry_at, stelc.query.as_id(lineage), mut names)
+            .None => ""
+        })
+    }
+    out
+}
+
+priv fn lint_k2_slot_pairs(
+    slots: [u16],
+    lookup: u64 -> Option<stelc.ingest.Lineage>,
+) -> Vec<(u16, stelc_core.DefId)> {
+    let out: Vec<(u16, stelc_core.DefId)> = []
+    for slot in slots {
+        let .Some(lineage) = lookup(slot.to_u64()) else { continue }
+        out.push((slot, stelc.query.as_id(lineage)))
+    }
+    out
+}
+
+priv fn lint_k2_env_lineage(env: stelc.Sigs, slot_index: u64) -> Option<stelc.ingest.Lineage> {
+    if slot_index >= env.slot.len() { return .None }
+    let row = env.slot[slot_index].to_u64()
+    if row >= env.lineages.len() { return .None }
+    stelc.query.inst_lineage(env.lineages[row])
+}
+
+priv fn lint_k2_slice_lineage(
+    lineages: [Option<stelc.ingest.Lineage>],
+    slot_index: u64,
+) -> Option<stelc.ingest.Lineage> {
+    if slot_index >= lineages.len() { return .None }
+    lineages[slot_index]
+}
+
+priv fn lint_k2_target_lineage(
+    targets: [stelc.ingest.Target],
+    slot_index: u64,
+) -> Option<stelc.ingest.Lineage> {
+    if slot_index >= targets.len() { return .None }
+    match targets[slot_index] {
+        .Follow { lineage } => .Some(lineage)
+        .Pinned => .None
+    }
+}
+
+priv fn lint_k2_def_lineage(def: stelc.Def, slot_index: u64) -> Option<stelc.ingest.Lineage> {
+    if slot_index >= def.slots.len() { return .None }
+    stelc.ingest.slot_handle_lineage(def.slots[slot_index].target)
+}
+
+/// Direct facts and outgoing same-file callee edges for one `DefKind.Fn` helper.
+/// For checked helpers, `checks` walks the full `cfg` (including `requires`/`ensures` calls,
+/// matching the snippet oracle), while `hashes` and `sorts` inspect `func.body` only (via
+/// `fn_body_callee_slots`) so a contract-only hash never masks a sort-only body.
+priv fn lint_k2_helper_step(
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    id: stelc_core.DefId,
+    mode: stelc.lint.HelperFacts.Mode,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+) -> LintHelperStep needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    let .Some(input) = cs.member_at(id)? else { return LintHelperStep {} }
+    if mounted_std && input.trust is .Std { return LintHelperStep {} }
+    let targets = move input.targets
+    let draft = try { stelc.ingest.hydrate_slot_draft(move input.form, targets)? } catch {
+        stelc.Unsupported => return LintHelperStep {}
+        stelc.drive_core.Corrupt => fail .Invalid
+    }
+    let .Fn { func } = draft.def.kind else { return LintHelperStep {} }
+    if func.intrinsic is .Some { return LintHelperStep {} }
+    let want_all = mode is (.AllChecked | .AllUnchecked)
+    let slot_names = lint_k2_slot_names(targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
+    // In `ChecksOnly` mode, scan the draft first so direct-`assert` helpers skip loading `TypedCore`.
+    let early_draft: Option<(stelc.lint.HelperFacts, Vec<u16>)> = if !want_all {
+        let (early, early_slots) = stelc.lint.fn_body_facts_scan(
+            draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .ChecksOnly,
+        )
+        if early.checks { return LintHelperStep { facts: early } }
+        .Some((early, early_slots))
+    } else {
+        .None
+    }
+    let body_callees: Vec<stelc_core.DefId> = []
+    let seen = Set.new<stelc_core.DefId>()
+    if lint_k2_core(mut cs, id)? is .Some(core) {
+        if core.types is .Checked { cfg, slot_lineages, .. } {
+            let facts = if want_all {
+                stelc.lint.fn_body_facts_scan(
+                    draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .AllChecked,
+                ).0
+            } else {
+                stelc.lint.HelperFacts { always_skips: early_draft is .Some((e, _)) && e.always_skips }
+            }
+            if facts.is_saturated(mode) { return LintHelperStep { facts } }
+            let has_contracts = func.pre.len() != 0 || func.post.len() != 0
+            let primary_slots = if want_all && has_contracts {
+                stelc.lint.fn_body_callee_slots(draft.def, func, cfg)
+            } else {
+                stelc.lint.cfg_callee_slots(cfg)
+            }
+            let primary_pairs = lint_k2_slot_pairs(primary_slots.view_of(), { index =>
+                lint_k2_slice_lineage(slot_lineages.view_of(), index)
+            })
+            for (_slot, callee_id) in primary_pairs {
+                if !seen.insert(callee_id) { continue }
+                let callee_name = lint_k2_name(entries, entry_at, callee_id, mut names)
+                facts = facts.merge(stelc.lint.HelperFacts.from_name(callee_name))
+                if facts.is_saturated(mode) { return LintHelperStep { facts } }
+                if callee_id == id { continue }
+                if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
+                    body_callees.push(callee_id)
+                }
+            }
+            let contract_check_callees: Vec<stelc_core.DefId> = []
+            if want_all && has_contracts && !facts.checks {
+                let all_slots = stelc.lint.cfg_callee_slots(cfg)
+                let all_pairs = lint_k2_slot_pairs(all_slots.view_of(), { index =>
+                    lint_k2_slice_lineage(slot_lineages.view_of(), index)
+                })
+                for (_slot, callee_id) in all_pairs {
+                    if !seen.insert(callee_id) { continue }
+                    let callee_name = lint_k2_name(entries, entry_at, callee_id, mut names)
+                    if stelc.lint.HelperFacts.from_name(callee_name).checks {
+                        facts.checks = true
+                        contract_check_callees.clear()
+                        break
+                    }
+                    if callee_id == id { continue }
+                    if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
+                        contract_check_callees.push(callee_id)
+                    }
+                }
+            }
+            if facts.is_saturated(mode) { return LintHelperStep { facts } }
+            return LintHelperStep { facts, body_callees, contract_check_callees }
+        }
+    }
+    let (facts, draft_slots) = match move early_draft {
+        .Some(pair) => if draft.open.len() == 0 {
+            pair
+        } else {
+            stelc.lint.fn_body_facts_scan(
+                draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .ChecksUnchecked,
+            )
+        }
+        .None => stelc.lint.fn_body_facts_scan(
+            draft.def, draft.open.view_of(), slot_names.view_of(), func.body, .AllUnchecked,
+        )
+    }
+    if facts.is_saturated(mode) { return LintHelperStep { facts } }
+    let pairs = lint_k2_slot_pairs(draft_slots.view_of(), { index =>
+        lint_k2_target_lineage(targets.view_of(), index)
+    })
+    for (_slot, callee_id) in pairs {
+        if callee_id == id || !seen.insert(callee_id) { continue }
+        if lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) is .Some {
+            body_callees.push(callee_id)
+        }
+    }
+    LintHelperStep { facts, body_callees }
+}
+
+/// Exact transitive same-file helper facts (`checks`, plus `hashes`/`sorts` when `mode` is not
+/// `.ChecksOnly`) for `start`. Expands the uncached same-file subgraph once, solves exact
+/// reverse-BFS reachability (keeping `checks` over body + contract edges and `hashes`/`sorts` over
+/// body edges only, and `always_skips` per node without propagating across edges), and caches
+/// every visited node so cycles and shared SCCs are exact and each helper decodes once.
+priv fn lint_k2_helper_facts(
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    start: stelc_core.DefId,
+    mode: stelc.lint.HelperFacts.Mode,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    mut cache: Map<stelc_core.DefId, stelc.lint.HelperFacts>,
+) -> stelc.lint.HelperFacts needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    if cache.get_cloned(start) is .Some(cached) { return cached }
+    let want_all = mode is (.AllChecked | .AllUnchecked)
+    let nodes: Vec<stelc_core.DefId> = [start]
+    let node_index = Map.new<stelc_core.DefId, u64>()
+    node_index.insert(start, 0)
+    let init_checks: Vec<bool> = []
+    let init_skips: Vec<bool> = []
+    let init_hashes: Vec<bool> = []
+    let init_sorts: Vec<bool> = []
+    let check_edges: Vec<Vec<u64>> = []
+    let body_edges: Vec<Vec<u64>> = []
+    let head: u64 = 0
+    while head < nodes.len() {
+        let current = nodes[head]
+        head += 1
+        let step = lint_k2_helper_step(
+            mut cs, sites, entries, decls, mounted_std, file, current, mode, entry_at, decl_at, mut names,
+        )?
+        let seed = step.facts
+        let check_outs: Vec<u64> = []
+        let body_outs: Vec<u64> = []
+        if !seed.is_saturated(mode) {
+            for next in step.body_callees {
+                if cache.get_cloned(next) is .Some(cached) {
+                    seed = seed.merge(cached)
+                    if seed.is_saturated(mode) { break }
+                    continue
+                }
+                let next_index = lint_k2_intern_helper_node(next, mut nodes, mut node_index)
+                if !seed.checks { check_outs.push(next_index) }
+                if want_all && (!seed.hashes || !seed.sorts) { body_outs.push(next_index) }
+            }
+            if !seed.checks {
+                for next in step.contract_check_callees {
+                    if cache.get_cloned(next) is .Some(cached) {
+                        if cached.checks {
+                            seed.checks = true
+                            break
+                        }
+                        continue
+                    }
+                    check_outs.push(lint_k2_intern_helper_node(next, mut nodes, mut node_index))
+                }
+            }
+        }
+        init_checks.push(seed.checks)
+        init_skips.push(step.facts.always_skips)
+        check_edges.push(if seed.checks { [] } else { check_outs })
+        if want_all {
+            init_hashes.push(seed.hashes)
+            init_sorts.push(seed.sorts)
+            body_edges.push(if seed.hashes && seed.sorts { [] } else { body_outs })
+        }
+    }
+    let resolved_checks = stelc.lint.ft_propagate_helper_checks(init_checks, check_edges)
+    let resolved_hashes: Vec<bool> = if want_all {
+        stelc.lint.ft_propagate_helper_checks(init_hashes, body_edges)
+    } else {
+        []
+    }
+    let resolved_sorts: Vec<bool> = if want_all {
+        stelc.lint.ft_propagate_helper_checks(init_sorts, body_edges)
+    } else {
+        []
+    }
+    for index in 0..nodes.len() {
+        cache.insert(nodes[index], stelc.lint.HelperFacts {
+            checks: resolved_checks[index],
+            always_skips: init_skips[index],
+            hashes: want_all && resolved_hashes[index],
+            sorts: want_all && resolved_sorts[index],
+        })
+    }
+    stelc.lint.HelperFacts {
+        checks: resolved_checks[0],
+        always_skips: init_skips[0],
+        hashes: want_all && resolved_hashes[0],
+        sorts: want_all && resolved_sorts[0],
+    }
+}
+
+priv fn lint_k2_test_check_callees(
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    mode: stelc.lint.HelperFacts.Mode,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    mut cache: Map<stelc_core.DefId, stelc.lint.HelperFacts>,
+    subject: stelc.lint.LintSubject,
+    body: std.meta.Expr,
+) -> Vec<stelc.lint.LintCalleeSummary> needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    let pairs = match subject.checked {
+        .Some(checked) => {
+            let slots = stelc.lint.resolved_callee_slots(checked)
+            lint_k2_slot_pairs(slots.view_of(), { index => lint_k2_env_lineage(subject.env, index) })
+        }
+        .None => {
+            let slots = stelc.lint.def_direct_call_slots(subject.def, body)
+            lint_k2_slot_pairs(slots.view_of(), { index => lint_k2_def_lineage(subject.def, index) })
+        }
+    }
+    let out: Vec<stelc.lint.LintCalleeSummary> = []
+    for (slot, callee_id) in pairs {
+        let .Some(callee_name) = lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) else { continue }
+        if callee_name == "" { continue }
+        let facts = lint_k2_helper_facts(
+            mut cs, sites, entries, decls, mounted_std, file, callee_id, mode, entry_at, decl_at, mut names, mut cache,
+        )?
+        if facts.checks || facts.always_skips {
+            out.push(stelc.lint.def_check_callee_summary(slot, callee_name, file.path))
+        }
+    }
+    out
+}
+
+/// Caller-side call slots across every root (`cfg`, `ops`, and `layer` `step_cfg` via
+/// `resolved_callee_slots`, or `def_root_call_slots` when unchecked) because
+/// `check_cache_key_rules` evaluates each root independently, including contracts and `layer` steps.
+priv fn lint_k2_cache_key_call_pairs(
+    def: stelc.Def,
+    checked: view Option<stelc.Checked>,
+    checked_lineage: u64 -> Option<stelc.ingest.Lineage>,
+) -> Vec<(u16, stelc_core.DefId)> {
+    match checked {
+        .Some(graph) => {
+            let slots = stelc.lint.resolved_callee_slots(graph)
+            lint_k2_slot_pairs(slots.view_of(), checked_lineage)
+        }
+        .None => {
+            let slots = stelc.lint.def_root_call_slots(def)
+            lint_k2_slot_pairs(slots.view_of(), { index => lint_k2_def_lineage(def, index) })
+        }
+    }
+}
+
+priv fn lint_k2_merge_cache_key_callee(
+    mut callees: Vec<stelc.lint.LintCalleeSummary>,
+    slot: u16,
+    name: str,
+    path: str,
+    facts: stelc.lint.HelperFacts,
+) {
+    if !facts.hashes && !facts.sorts { return }
+    for index in 0..callees.len() {
+        if callees[index].slot == slot {
+            if facts.hashes { callees[index].hashes = true }
+            if facts.sorts { callees[index].sorts = true }
+            return
+        }
+    }
+    callees.push(stelc.lint.LintCalleeSummary {
+        slot,
+        name: name.clone(),
+        path: path.clone(),
+        overflow_wrap: false,
+        inline_marked: false,
+        checked_arith: false,
+        hashes: facts.hashes,
+        sorts: facts.sorts,
+    })
+}
+
+priv fn lint_k2_attach_cache_key_pairs(
+    mut callees: Vec<stelc.lint.LintCalleeSummary>,
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    self_id: stelc_core.DefId,
+    pairs: [(u16, stelc_core.DefId)],
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    mut cache: Map<stelc_core.DefId, stelc.lint.HelperFacts>,
+) needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    for (slot, callee_id) in pairs {
+        if callee_id == self_id { continue }
+        let .Some(callee_name) = lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) else { continue }
+        if callee_name == "" { continue }
+        let facts = lint_k2_helper_facts(
+            mut cs, sites, entries, decls, mounted_std, file, callee_id, .AllChecked, entry_at, decl_at, mut names, mut cache,
+        )?
+        lint_k2_merge_cache_key_callee(mut callees, slot, callee_name, file.path, facts)
+    }
+}
+
+/// Selected-definition domain sites and deferred span contexts for `CacheKeyDuplicateDomain`
+/// (kept for defs with zero intrinsic findings, such as `stelc.*` domains in exempt owner files).
+priv struct LintDomainState {
+    priv enabled: bool = false
+    priv selected_ids: Set<stelc_core.DefId> = Set.new()
+    priv selected: Vec<stelc.lint.CacheDomainSite> = []
+    priv pending_contexts: Map<str, stelc.diag.StoreSpanContext> = Map.new()
+    priv pending_paths: Map<str, str> = Map.new()
+}
+
+/// Above this many distinct selected domain literals, scoped duplicate detection skips repeated
+/// per-needle byte searches and instead decodes each eligible unselected form once with a
+/// `needle_set` lookup, bounding work to O(unselected bytes) rather than
+/// O(unselected bytes * selected domains).
+priv const DOMAIN_PREFILTER_MAX_NEEDLES: u64 = 8
+
+/// `DefContent` and `SlotForm` are uncompressed `bind.Pack` records, and `Literal.Str` stores raw
+/// decoded UTF-8 bytes (`compiler/codec/expr.stelc`), so any form containing a candidate domain
+/// literal must contain its exact UTF-8 byte sequence.
+priv fn has_any_domain_bytes(raw: [u8], needles: [str]) -> bool {
+    let total = raw.len()
+    for needle in needles {
+        let needle_bytes: [u8] = needle
+        if needle_bytes.len() == 0 { return true }
+        if needle_bytes.len() > total { continue }
+        if std.bytes.find(raw, 0, total, needle_bytes) < total { return true }
+    }
+    false
+}
+
+priv fn lint_k2_finish_duplicate_domains(
+    mut state: LintDomainState,
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    scan: LintDomainScan,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    mut report: stelc.lint.LintReport,
+    mut contexts: Map<str, stelc.diag.DiagSpanContext>,
+    mut finding_paths: Map<str, str>,
+) needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    if !state.enabled || state.selected.len() == 0 { return }
+    let others: Vec<stelc.lint.CacheDomainSite> = []
+    if scan is .Scoped {
+        let needle_set = Set.new<str>()
+        let needles: Vec<str> = []
+        for item in state.selected {
+            if needle_set.insert(item.domain.clone()) { needles.push(item.domain.clone()) }
+        }
+        // Warm path-only scoped lint omits unselected files from `decl_at` and `sites.names`, while
+        // `decls` still holds the full workspace catalog; rebuild the index lazily here only when a
+        // selected definition actually contains a domain literal.
+        let use_full_decls = decl_at.len() < decls.len()
+        let full_decl_at = if use_full_decls {
+            let index_map = Map.with_capacity<stelc_core.DefName, u64>(decls.len())
+            for index in 0..decls.len() {
+                index_map.insert(decls[index].name.clone(), index)
+            }
+            index_map
+        } else {
+            Map.new<stelc_core.DefName, u64>()
+        }
+        let use_prefilter = !needle_set.contains("") && needles.len() <= DOMAIN_PREFILTER_MAX_NEEDLES
+        for entry in entries {
+            if mounted_std && entry.id.hi == stelc.query.LIBRARY_WRITER { continue }
+            if state.selected_ids.contains(entry.id) { continue }
+            let decl_index_opt = if use_full_decls {
+                full_decl_at.get_cloned(entry.name)
+            } else {
+                decl_at.get_cloned(entry.name)
+            }
+            if decl_index_opt is .Some(decl_index) && decls[decl_index].is_test { continue }
+            let path = if use_full_decls {
+                lint_k2_entry_path(sites, decls, entry.name, full_decl_at)
+            } else {
+                lint_k2_entry_path(sites, decls, entry.name, decl_at)
+            }
+            if !stelc.lint.is_cache_key_path(path) { continue }
+            let .Some(raw_form) = cs.form_raw_at(entry.id)? else { continue }
+            if use_prefilter && !has_any_domain_bytes(raw_form.view_of(), needles.view_of()) { continue }
+            // Matches `QuerySession.member_at`: skip an unreadable form while keeping store/IO faults fatal.
+            let .Some(content) = (try stelc.query.decode_answer<stelc_core.DefContent>(raw_form.view_of())).ok() else { continue }
+            let .Some(input) = (try stelc.query.decode_form(entry.name.clone(), content)).ok() else { continue }
+            if mounted_std && input.trust is .Std { continue }
+            let draft = try { stelc.ingest.hydrate_slot_draft(move input.form, input.targets)? } catch {
+                stelc.Unsupported => continue
+                stelc.drive_core.Corrupt => fail .Invalid
+            }
+            if draft.def.exprs.len() == 0 { continue }
+            let full = stelc.declared_join(entry.name.ns, entry.name.label)
+            let key = lint_k2_key(input.visibility, path, full)
+            let slot_names = lint_k2_slot_names(input.targets.view_of(), draft.def.slots.len(), entries, entry_at, mut names)
+            let found = stelc.lint.collect_cache_domains(key, path, draft.def, draft.open.view_of(), slot_names.view_of())
+            for item in move found {
+                if needle_set.contains(item.domain) { others.push(move item) }
+            }
+        }
+    }
+    let findings = stelc.lint.duplicate_cache_domain_findings(state.selected.view_of(), others.view_of())
+    for finding in move findings {
+        if !finding_paths.contains(finding.def_name) {
+            if state.pending_paths.remove(finding.def_name) is .Some(path) {
+                finding_paths.insert(finding.def_name.clone(), move path)
+            }
+        }
+        if !contexts.contains(finding.def_name) {
+            if state.pending_contexts.remove(finding.def_name) is .Some(ctx) {
+                contexts.insert(finding.def_name.clone(), .Store { ctx })
+            }
+        }
+        stelc.lint.LintReport.push(mut report, move finding)
+    }
+}
+
+/// Selected-definition state for `SharedCoreFanIn`: scoped to the selected set so targeted
+/// single-file runs never emit findings on unselected files or force-load unselected CFGs.
+priv struct LintSharedCoreState {
+    priv enabled: bool = false
+    priv selected_priv_fns: Set<stelc_core.DefId> = Set.new()
+    priv edges: Vec<(stelc_core.DefId, str)> = []
+}
+
+/// Group recorded thin-wrapper edges by selected non-public helper `DefId` and emit deterministic
+/// `shared_core_fan_in` findings anchored on each helper with 3 or more distinct public wrappers.
+priv fn lint_finish_shared_core(
+    move state: LintSharedCoreState,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    cfg: stelc.lint.LintConfig,
+    mut report: stelc.lint.LintReport,
+    mut contexts: Map<str, stelc.diag.DiagSpanContext>,
+    mut finding_paths: Map<str, str>,
+) {
+    if !state.enabled || state.edges.is_empty() || state.selected_priv_fns.is_empty() { return }
+    let LintSharedCoreState { selected_priv_fns, edges, .. } = move state
+    let grouped = Map.new<stelc_core.DefId, Vec<str>>()
+    for (helper_id, wrapper_label) in move edges {
+        if !selected_priv_fns.contains(helper_id) { continue }
+        grouped.push_entry(helper_id, move wrapper_label)
+    }
+    if grouped.is_empty() { return }
+    let candidates: Vec<(str, str, str, stelc_core.DefId)> = []
+    for helper_id in grouped.keys_view() {
+        let .Some(ei) = entry_at.get_cloned(helper_id) else { continue }
+        let entry = entries[ei]
+        let path = lint_k2_entry_path(sites, decls, entry.name, decl_at)
+        let full = stelc.declared_join(entry.name.ns, entry.name.label)
+        let key = lint_k2_key(.Private, path, full)
+        let label = stelc.ingest.vis_label(key)
+        if !stelc.lint.shared_core_covers_helper(cfg, path, label) { continue }
+        candidates.push((key, label, path, helper_id))
+    }
+    candidates.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    for (key, label, path, helper_id) in move candidates {
+        let .Some(wrappers) = grouped.get_view(helper_id) else { continue }
+        let .Some(finding) = stelc.lint.shared_core_finding(key, label, wrappers.view_of()) else { continue }
+        if !finding_paths.contains(key) {
+            finding_paths.insert(key.clone(), move path)
+        }
+        if !contexts.contains(key) {
+            if entry_at.get_cloned(helper_id) is .Some(ei) {
+                if sites.context(entries[ei].name) is .Some(ctx) {
+                    contexts.insert(key.clone(), .Store { ctx })
+                }
+            }
+        }
+        stelc.lint.LintReport.push(mut report, move finding)
+    }
+}
+
+/// Everything Wave 2 needs to lint one decoded member without touching the session.
+priv struct LintWave2Input {
+    priv id: stelc_core.DefId
+    priv name: stelc_core.DefName
+    priv key: str
+    priv full: str
+    priv path: str
+    priv vis: stelc.lint.Visibility
+    priv trust: stelc.PackageTrust
+    priv def: stelc.Def
+    priv open: Vec<stelc.Open>
+    priv checked: Option<stelc.Checked>
+    priv targets: Vec<stelc.ingest.Target>
+    priv def_hash: stelc.Hash
+}
+
+/// One finished definition lint result, merged in exact slot order.
+priv struct LintBatchDone {
+    priv id: stelc_core.DefId
+    priv name: stelc_core.DefName
+    priv path: str
+    priv key: str
+    priv full: str
+    priv vis: stelc.lint.Visibility
+    priv wired: stelc.lint.Wiring
+    priv rcpt: stelc.lint.LintReceipt
+    priv ctx_opt: Option<stelc.diag.StoreSpanContext>
+    priv domains: Vec<stelc.lint.CacheDomainSite> = []
+    priv shared_core_target: Option<stelc_core.DefId> = .None
+}
+
+/// One batched stream-lint slot spanning fetch, wave 1 decode, and ordered env/callee setup.
+priv struct LintK2Slot {
+    priv id: stelc_core.DefId
+    priv name: stelc_core.DefName
+    priv raw_form: Option<Vec<u8>>
+    priv con_raw: Option<(Vec<u8>, Option<Vec<u8>>)>
+    priv con_err: Option<stelc.query.QueryFault>
+    priv con_fetched: bool
+    priv decoded_contract: Option<stelc.query.FrontSigRow>
+    priv core_raw: Option<Vec<u8>>
+    priv core_err: Option<stelc.query.QueryFault>
+    priv is_header: bool
+    priv def_hash: stelc.Hash
+    priv w2: Option<LintWave2Input>
+    priv err: Option<stelc.query.QueryFault>
+    priv skip: bool
+    priv need_env: bool
+    priv skip_lint: bool
+    priv slins: Vec<Option<stelc.ingest.Lineage>>
+    priv shashes: Vec<stelc.Hash>
+}
+
+/// Assembled Wave 2 subject awaiting intrinsic lint (immediately on the worker, or after the main
+/// thread attaches same-file assertion-helper summaries for a `test` without a direct check).
+priv struct LintPendingSubject {
+    priv id: stelc_core.DefId
+    priv name: stelc_core.DefName
+    priv path: str
+    priv key: str
+    priv full: str
+    priv vis: stelc.lint.Visibility
+    priv wired: stelc.lint.Wiring
+    priv subject: stelc.lint.LintSubject
+    priv ctx: Option<stelc.diag.StoreSpanContext>
+    priv fallback_slots: Vec<str>
+    priv test_body: Option<std.meta.Expr> = .None
+}
+
+/// Outcome of one Wave 2 job before ordered merge. A `NeedTestCallees` payload's `subject.env`
+/// may borrow `LintContractCache.sigs`, so it must be finished or dropped before the next insert.
+priv enum LintWave2Out {
+    Empty
+    Done(LintBatchDone)
+    NeedTestCallees(LintPendingSubject)
+}
+
+/// One active Wave 2 lint job, compacted in ascending candidate order so pool chunks cover only
+/// real work and results merge in order without copying back through `LintK2Slot`.
+priv struct LintWave2Job {
+    priv w2: Option<LintWave2Input>
+    priv slins: Vec<Option<stelc.ingest.Lineage>>
+    priv shashes: Vec<stelc.Hash>
+    priv callees: Vec<stelc.lint.LintCalleeSummary> = []
+    priv out: LintWave2Out = .Empty
+}
+
+/// Caller metadata for [[lint_attach_wrap_callees]].
+priv struct LintWrapCaller {
+    priv id: stelc_core.DefId
+    priv path: str
+    priv mounted_std: bool
+    priv self_facts: stelc.lint.LintCalleeFacts
+}
+
+/// Decode one member slot on a worker: same trust, hydrate, contract, and core rules as
+/// `lint_k2_decode_member`, but pure, without row-env assembly, and returning before
+/// `TypedCore` is decoded for derived or unselected slots.
+priv fn lint_k2_batch_wave1(
+    mut slot: LintK2Slot,
+    mounted_std: bool,
+    sel_names: Option<Set<str>>,
+    sites: ImportSites,
+) {
+    let raw_opt = move slot.raw_form
+    slot.raw_form = Option.None
+    let con_raw = move slot.con_raw
+    slot.con_raw = Option.None
+    let con_err = move slot.con_err
+    slot.con_err = Option.None
+    let core_err = move slot.core_err
+    slot.core_err = Option.None
+    let core_raw = move slot.core_raw
+    slot.core_raw = Option.None
+    let Option.Some(raw) = raw_opt else { slot.skip = true; return }
+    // Matches `QuerySession.member_at`: skip an unreadable form while keeping store/IO faults fatal.
+    let Option.Some(content) = (try stelc.query.decode_answer<stelc_core.DefContent>(raw.view_of())).ok() else {
+        slot.skip = true
+        return
+    }
+    let Option.Some(input) = (try stelc.query.decode_form(slot.name.clone(), content)).ok() else {
+        slot.skip = true
+        return
+    }
+    if mounted_std && input.trust is .Std { slot.skip = true; return }
+    let draft = try { stelc.ingest.hydrate_slot_draft(move input.form, input.targets)? } catch {
+        stelc.Unsupported { .. } => { slot.skip = true; return }
+        stelc.drive_core.Corrupt { .. } => { slot.err = Option.Some(stelc.query.QueryFault.Invalid); return }
+    }
+    let derived = match draft.def.kind { stelc.DefKind.Impl { derive_site, .. } => derive_site is Option.Some, _ => false }
+    match con_err {
+        Option.Some(fault) => { slot.err = Option.Some(fault); return }
+        Option.None => ()
+    }
+    if slot.con_fetched {
+        match move con_raw {
+            Option.Some(pair) => {
+                let (sr, fr) = pair
+                let decoded: Result<stelc.query.FrontSigRow, stelc.query.QueryFault> = try {
+                    Result<stelc.query.FrontSigRow, stelc.query.QueryFault>.Ok(stelc.query.decode_contract_raw(slot.id, sr.view_of(), fr)?)
+                } catch {
+                    fault => Result<stelc.query.FrontSigRow, stelc.query.QueryFault>.Err(fault)
+                }
+                match decoded {
+                    Result.Ok(row) => {
+                        slot.is_header = row.sig.node is stelc.SigNode.Struct | stelc.SigNode.Enum
+                        slot.def_hash = row.def_hash
+                        slot.decoded_contract = Option.Some(row)
+                    }
+                    Result.Err(fault) => { slot.err = Option.Some(fault); return }
+                }
+            }
+            Option.None => ()
+        }
+    }
+    match core_err {
+        Option.Some(fault) => { slot.err = Option.Some(fault); return }
+        Option.None => ()
+    }
+    if derived {
+        slot.skip_lint = true
+        return
+    }
+    let path = match sites.names.get_view(slot.name) { Option.Some(s) => s.path.clone(), Option.None => "" }
+    let full = stelc.declared_join(slot.name.ns, slot.name.label)
+    let key = lint_k2_key(input.visibility, path, full)
+    if sel_names is .Some(sn) && !sn.contains(key) {
+        slot.skip_lint = true
+        return
+    }
+    let parts: (Option<stelc.Checked>, Vec<Option<stelc.ingest.Lineage>>, Vec<stelc.Hash>) = match core_raw {
+        Option.Some(raw) => {
+            let core = try { stelc.query.decode_answer<stelc.query.CheckCore>(raw.view_of())? } catch {
+                fault => { slot.err = Option.Some(stelc.query.QueryFault.Read(fault)); return }
+            }
+            lint_checked_parts(move core, draft.def.clone())
+        }
+        Option.None => (Option<stelc.Checked>.None, [], [])
+    }
+    let (checked, checked_slins, shashes) = parts
+    let header = slot.is_header
+    let slins = if checked is Option.None && header { lint_k2_header_slots(input.targets) } else { checked_slins }
+    slot.need_env = checked is Option.Some || header
+    slot.slins = slins
+    slot.shashes = shashes
+    slot.w2 = Option.Some(LintWave2Input {
+        id: slot.id,
+        name: slot.name.clone(),
+        key,
+        full: move full,
+        path: move path,
+        vis: match input.visibility {
+            stelc.query.Visibility.Public => stelc.lint.Visibility.Public
+            stelc.query.Visibility.Private => stelc.lint.Visibility.Private
+        },
+        trust: input.trust,
+        def: draft.def,
+        open: draft.open,
+        checked,
+        targets: input.targets,
+        def_hash: slot.def_hash,
+    })
+}
+
+/// Collects `DefId`s of public `std.text` ASCII byte helpers (`is_ascii_*`, `ascii_lower`,
+/// `ascii_upper`) declared in a trusted `PackageTrust.Std` `std` package so
+/// `unsafe_text_push_byte` never trusts a private or user-package binding sharing the same name.
+priv fn lint_trusted_std_ascii_fns(
+    mut cs: stelc.query.QuerySession,
+    entries: [stelc_core.DefEntry],
+) -> Set<stelc_core.DefId> needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    let trusted = Set.new<stelc_core.DefId>()
+    for e in entries {
+        if e.name.pkg != "std" || !e.name.label.contains("ascii_") { continue }
+        let full = stelc.declared_join(e.name.ns, e.name.label)
+        if !stelc.lint.is_std_ascii_fn_name(full) { continue }
+        if cs.member_at(e.id)? is .Some(mi)
+            && mi.trust is .Std
+            && mi.visibility is .Public
+        {
+            let _ = trusted.insert(e.id)
+        }
+    }
+    trusted
+}
+
+/// Projects `trusted_ascii_fns` onto `env.lineages` row indices for
+/// `LintSubject.env_trusted_ascii_fns`.
+priv fn lint_env_trusted_ascii_fn_rows(
+    env: stelc.Sigs,
+    trusted_ascii_fns: Set<stelc_core.DefId>,
+) -> Vec<u64> {
+    if trusted_ascii_fns.is_empty() || env.lineages.is_empty() { return [] }
+    let rows: Vec<u64> = []
+    for r in 0..env.lineages.len() {
+        if stelc.query.inst_lineage(env.lineages[r]) is .Some(l)
+            && trusted_ascii_fns.contains(stelc.query.as_id(l))
+        {
+            rows.push(r)
+        }
+    }
+    rows
+}
+
+/// Decoded package provenance for `lint_env_priv_read_rows`, matching `Check`'s `qt_pkg_id`,
+/// `qt_pkg_trust`, and `qt_logical_path` inputs.
+priv struct LintPkgInfo {
+    priv id: stelc.PackageId
+    priv trust: stelc.PackageTrust
+    priv meta: Option<stelc.PkgMeta>
+}
+
+/// Resolve `pkg`'s pinned `PkgMeta` via `QuerySession.pkg_meta`. Absent metadata maps to
+/// `PackageId.of_root(pkg)` and `User`; undecodable metadata returns `None` to fail closed.
+priv fn lint_k2_pkg_info(cs: stelc.query.QuerySession, pkg: str) -> Option<LintPkgInfo> {
+    let .Ok(meta) = (try cs.pkg_meta(pkg)) else { return .None }
+    let id = stelc.query.pkg_id(meta, pkg)
+    let trust = stelc.query.pkg_trust(meta)
+    .Some(LintPkgInfo { id, trust, meta })
+}
+
+/// Strictly ascending `SigNode.Struct` row indices in `env` whose `priv` fields `own_name` may
+/// read, evaluated with the checker's shared `stelc.resolve.privacy_field_readable` predicate and
+/// `stelc.query.logical_path` (unnamed rows and undecodable `PkgMeta` entries stay sealed).
+priv fn lint_env_priv_read_rows(
+    env: stelc.Sigs,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    pkg_infos: Map<str, Option<LintPkgInfo>>,
+    own_name: stelc_core.DefName,
+    own_full: str,
+    own_trust: stelc.PackageTrust,
+    source: str,
+    expr_spans: Vec<stelc.ingest.ExprSpan>,
+    cfg: stelc.lint.LintConfig,
+) -> Vec<u64> {
+    if env.lineages.is_empty() || expr_spans.is_empty() || !source.contains("$") { return [] }
+    if stelc.lint.LintConfig.is_allowed(cfg, .BareInterpAccess) { return [] }
+    let .Some(own_opt) = pkg_infos.get_view(own_name.pkg) else { return [] }
+    let .Some(own_info) = own_opt else { return [] }
+    let own_path = stelc.query.logical_path(own_info.meta, own_name)
+    let sig_count = env.sig_count()
+    let rows: Vec<u64> = []
+    for r in 0..env.lineages.len() {
+        if r >= sig_count || !(env.sig_view(r).node is .Struct) { continue }
+        if r >= env.names.len() { continue }
+        let target: view str = env.names[r]
+        if target == "" { continue }
+        let .Some(l) = stelc.query.inst_lineage(env.lineages[r]) else { continue }
+        let .Some(ei) = entry_at.get_cloned(stelc.query.as_id(l)) else { continue }
+        let .Some(t_opt) = pkg_infos.get_view(entries[ei].name.pkg) else { continue }
+        let .Some(t_info) = t_opt else { continue }
+        if stelc.resolve.privacy_field_readable(
+            own_info.id, .Some(own_trust), own_info.meta, own_path, own_full,
+            .Some(t_info.id), .Some(t_info.trust), target,
+        ) {
+            rows.push(r)
+        }
+    }
+    rows
+}
+
+/// Whether `cfg` enables `lexicon` and at least one forwarding rule reading
+/// `LintSubject.env_same_pkg_pub_rows`.
+@inline
+priv fn lint_needs_same_pkg_pub_rows(cfg: stelc.lint.LintConfig) -> bool {
+    cfg.lexicon
+        && (!stelc.lint.LintConfig.is_allowed(cfg, .ForwardingTwin)
+            || !stelc.lint.LintConfig.is_allowed(cfg, .StrToBytesForwarder)
+            || !stelc.lint.LintConfig.is_allowed(cfg, .TrivialAlias))
+}
+
+/// Resolve `subject`'s thin-wrapper target row to a same-package callee `DefId`, failing closed
+/// when lineage or entry is missing. `lint_finish_shared_core` filters against `selected_priv_fns`
+/// to restrict targets to selected non-public helper functions without loading unselected forms.
+priv fn lint_resolve_shared_core_target(
+    subject: stelc.lint.LintSubject,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    own_name: stelc_core.DefName,
+    cfg: stelc.lint.LintConfig,
+) -> Option<stelc_core.DefId> {
+    let .Some(row) = stelc.lint.shared_core_target_row(subject, cfg) else { return .None }
+    if row >= subject.env.lineages.len() { return .None }
+    let .Some(l) = stelc.query.inst_lineage(subject.env.lineages[row]) else { return .None }
+    let cid = stelc.query.as_id(l)
+    let .Some(ei) = entry_at.get_cloned(cid) else { return .None }
+    if entries[ei].name.pkg != own_name.pkg { return .None }
+    .Some(cid)
+}
+
+/// Record whether `entry` is a public definition in `pub_vis` (skipping entries already cached).
+priv fn lint_record_pub_vis(
+    mut cs: stelc.query.QuerySession,
+    entry: stelc_core.DefEntry,
+    mut pub_vis: Map<stelc_core.DefId, bool>,
+) needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    if pub_vis.contains(entry.id) { return }
+    if stelc.ingest.vis_is_private(entry.name.label) {
+        pub_vis.insert(entry.id, false)
+        return
+    }
+    let is_pub = cs.member_at(entry.id)? is .Some(mi) && mi.visibility is .Public
+    pub_vis.insert(entry.id, is_pub)
+}
+
+/// Strictly ascending row indices in `env` resolving to a public definition in the same package
+/// as `own_name` (missing entries or missing visibility fail closed).
+priv fn lint_env_same_pkg_pub_rows(
+    env: stelc.Sigs,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    pub_vis: Map<stelc_core.DefId, bool>,
+    own_name: stelc_core.DefName,
+    vis: stelc.lint.Visibility,
+    cfg: stelc.lint.LintConfig,
+) -> Vec<u64> {
+    if !lint_needs_same_pkg_pub_rows(cfg) || !(vis is .Public) || env.lineages.is_empty() {
+        return []
+    }
+    let rows: Vec<u64> = []
+    for r in 0..env.lineages.len() {
+        let .Some(l) = stelc.query.inst_lineage(env.lineages[r]) else { continue }
+        let cid = stelc.query.as_id(l)
+        let .Some(ei) = entry_at.get_cloned(cid) else { continue }
+        if entries[ei].name.pkg != own_name.pkg { continue }
+        if pub_vis.get_cloned(cid) is .Some(true) {
+            rows.push(r)
+        }
+    }
+    rows
+}
+
+/// Lint one decoded slot on a worker: cache-backed env assembly, presentation, and
+/// `lint_intrinsic_with_domains`, writing a finished done record without touching report state.
+priv fn lint_k2_batch_wave2(
+    mut job: LintWave2Job,
+    contracts: LintContractCache,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    wiring: Map<stelc_core.DefId, stelc.lint.Wiring>,
+    trusted_ascii_fns: Set<stelc_core.DefId>,
+    pkg_infos: Map<str, Option<LintPkgInfo>>,
+    pub_vis: Map<stelc_core.DefId, bool>,
+    cfg: stelc.lint.LintConfig,
+    mut names: Map<stelc_core.DefId, str>,
+) {
+    let w2_opt = move job.w2
+    job.w2 = Option.None
+    let Option.Some(w2) = w2_opt else { return }
+    let slins = move job.slins
+    job.slins = []
+    let shashes = move job.shashes
+    job.shashes = []
+    let callees = move job.callees
+    job.callees = []
+    let LintWave2Input { id, name, key, full, path, vis, trust, def, open, checked, targets, def_hash } = move w2
+    let sig: Option<stelc.Sig> = Option.None
+    if contracts.rows.get_view(id) is Option.Some(opt) {
+        if opt is Option.Some(r) {
+            sig = Option.Some(contracts.sigs[r.sig_idx].clone())
+        }
+    }
+    let header = match sig { Option.Some(s) => s.node is stelc.SigNode.Struct | stelc.SigNode.Enum, Option.None => false }
+    let env = if checked is Option.Some || header {
+        lint_build_env_from_cache(contracts, stelc.query.as_lineage(id), def_hash, slins.view_of(), shashes.view_of())
+    } else if cfg.lexicon && vis is .Public && !stelc.lint.LintConfig.is_allowed(cfg, .ResultStrReturn) && sig is .Some(s) {
+        lint_result_str_env_from_cache(contracts, s, targets.view_of())
+    } else { stelc.Sigs.empty() }
+    if env.lineages.len() != 0 {
+        let env_names: Vec<str> = Vec.with_capacity(env.lineages.len())
+        for subject in env.lineages {
+            env_names.push(match stelc.query.inst_lineage(subject) {
+                Option.Some(l) => lint_k2_name(entries, entry_at, stelc.query.as_id(l), mut names),
+                Option.None => "",
+            })
+        }
+        env.names = env_names
+    }
+    let ctx = sites.context(name)
+    let source = match ctx { Option.Some(c) => c.item_text.clone(), Option.None => "" }
+    let span_mode: LintSpanMode = if checked is .Some { .Checked } else { .Unchecked }
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx, path, source, cfg, span_mode)
+    let presentation: Option<stelc.Presentation> = match ctx {
+        Option.Some(c) => Option.Some(lint_k2_presentation(c, full, targets, def.slots.len(), entries, entry_at, mut names)),
+        Option.None => Option<stelc.Presentation>.None
+    }
+    let fallback_slots: Vec<str> = if presentation is .None && stelc.lint.cache_key_needs_domains(cfg, path) {
+        lint_k2_slot_names(targets.view_of(), def.slots.len(), entries, entry_at, mut names)
+    } else { [] }
+    let wired = wiring.get_cloned(id) ?? stelc.lint.Wiring.Live
+    let env_trusted_ascii_fns = lint_env_trusted_ascii_fn_rows(env, trusted_ascii_fns)
+    let env_priv_read_rows = lint_env_priv_read_rows(
+        env, entries, entry_at, pkg_infos, name, full, trust, source, expr_spans, cfg,
+    )
+    let env_same_pkg_pub_rows = lint_env_same_pkg_pub_rows(
+        env, entries, entry_at, pub_vis, name, vis, cfg,
+    )
+    let subject = stelc.lint.LintSubject {
+        def_name: key.clone(), path: path.clone(), visibility: vis,
+        def, sig, checked,
+        presentation,
+        wiring: wired, env, open, source, expr_spans, source_prefix,
+        callees,
+        env_trusted_ascii_fns,
+        env_priv_read_rows,
+        env_same_pkg_pub_rows,
+    }
+    let need_test_body: Option<std.meta.Expr> = if subject.path != "" {
+        match subject.def.kind {
+            stelc.DefKind.Test { body, .. } if stelc.lint.test_needs_callee_checks(subject, body, cfg) => .Some(body)
+            _ => .None
+        }
+    } else { .None }
+    let pending = LintPendingSubject {
+        id, name, path, key, full, vis, wired, subject, ctx, fallback_slots, test_body: need_test_body,
+    }
+    if need_test_body is .Some {
+        job.out = .NeedTestCallees(move pending)
+        return
+    }
+    job.out = .Done(lint_finish_wave2_subject(move pending, entries, entry_at, cfg))
+}
+
+/// Run intrinsic lint and finalize the span context for an assembled [[LintPendingSubject]].
+priv fn lint_finish_wave2_subject(
+    move pending: LintPendingSubject,
+    entries: [stelc_core.DefEntry],
+    entry_at: Map<stelc_core.DefId, u64>,
+    cfg: stelc.lint.LintConfig,
+) -> LintBatchDone {
+    let LintPendingSubject { id, name, path, key, full, vis, wired, subject, ctx, fallback_slots, .. } = move pending
+    let (rcpt, domains) = stelc.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
+    let shared_core_target = lint_resolve_shared_core_target(subject, entries, entry_at, name, cfg)
+    let may_emit_unwired = wired is stelc.lint.Wiring.TestOnly && !stelc.lint.LintConfig.is_allowed(cfg, stelc.lint.RuleId.UnwiredExport)
+    let ctx_opt: Option<stelc.diag.StoreSpanContext> = if rcpt.findings.len() != 0 || may_emit_unwired || domains.len() != 0 {
+        match (move ctx, move subject.presentation) {
+            (Option.Some(c), Option.Some(p)) => Option.Some(stelc.diag.StoreSpanContext { pres: p, ..c }),
+            _ => Option.None,
+        }
+    } else { Option.None }
+    LintBatchDone {
+        id, name, path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target,
+    }
+}
+
+/// Attach same-file `@inline` checked-arithmetic callee summaries for an `@overflow(wrap)` caller,
+/// shared by the serial path and the batched pre-Wave-2 pass. `caller.self_facts` avoids building
+/// an env for self-recursion because a wrapping function is never eligible for `checked_arith`.
+priv fn lint_attach_wrap_callees(
+    mut callees: Vec<stelc.lint.LintCalleeSummary>,
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    caller: LintWrapCaller,
+    pairs: [(u16, stelc_core.DefId)],
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    mut callee_facts: Map<stelc_core.DefId, stelc.lint.LintCalleeFacts>,
+) needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    for (slot, cid) in pairs {
+        let .Some(ci) = entry_at.get_cloned(cid) else { continue }
+        let centry = entries[ci]
+        if caller.mounted_std && centry.id.hi == stelc.query.LIBRARY_WRITER { continue }
+        let cpath = lint_k2_entry_path(sites, decls, centry.name, decl_at)
+        if cpath != caller.path { continue }
+        let cname = stelc.declared_join(centry.name.ns, centry.name.label)
+        if cname == "" { continue }
+        let facts = if callee_facts.get_cloned(cid) is .Some(f) { f } else {
+            let f = if cid == caller.id {
+                caller.self_facts
+            } else {
+                let ctest = match decl_at.get_cloned(centry.name) { .Some(idx) => decls[idx].is_test, .None => false }
+                let .Some(callee) = lint_k2_decode_member(mut cs, sites, entries, centry, caller.mounted_std, ctest, entry_at, mut names)? else { continue }
+                stelc.lint.def_callee_facts(callee.def, callee.checked, callee.env)
+            }
+            callee_facts.insert(cid, f)
+            f
+        }
+        if stelc.lint.def_callee_summary_from_facts(slot, cname, cpath, facts) is .Some(csum) {
+            callees.push(csum)
+        }
+    }
+}
+
+/// Merge one finished definition's receipt, fixes, and spans into the report in order.
+priv fn lint_k2_apply_one(
+    move done: LintBatchDone,
+    cfg: stelc.lint.LintConfig,
+    mut report: stelc.lint.LintReport,
+    mut expr_fixes: Vec<LintExprFix>,
+    mut contexts: Map<str, stelc.diag.DiagSpanContext>,
+    mut finding_paths: Map<str, str>,
+    mut domain_state: LintDomainState,
+    mut shared_core: LintSharedCoreState,
+) {
+    let LintBatchDone { id: m_id, name: dname, path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target } = move done
+    if domain_state.enabled {
+        let _ = domain_state.selected_ids.insert(m_id)
+    }
+    if shared_core.enabled {
+        if vis is .Private && rcpt.is_fn {
+            let _ = shared_core.selected_priv_fns.insert(m_id)
+        }
+        if shared_core_target is .Some(helper_id) {
+            shared_core.edges.push((helper_id, stelc.ingest.vis_label(key)))
+        }
+    }
+    let before_findings = report.findings.len()
+    stelc.lint.LintReceipt.apply(rcpt, key, vis, wired, cfg, mut report)
+    for fi in before_findings..report.findings.len() {
+        let rf = report.findings[fi]
+        let Option.Some(fx) = stelc.lint.LintFinding.fix(rf) else { continue }
+        let stelc.Site.Expr { id: eid } = rf.site else { continue }
+        let stelc.lint.LintFix { pattern, to } = move fx
+        expr_fixes.push(LintExprFix {
+            id: m_id,
+            name: dname.clone(),
+            path: path.clone(),
+            key: key.clone(),
+            label: full.clone(),
+            rule: rf.rule,
+            expr: eid,
+            pattern,
+            to,
+        })
+    }
+    let has_domains = domain_state.enabled && domains.len() != 0
+    if report.findings.len() > before_findings {
+        if !finding_paths.contains(key) {
+            finding_paths.insert(key.clone(), move path)
+        }
+        if ctx_opt is Option.Some(c) {
+            contexts.insert(key, stelc.diag.DiagSpanContext.Store { ctx: c })
+        }
+    } else if has_domains {
+        if !finding_paths.contains(key) && !domain_state.pending_paths.contains(key) {
+            domain_state.pending_paths.insert(key.clone(), move path)
+        }
+        if ctx_opt is .Some(c) {
+            domain_state.pending_contexts.insert(key, c)
+        }
+    }
+    if has_domains {
+        for item in move domains { domain_state.selected.push(move item) }
+    }
+}
+
+/// Decode and lint one selected entry on the serial path (below `LINT_PAR_MIN`).
+priv fn lint_k2_stream_one(
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    entry: stelc_core.DefEntry,
+    mounted_std: bool,
+    is_test: bool,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    wiring: Map<stelc_core.DefId, stelc.lint.Wiring>,
+    trusted_ascii_fns: Set<stelc_core.DefId>,
+    sel_names: Option<Set<str>>,
+    cfg: stelc.lint.LintConfig,
+    mut callee_facts: Map<stelc_core.DefId, stelc.lint.LintCalleeFacts>,
+    mut helper_facts: Map<stelc_core.DefId, stelc.lint.HelperFacts>,
+) -> Option<LintBatchDone> needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    let Option.Some(m) = lint_k2_decode_member(mut cs, sites, entries, entry, mounted_std, is_test, entry_at, mut names)? else {
+        return Option<LintBatchDone>.None
+    }
+    if m.derived { return Option<LintBatchDone>.None }
+    if sel_names is Option.Some(sn) && !sn.contains(m.key) { return Option<LintBatchDone>.None }
+    let wired = wiring.get_cloned(m.id) ?? stelc.lint.Wiring.Live
+    let callees: Vec<stelc.lint.LintCalleeSummary> = []
+    let is_wrap = match m.def.kind {
+        stelc.DefKind.Fn { func } => func.overflow is std.meta.OverflowMode.Wrap
+        _ => false
+    }
+    if is_wrap && m.checked is .Some(c) {
+        let wrap_slots = stelc.lint.resolved_callee_slots(c)
+        let pairs = lint_k2_slot_pairs(wrap_slots.view_of(), { index => lint_k2_env_lineage(m.env, index) })
+        let caller = LintWrapCaller {
+            id: m.id, path: m.path.clone(), mounted_std,
+            self_facts: stelc.lint.def_callee_facts(m.def, .None, stelc.Sigs.empty()),
+        }
+        lint_attach_wrap_callees(
+            mut callees, mut cs, sites, entries, decls, caller, pairs.view_of(),
+            entry_at, decl_at, mut names, mut callee_facts,
+        )?
+    }
+    let m_id = m.id
+    let key = m.key
+    let full = m.full
+    let dname = m.name
+    let vis = m.vis
+    let ctx_opt = m.ctx
+    let span_mode: LintSpanMode = if m.checked is .Some { .Checked } else { .Unchecked }
+    let (expr_spans, source_prefix) = lint_subject_spans(ctx_opt, m.path, m.source, cfg, span_mode)
+    let test_body: Option<std.meta.Expr> = match m.def.kind {
+        stelc.DefKind.Test { body, .. } => Option.Some(body)
+        _ => Option.None
+    }
+    let env_trusted_ascii_fns = lint_env_trusted_ascii_fn_rows(m.env, trusted_ascii_fns)
+    let env_priv_read_rows = if !m.env.lineages.is_empty() && !expr_spans.is_empty()
+        && m.source.contains("$") && !stelc.lint.LintConfig.is_allowed(cfg, .BareInterpAccess)
+    {
+        let pkg_infos = Map.new<str, Option<LintPkgInfo>>()
+        pkg_infos.insert(dname.pkg.clone(), lint_k2_pkg_info(cs, dname.pkg))
+        for subject in m.env.lineages {
+            let .Some(l) = stelc.query.inst_lineage(subject) else { continue }
+            let .Some(ei) = entry_at.get_cloned(stelc.query.as_id(l)) else { continue }
+            let pkg: view str = entries[ei].name.pkg
+            if !pkg_infos.contains(pkg) {
+                pkg_infos.insert(entries[ei].name.pkg.clone(), lint_k2_pkg_info(cs, pkg))
+            }
+        }
+        lint_env_priv_read_rows(
+            m.env, entries, entry_at, pkg_infos, dname, full, m.trust, m.source, expr_spans, cfg,
+        )
+    } else { [] }
+    let env_same_pkg_pub_rows = if lint_needs_same_pkg_pub_rows(cfg) && vis is .Public && !m.env.lineages.is_empty() {
+        let pub_vis = Map.new<stelc_core.DefId, bool>()
+        for subject in m.env.lineages {
+            let .Some(l) = stelc.query.inst_lineage(subject) else { continue }
+            let .Some(ei) = entry_at.get_cloned(stelc.query.as_id(l)) else { continue }
+            if entries[ei].name.pkg != dname.pkg { continue }
+            lint_record_pub_vis(mut cs, entries[ei], mut pub_vis)?
+        }
+        lint_env_same_pkg_pub_rows(m.env, entries, entry_at, pub_vis, dname, vis, cfg)
+    } else { [] }
+    let subject = stelc.lint.LintSubject {
+        def_name: key.clone(), path: m.path, visibility: vis,
+        def: m.def, sig: m.sig, checked: m.checked,
+        presentation: m.presentation,
+        wiring: wired, env: m.env, open: m.open, source: m.source, expr_spans, source_prefix,
+        callees,
+        env_trusted_ascii_fns,
+        env_priv_read_rows,
+        env_same_pkg_pub_rows,
+    }
+    if subject.path != "" {
+        if test_body is Option.Some(body) && stelc.lint.test_needs_callee_checks(subject, body, cfg) {
+            let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
+            let mode = stelc.lint.cache_key_helper_mode(cfg, file.path)
+            subject.callees = lint_k2_test_check_callees(mut cs, sites, entries, decls, mounted_std, file, mode, entry_at, decl_at, mut names, mut helper_facts, subject, body)?
+        } else if stelc.lint.cache_key_needs_callees(cfg, subject.path, subject.def) {
+            let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
+            let pairs = lint_k2_cache_key_call_pairs(subject.def, subject.checked, { index =>
+                lint_k2_env_lineage(subject.env, index)
+            })
+            lint_k2_attach_cache_key_pairs(
+                mut subject.callees, mut cs, sites, entries, decls, mounted_std, file, m_id,
+                pairs.view_of(), entry_at, decl_at, mut names, mut helper_facts,
+            )?
+        }
+    }
+    let fallback_slots: Vec<str> = if subject.presentation is .None && stelc.lint.cache_key_needs_domains(cfg, subject.path) {
+        lint_k2_def_slot_names(subject.def, entries, entry_at, mut names)
+    } else { [] }
+    let done_path = subject.path.clone()
+    let (rcpt, domains) = stelc.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
+    let shared_core_target = lint_resolve_shared_core_target(subject, entries, entry_at, dname, cfg)
+    .Some(LintBatchDone { id: m_id, name: dname, path: done_path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target })
+}
+
+/// Stream-decode and lint every selected definition through `lint_k2_stream_report_with`'s
+/// batched parallel pipeline with ordered merging (serial below `LINT_PAR_MIN`), returning the
+/// emitted findings with expression fixes, span contexts, and finding
+/// paths that `lint_k2_apply_one` merges in order.
+priv fn lint_k2_stream_report(
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    target_paths: Option<Set<str>>,
+    sel_names: Option<Set<str>>,
+    wiring: Map<stelc_core.DefId, stelc.lint.Wiring>,
+    cfg: stelc.lint.LintConfig,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+) -> (stelc.lint.LintReport, Vec<LintExprFix>, Map<str, stelc.diag.DiagSpanContext>, Map<str, str>) needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    let width = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    lint_k2_stream_report_with(
+        mut cs, sites, entries, decls, mounted_std, target_paths, sel_names, wiring, cfg, entry_at, decl_at, mut names, width,
+    )?
+}
+
+/// Width-parameterized stream report: candidates below `LINT_PAR_MIN` take the exact serial
+/// path; larger runs batch fetch, pure decode, ordered env/error resolution, parallel intrinsic
+/// lint with cache-backed envs, and ordered merge, producing the same bytes at any width.
+priv fn lint_k2_stream_report_with(
+    mut cs: stelc.query.QuerySession,
+    sites: ImportSites,
+    entries: [stelc_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    target_paths: Option<Set<str>>,
+    sel_names: Option<Set<str>>,
+    wiring: Map<stelc_core.DefId, stelc.lint.Wiring>,
+    cfg: stelc.lint.LintConfig,
+    entry_at: Map<stelc_core.DefId, u64>,
+    decl_at: Map<stelc_core.DefName, u64>,
+    mut names: Map<stelc_core.DefId, str>,
+    width: u64,
+) -> (stelc.lint.LintReport, Vec<LintExprFix>, Map<str, stelc.diag.DiagSpanContext>, Map<str, str>) needs { std.sys.Fs } fails { stelc.query.QueryFault } {
+    let report = stelc.lint.LintReport.empty()
+    let expr_fixes: Vec<LintExprFix> = []
+    let contexts = Map.new<str, stelc.diag.DiagSpanContext>()
+    let finding_paths = Map.new<str, str>()
+    let callee_facts = Map.new<stelc_core.DefId, stelc.lint.LintCalleeFacts>()
+    let helper_facts = Map.new<stelc_core.DefId, stelc.lint.HelperFacts>()
+    let domain_state = LintDomainState { enabled: cfg.cache_keys && !stelc.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain) }
+    let shared_core = LintSharedCoreState { enabled: stelc.lint.shared_core_enabled(cfg) }
+    let domain_scan: LintDomainScan = if target_paths is .Some || sel_names is .Some { .Scoped } else { .FullBranch }
+    let cands: Vec<u64> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if mounted_std && entry.id.hi == stelc.query.LIBRARY_WRITER { continue }
+        if target_paths is Option.Some || sel_names is Option.Some {
+            let path = lint_k2_entry_path(sites, decls, entry.name, decl_at)
+            if target_paths is Option.Some(wanted) {
+                if !wanted.contains(path) { continue }
+            }
+            if sel_names is Option.Some(sn) {
+                let full = stelc.declared_join(entry.name.ns, entry.name.label)
+                let pub_key = lint_k2_key(stelc.query.Visibility.Public, path, full)
+                let priv_key = lint_k2_key(stelc.query.Visibility.Private, path, full)
+                if !sn.contains(pub_key) && !sn.contains(priv_key) { continue }
+            }
+        }
+        cands.push(i)
+    }
+    let need_std_ascii_fns = cands.len() != 0
+        && !stelc.lint.LintConfig.is_allowed(cfg, .UnsafeTextPushByte)
+    let trusted_ascii_fns = if need_std_ascii_fns {
+        lint_trusted_std_ascii_fns(mut cs, entries)?
+    } else {
+        Set.new<stelc_core.DefId>()
+    }
+    if cands.len() < LINT_PAR_MIN {
+        for entry_idx in move cands {
+            let entry = entries[entry_idx]
+            let is_test = match decl_at.get_cloned(entry.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
+            let done_opt = lint_k2_stream_one(
+                mut cs, sites, entries, decls, entry, mounted_std, is_test, entry_at, decl_at,
+                mut names, wiring, trusted_ascii_fns, sel_names, cfg, mut callee_facts,
+                mut helper_facts,
+            )?
+            let Option.Some(done) = done_opt else { continue }
+            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+        }
+        lint_k2_finish_duplicate_domains(
+            mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
+            entry_at, decl_at, mut names, mut report, mut contexts, mut finding_paths,
+        )?
+        lint_finish_shared_core(
+            move shared_core, sites, entries, decls, entry_at, decl_at, cfg,
+            mut report, mut contexts, mut finding_paths,
+        )
+        return (report, expr_fixes, contexts, finding_paths)
+    }
+    let contracts = LintContractCache {
+        rows: Map.with_capacity<stelc_core.DefId, Option<LintContractRow>>(std.num.min(cands.len(), 131_072u64)),
+    }
+    let env_closed = Set.new<stelc_core.DefId>()
+    let need_same_pkg_pub = lint_needs_same_pkg_pub_rows(cfg)
+    let pub_vis = Map.new<stelc_core.DefId, bool>()
+    let pkg_infos = Map.new<str, Option<LintPkgInfo>>()
+    if !stelc.lint.LintConfig.is_allowed(cfg, .BareInterpAccess) {
+        for e in entries {
+            if !pkg_infos.contains(e.name.pkg) {
+                pkg_infos.insert(e.name.pkg.clone(), lint_k2_pkg_info(cs, e.name.pkg))
+            }
+        }
+    }
+    let lo = 0u64
+    while lo < cands.len() {
+        let hi = if cands.len() - lo < LINT_BATCH_SIZE { cands.len() } else { lo + LINT_BATCH_SIZE }
+        if width > 1 {
+            let prefetch_prods: Vec<stelc_core.Product> = Vec.with_capacity((hi - lo) * 2u64)
+            for ci in lo..hi {
+                let eid = entries[cands[ci]].id
+                prefetch_prods.push(stelc.query.member_product(eid, stelc_core.Phase.Check))
+                if !contracts.rows.contains(eid) {
+                    prefetch_prods.push(stelc.query.member_product(eid, stelc_core.Phase.Contract))
+                }
+            }
+            cs.prefetch_outputs(prefetch_prods.view_of(), [stelc_core.Facet.Signature, stelc_core.Facet.Fields, stelc_core.Facet.TypedCore])?
+        }
+        let slots: Vec<LintK2Slot> = Vec.with_capacity(hi - lo)
+        let fetch_err: Option<stelc.query.QueryFault> = Option.None
+        for ci in lo..hi {
+            let entry_idx = cands[ci]
+            let entry = entries[entry_idx]
+            let fetched: Result<Option<Vec<u8>>, stelc.query.QueryFault> = try {
+                Result<Option<Vec<u8>>, stelc.query.QueryFault>.Ok(cs.form_raw_at(entry.id)?)
+            } catch {
+                fault => Result<Option<Vec<u8>>, stelc.query.QueryFault>.Err(fault)
+            }
+            let raw_form_opt = match fetched {
+                Result.Ok(opt) => opt,
+                Result.Err(fault) => { fetch_err = Option.Some(fault); break }
+            }
+            let Option.Some(raw_form) = raw_form_opt else { continue }
+            let is_header = false
+            let def_hash = stelc.zero_hash()
+            let con_raw: Option<(Vec<u8>, Option<Vec<u8>>)> = Option.None
+            let con_err: Option<stelc.query.QueryFault> = Option.None
+            let con_fetched = false
+            if contracts.rows.get_view(entry.id) is Option.Some(opt) {
+                if opt is Option.Some(row) {
+                    is_header = contracts.sigs[row.sig_idx].node is stelc.SigNode.Struct | stelc.SigNode.Enum
+                    def_hash = row.def_hash
+                }
+            } else {
+                con_fetched = true
+                let fetched_con: Result<Option<(Vec<u8>, Option<Vec<u8>>)>, stelc.query.QueryFault> = try {
+                    Result<Option<(Vec<u8>, Option<Vec<u8>>)>, stelc.query.QueryFault>.Ok(cs.contract_raw_at(entry.id)?)
+                } catch {
+                    fault => Result<Option<(Vec<u8>, Option<Vec<u8>>)>, stelc.query.QueryFault>.Err(fault)
+                }
+                match fetched_con {
+                    Result.Ok(opt) => con_raw = opt,
+                    Result.Err(fault) => con_err = Option.Some(fault),
+                }
+            }
+            let core_fetched: Result<Option<Vec<u8>>, stelc.query.QueryFault> = try {
+                Result<Option<Vec<u8>>, stelc.query.QueryFault>.Ok(cs.output_nocache(stelc.query.member_product(entry.id, stelc_core.Phase.Check), stelc_core.Facet.TypedCore)?)
+            } catch {
+                fault => Result<Option<Vec<u8>>, stelc.query.QueryFault>.Err(fault)
+            }
+            let core_raw: Option<Vec<u8>> = Option.None
+            let core_err: Option<stelc.query.QueryFault> = Option.None
+            match core_fetched {
+                Result.Ok(raw) => core_raw = raw,
+                Result.Err(fault) => core_err = Option.Some(fault),
+            }
+            slots.push(LintK2Slot {
+                id: entry.id,
+                name: entry.name.clone(),
+                raw_form: Option.Some(raw_form),
+                con_raw,
+                con_err,
+                con_fetched,
+                decoded_contract: Option.None,
+                core_raw,
+                core_err,
+                is_header,
+                def_hash,
+                w2: Option.None,
+                err: Option.None,
+                skip: false,
+                need_env: false,
+                skip_lint: false,
+                slins: [],
+                shashes: [],
+            })
+        }
+        if width > 1 && slots.len() >= LINT_PAR_MIN {
+            let all: [LintK2Slot] = slots.view_of_mut()
+            let chunk = lint_chunk_len(width, all.len())
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<LintK2Slot>(mut all, chunk, |_c: u64, mut part: [LintK2Slot]| -> () {
+                    for slot in mut part {
+                        lint_k2_batch_wave1(mut slot, mounted_std, sel_names, sites)
+                    }
+                })
+            }
+        } else {
+            for slot in mut slots {
+                lint_k2_batch_wave1(mut slot, mounted_std, sel_names, sites)
+            }
+        }
+        let w2_jobs: Vec<LintWave2Job> = Vec.with_capacity(slots.len())
+        for si in 0..slots.len() {
+            let err_opt = std.mem.replace<Option<stelc.query.QueryFault>>(mut slots[si].err, Option.None)
+            match err_opt {
+                Option.Some(fault) => fail fault,
+                Option.None => ()
+            }
+            if slots[si].skip { continue }
+            if slots[si].con_fetched && !contracts.rows.contains(slots[si].id) {
+                let dec = std.mem.replace<Option<stelc.query.FrontSigRow>>(mut slots[si].decoded_contract, Option.None)
+                lint_contracts_insert(mut contracts, slots[si].id, move dec)
+            }
+            if slots[si].skip_lint {
+                slots[si].w2 = Option.None
+                slots[si].slins = []
+                slots[si].shashes = []
+                continue
+            }
+            if slots[si].need_env {
+                lint_ensure_env_contracts(mut cs, mut contracts, mut env_closed, slots[si].id, slots[si].slins.view_of())?
+            } else if cfg.lexicon && !stelc.lint.LintConfig.is_allowed(cfg, .ResultStrReturn) && slots[si].w2 is .Some(item) && item.vis is .Public && item.checked is .None {
+                let rs_ids: Vec<stelc_core.DefId> = if contracts.rows.get_view(item.id) is .Some(opt) && opt is .Some(row) {
+                    lint_result_str_ids(contracts.sigs[row.sig_idx], item.targets.view_of())
+                } else { [] }
+                for tid in rs_ids {
+                    if !contracts.rows.contains(tid) {
+                        lint_contracts_insert(mut contracts, tid, cs.contract_row(tid)?)
+                    }
+                }
+            }
+            if fetch_err is Option.Some { continue }
+            let w2 = std.mem.replace<Option<LintWave2Input>>(mut slots[si].w2, Option.None)
+            let slins = std.mem.replace<Vec<Option<stelc.ingest.Lineage>>>(mut slots[si].slins, Vec.new<Option<stelc.ingest.Lineage>>())
+            let shashes = std.mem.replace<Vec<stelc.Hash>>(mut slots[si].shashes, Vec.new<stelc.Hash>())
+            let job_callees: Vec<stelc.lint.LintCalleeSummary> = []
+            if w2 is .Some(item) {
+                if item.def.kind is .Fn { func } && func.overflow is .Wrap && item.checked is .Some(c) {
+                    let wrap_slots = stelc.lint.resolved_callee_slots(c)
+                    // Match `RowsEnvBuilder.finish` / `lint_k2_env_lineage`: omit slots whose
+                    // contract row is absent from `contracts`.
+                    let pairs = lint_k2_slot_pairs(wrap_slots.view_of(), { index =>
+                        match lint_k2_slice_lineage(slins.view_of(), index) {
+                            .Some(lin) if contracts.rows.get_view(stelc.query.as_id(lin)) is .Some(.Some(_)) => .Some(lin)
+                            _ => .None
+                        }
+                    })
+                    let caller = LintWrapCaller {
+                        id: item.id, path: item.path.clone(), mounted_std,
+                        self_facts: stelc.lint.def_callee_facts(item.def, .None, stelc.Sigs.empty()),
+                    }
+                    lint_attach_wrap_callees(
+                        mut job_callees, mut cs, sites, entries, decls, caller, pairs.view_of(),
+                        entry_at, decl_at, mut names, mut callee_facts,
+                    )?
+                }
+                if stelc.lint.cache_key_needs_callees(cfg, item.path, item.def) {
+                    let file = LintFileKey { path: item.path.clone(), pkg: item.name.pkg.clone() }
+                    let pairs = lint_k2_cache_key_call_pairs(item.def, item.checked, { index =>
+                        lint_k2_slice_lineage(slins.view_of(), index)
+                    })
+                    lint_k2_attach_cache_key_pairs(
+                        mut job_callees, mut cs, sites, entries, decls, mounted_std, file, item.id,
+                        pairs.view_of(), entry_at, decl_at, mut names, mut helper_facts,
+                    )?
+                }
+            }
+            w2_jobs.push(LintWave2Job { w2, slins, shashes, callees: job_callees })
+        }
+        slots = []
+        if fetch_err is Option.Some(fault) { fail fault }
+        if need_same_pkg_pub && !w2_jobs.is_empty() {
+            for j in w2_jobs {
+                if j.w2 is .Some(item) && !pub_vis.contains(item.id) {
+                    pub_vis.insert(item.id, item.vis is .Public && !stelc.ingest.vis_is_private(item.name.label))
+                }
+            }
+            // Populate only from each public job's direct slot lineages (forwarding rules inspect
+            // direct callees), keeping work linear across batches instead of rescanning `env_closed`.
+            for j in w2_jobs {
+                if j.w2 is .Some(item) && item.vis is .Public {
+                    for opt in j.slins {
+                        let .Some(l) = opt else { continue }
+                        let cid = stelc.query.as_id(l)
+                        if pub_vis.contains(cid) { continue }
+                        let .Some(ei) = entry_at.get_cloned(cid) else { continue }
+                        if entries[ei].name.pkg != item.name.pkg { continue }
+                        lint_record_pub_vis(mut cs, entries[ei], mut pub_vis)?
+                    }
+                }
+            }
+        }
+        // Keep `contracts` immutable until `w2_jobs` (including every deferred
+        // `NeedTestCallees` subject) is consumed below: Wave 2 envs borrow `contracts.sigs`.
+        if width > 1 && w2_jobs.len() >= LINT_PAR_MIN {
+            let all: [LintWave2Job] = w2_jobs.view_of_mut()
+            let chunk = lint_chunk_len(width, all.len())
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<LintWave2Job>(mut all, chunk, |_c: u64, mut part: [LintWave2Job]| -> () {
+                    let local_names = Map.new<stelc_core.DefId, str>()
+                    for job in mut part {
+                        lint_k2_batch_wave2(
+                            mut job, contracts, sites, entries, entry_at, wiring,
+                            trusted_ascii_fns, pkg_infos, pub_vis, cfg, mut local_names,
+                        )
+                    }
+                })
+            }
+        } else {
+            let local_names = Map.new<stelc_core.DefId, str>()
+            for job in mut w2_jobs {
+                lint_k2_batch_wave2(
+                    mut job, contracts, sites, entries, entry_at, wiring,
+                    trusted_ascii_fns, pkg_infos, pub_vis, cfg, mut local_names,
+                )
+            }
+        }
+        let pending_tests: Vec<(u64, LintWave2Out)> = []
+        for ji in 0..w2_jobs.len() {
+            if !(w2_jobs[ji].out is .NeedTestCallees) { continue }
+            let .NeedTestCallees(pt) = std.mem.replace(mut w2_jobs[ji].out, .Empty) else { continue }
+            if pt.test_body is .Some(body) {
+                let file = LintFileKey { path: pt.subject.path.clone(), pkg: pt.name.pkg.clone() }
+                let mode = stelc.lint.cache_key_helper_mode(cfg, file.path)
+                pt.subject.callees = lint_k2_test_check_callees(
+                    mut cs, sites, entries, decls, mounted_std, file, mode,
+                    entry_at, decl_at, mut names, mut helper_facts, pt.subject, body,
+                )?
+            }
+            pending_tests.push((ji, .NeedTestCallees(move pt)))
+        }
+        if width > 1 && pending_tests.len() >= LINT_PAR_MIN {
+            let all_pt: [(u64, LintWave2Out)] = pending_tests.view_of_mut()
+            let chunk = lint_chunk_len(width, all_pt.len())
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<(u64, LintWave2Out)>(mut all_pt, chunk, |_c: u64, mut part: [(u64, LintWave2Out)]| -> () {
+                    for row in mut part {
+                        if std.mem.replace(mut row.1, .Empty) is .NeedTestCallees(pt) {
+                            row.1 = .Done(lint_finish_wave2_subject(move pt, entries, entry_at, cfg))
+                        }
+                    }
+                })
+            }
+            for (ji, out) in move pending_tests { w2_jobs[ji].out = move out }
+        } else {
+            for (ji, out) in move pending_tests {
+                if move out is .NeedTestCallees(pt) {
+                    w2_jobs[ji].out = .Done(lint_finish_wave2_subject(move pt, entries, entry_at, cfg))
+                }
+            }
+        }
+        for job in move w2_jobs {
+            if move job.out is .Done(done) {
+                lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+            }
+        }
+        lo = hi
+    }
+    lint_k2_finish_duplicate_domains(
+        mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
+        entry_at, decl_at, mut names, mut report, mut contexts, mut finding_paths,
+    )?
+    lint_finish_shared_core(
+        move shared_core, sites, entries, decls, entry_at, decl_at, cfg,
+        mut report, mut contexts, mut finding_paths,
+    )
+    (report, expr_fixes, contexts, finding_paths)
+}
+
+/// What the targets picked: the definitions to lint, and the paths `unwired_export` scopes
+/// itself to (none once any target is a symbol, as on V1).
+struct LintSel { names: Set<str>, wire_paths: Vec<str>, any_symbol: bool, paths: Set<str> = Set.new<str>() }
+
+/// The captured file a `.stelc` target names: its root-relative key `rel` (`qv2_target`), or its
+/// `./`-stripped spelling only when `rel == stripped` (from the checkout root itself), never
+/// falling back from a subdirectory's `rel = "src/lib.stelc"` miss onto an unrelated root file.
+priv fn lint_k2_file(observed: Map<str, stelc_core.ContentDigest>, rel: str, raw: str) -> Option<str> {
+    if observed.contains(rel) { return Option.Some(rel.clone()) }
+    let stripped = cli_strip_dot_slash(raw)
+    if rel == stripped && observed.contains(stripped) { return Option.Some(stripped) }
+    Option<str>.None
+}
+
+priv fn lint_k2_pick(m: LintMember, mut seen: Set<str>) {
+    // A `@derive` stub is never reported by itself, whether named by file, directory or none.
+    if m.derived { return }
+    let _ = seen.insert(m.key.clone())
+}
+
+/// Whether `text` ends with the ASCII separator byte `sep` immediately followed by `suffix`,
+/// without formatting a temporary needle string.
+priv fn ends_with_sep(text: str, sep: u8, suffix: str) -> bool {
+    let n = suffix.len()
+    text.len() > n && text.byte(text.len() - n - 1) == sep && text.ends_with(suffix)
+}
+
+priv fn lint_k2_path_suffix(stored: str, want: str) -> bool {
+    stored != "" && want != "" && (stored == want || ends_with_sep(stored, '/', want))
+}
+
+/// Match a pre-split `<file>:<name>` selector against `members`, ranking exact workspace-relative
+/// path and exact name ahead of root-relative paths and dotted suffixes.
+priv fn lint_k2_scoped_match(members: [LintMember], ws_path: str, rel_path: str, want: str) -> Vec<u64> {
+    if (ws_path == "" && rel_path == "") || want == "" { return [] }
+    let a_ws: Vec<u64> = []
+    let a_rel: Vec<u64> = []
+    let b: Vec<u64> = []
+    let c: Vec<u64> = []
+    let d: Vec<u64> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.derived { continue }
+        let m_path = cli_path_key(m.path)
+        let exact_ws = ws_path != "" && m_path == ws_path
+        let exact_rel = !exact_ws && rel_path != "" && m_path == rel_path
+        let exact_path = exact_ws || exact_rel
+        let suffix_path = !exact_path && ((rel_path != "" && lint_k2_path_suffix(m_path, rel_path)) || (ws_path != "" && lint_k2_path_suffix(m_path, ws_path)))
+        if !exact_path && !suffix_path { continue }
+        let exact_name = m.full == want
+        let suffix_name = !exact_name && (m.name.label == want || ends_with_sep(m.full, '.', want))
+        if exact_ws && exact_name { a_ws.push(i) }
+        else if exact_rel && exact_name { a_rel.push(i) }
+        else if exact_path && suffix_name { b.push(i) }
+        else if suffix_path && exact_name { c.push(i) }
+        else if suffix_path && suffix_name { d.push(i) }
+    }
+    if a_ws.len() != 0 { a_ws } else if a_rel.len() != 0 { a_rel } else if b.len() != 0 { b } else if c.len() != 0 { c } else { d }
+}
+
+priv fn lint_k2_symbol_match(members: [LintMember], query: str) -> Vec<u64> {
+    let pub_exact: Vec<u64> = []
+    let priv_exact: Vec<u64> = []
+    let pub_suffix: Vec<u64> = []
+    let priv_suffix: Vec<u64> = []
+    let dot_query = ".$query"
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.derived { continue }
+        if m.full == query {
+            match m.vis { .Public => pub_exact.push(i), .Private => priv_exact.push(i) }
+        } else if pub_exact.len() == 0 && priv_exact.len() == 0
+            && (m.name.label == query || m.full.ends_with(dot_query)) {
+            match m.vis { .Public => pub_suffix.push(i), .Private => priv_suffix.push(i) }
+        }
+    }
+    if pub_exact.len() != 0 { pub_exact } else if priv_exact.len() != 0 { priv_exact } else if pub_suffix.len() != 0 { pub_suffix } else { priv_suffix }
+}
+
+/// Match one symbol target to candidate member indices: exact workspace-relative `<file>:<name>`
+/// before root/cwd-relative paths and suffixes; when no `<file>:<name>` matches (including names
+/// containing `:`) or without `:`, exact public name before exact private, then suffixes (a unique
+/// `Public` match wins over a `priv` helper in another package).
+priv fn lint_k2_symbol_rows(members: [LintMember], root: str, raw: str) -> Vec<u64> {
+    if stelc.ingest.vis_is_private(raw) {
+        return [i for i in 0..members.len() if !members[i].derived && members[i].key == raw]
+    }
+    let is_win_drive = stelc.drive_core.path_is_drive_prefix(raw)
+    if !is_win_drive && (try std.text.split_once(raw, ":")).ok() is .Some(std.text.Pair { before: raw_path, after: raw_want }) {
+        // Resolve the exact workspace-relative selector first (the form ambiguity diagnostics
+        // suggest, even when invoked from a subdirectory whose discovered root is `..`), then
+        // the `root`/`cwd`-resolved path, then suffixes.
+        let ws_path = cli_path_key(raw_path)
+        let rel_path = lint_rel_key(root, raw_path)
+        let hit = lint_k2_scoped_match(members, ws_path, rel_path, raw_want)
+        if hit.len() != 0 { return hit }
+        let want = normalize_raw_ident_path(raw_want)
+        if want != raw_want {
+            let norm_hit = lint_k2_scoped_match(members, ws_path, rel_path, want)
+            if norm_hit.len() != 0 { return norm_hit }
+        }
+    }
+    lint_k2_symbol_match(members, raw)
+}
+
+/// Deduplicate matched member rows into one key, formatting ambiguous candidates as usable
+/// `<file>:<name>` selectors (never raw `~priv:` keys).
+priv fn lint_k2_finish_symbol(members: [LintMember], raw: str, found: Vec<u64>, fmt: stelc.diag.RenderFormat) -> Result<str, stelc.diag.Rendered> {
+    let unique: Vec<u64> = []
+    let seen_keys = Set.new<str>()
+    for i in found {
+        if seen_keys.insert(members[i].key.clone()) { unique.push(i) }
+    }
+    if unique.len() == 0 {
+        return .Err(stelc.diag.render_store_error(.NotFound { what: raw.clone() }, fmt))
+    }
+    if unique.len() > 1 {
+        let cands: Vec<str> = [if members[i].path != "" { "${members[i].path}:${members[i].full}" } else { members[i].full.clone() } for i in unique]
+        let ord = stelc.sort_order<str>(cands)
+        return .Err(stelc.diag.render_priv_ambiguous(raw.clone(), [cands[i].clone() for i in ord], fmt))
+    }
+    .Ok(members[unique[0]].key.clone())
+}
+
+priv fn lint_k2_symbol_finish_norm(members: [LintMember], raw: str, fmt: stelc.diag.RenderFormat) -> Result<str, stelc.diag.Rendered> {
+    let is_win_drive = stelc.drive_core.path_is_drive_prefix(raw)
+    let lookup = if is_win_drive || raw.contains(":") { raw.clone() } else { normalize_raw_ident_path(raw) }
+    let norm_rows: Vec<u64> = if lookup != raw { lint_k2_symbol_match(members, lookup) } else { [] }
+    lint_k2_finish_symbol(members, raw, norm_rows, fmt)
+}
+
+/// Pick the definitions the targets name, following V1's `resolve_lint_target` ladder: a
+/// manifest file is skipped, a `.stelc` file, a directory (with or without its trailing `/`),
+/// then a verbatim package name (`qv2_target_package`), then verbatim symbols before normalized
+/// package names and normalized symbols. With no target, every non-external definition except `@derive` stubs.
+priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, observed: Map<str, stelc_core.ContentDigest>, program: stelc.drive_core.PkgProgram, fmt: stelc.diag.RenderFormat) -> Result<LintSel, stelc.diag.Rendered> {
+    let seen = Set.new<str>()
+    let wire_paths: Vec<str> = []
+    if targets.len() == 0 {
+        for m in members {
+            if !stelc.drive_core.pkg_external_dir(m.path) { lint_k2_pick(m, mut seen) }
+        }
+        return .Ok(LintSel { names: seen, wire_paths, any_symbol: false })
+    }
+    let any_symbol = false
+    let wanted_files = Set.new<str>()
+    let seen_dirs = Set.new<str>()
+    for raw in targets {
+        match lint_k2_classify_target(raw, root, observed, program, fmt) {
+            LintTargetClass.Manifest | LintTargetClass.Unloaded => ()
+            LintTargetClass.File(file) => {
+                let _ = wanted_files.insert(file.clone())
+                wire_paths.push(file)
+            }
+            LintTargetClass.Dir(dir) => {
+                let _ = seen_dirs.insert(dir.clone())
+                wire_paths.push(dir)
+            }
+            LintTargetClass.Package(files) => {
+                for f in files {
+                    let _ = wanted_files.insert(f.clone())
+                    wire_paths.push(f.clone())
+                }
+            }
+            LintTargetClass.Symbol { is_win_drive } => {
+                let verbatim = lint_k2_symbol_rows(members, root, raw)
+                if verbatim.len() != 0 {
+                    match lint_k2_finish_symbol(members, raw, verbatim, fmt) {
+                        .Ok(key) => { let _ = seen.insert(key); any_symbol = true }
+                        .Err(error) => return .Err(error)
+                    }
+                    continue
+                }
+                if raw != "" && !is_win_drive && !raw.contains(":") && !raw.contains("/") && !raw.contains("\\") {
+                    if qv2_target_package_norm(program, raw) is .Some(pkg_name) {
+                        let files = lint_k2_package_files(program, pkg_name, observed)
+                        if files.len() == 0 {
+                            return .Err(stelc.diag.render_store_error(.NotFound { what: raw.clone() }, fmt))
+                        }
+                        for f in files {
+                            let _ = wanted_files.insert(f.clone())
+                            wire_paths.push(f.clone())
+                        }
+                        continue
+                    }
+                }
+                match lint_k2_symbol_finish_norm(members, raw, fmt) {
+                    .Ok(key) => { let _ = seen.insert(key); any_symbol = true }
+                    .Err(error) => return .Err(error)
+                }
+            }
+            LintTargetClass.Missing(err) => return Result<LintSel, stelc.diag.Rendered>.Err(err)
+        }
+    }
+    // Resolve directory targets once per distinct member path via `lint_in_target_dir` so
+    // eligibility rules and its `lint_in_dir`-first short-circuit stay in one place.
+    let has_dirs = !seen_dirs.is_empty()
+    if !wanted_files.is_empty() || has_dirs {
+        let rejected_paths = Set.new<str>()
+        for m in members {
+            if m.derived { continue }
+            if wanted_files.contains(m.path) {
+                lint_k2_pick(m, mut seen)
+            } else if has_dirs && !rejected_paths.contains(m.path) {
+                for dir in seen_dirs.items_view() {
+                    if lint_in_target_dir(m.path, dir) {
+                        let _ = wanted_files.insert(m.path.clone())
+                        lint_k2_pick(m, mut seen)
+                        break
+                    }
+                } else {
+                    let _ = rejected_paths.insert(m.path.clone())
+                }
+            }
+        }
+    }
+    Result<LintSel, stelc.diag.Rendered>.Ok(LintSel { names: seen, wire_paths, any_symbol, paths: wanted_files })
+}

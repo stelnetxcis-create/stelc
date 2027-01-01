@@ -1,0 +1,751 @@
+/// Tests for the confined multi-file checkout applier in `compiler/drive/span_apply.stelc`.
+namespace stelc.drive
+
+/// Fault injected on a matching `FileReplaceHook` attempt.
+@derive(Copy)
+priv enum ReplaceFaultMode {
+    Pass
+    FailBefore
+    FailAfter
+}
+
+/// One-shot filesystem mutation executed during `FileReplaceHook.before_publish`.
+priv enum BeforeEffect {
+    SwapFile { path: str, text: str }
+    SwapSymlink { path: str, target: str }
+    SwapFifo { path: str }
+    Remove { path: str }
+}
+
+priv struct ReplaceFaultState {
+    priv target: str = ""
+    priv calls: u64 = 0
+    priv first: ReplaceFaultMode = .Pass
+    priv rest: ReplaceFaultMode = .Pass
+    priv active: ReplaceFaultMode = .Pass
+    priv overwrite: Option<str> = .None
+    priv trigger: str = ""
+    priv effects: Vec<BeforeEffect> = []
+}
+
+priv struct BeforeDecision {
+    priv step: HookStep
+    priv overwrite: Option<str>
+    priv effects: Vec<BeforeEffect>
+}
+
+priv struct AfterDecision {
+    priv step: HookStep
+    priv overwrite: Option<str>
+}
+
+/// Shared fault controller driving `FileReplaceHook` in `span_apply_tests` and `prepare_readonly_tests`.
+priv shareable service ReplaceFaultGate {
+    fn arm(target: str, first: ReplaceFaultMode, rest: ReplaceFaultMode, overwrite: Option<str>)
+    fn arm_before(trigger: str, effects: Vec<BeforeEffect>)
+    fn take_before(full: str) -> BeforeDecision
+    fn take_after(full: str) -> AfterDecision
+    fn calls() -> u64
+}
+
+priv layer ReplaceFaultStore(): ReplaceFaultGate {
+    let state: std.sync.Shared<std.sync.Mutex<ReplaceFaultState>> =
+        std.sync.Shared.new_mutex(ReplaceFaultState {})
+
+    fn arm(target: str, first: ReplaceFaultMode, rest: ReplaceFaultMode, overwrite: Option<str>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.target = target.clone()
+            s.calls = 0
+            s.first = first
+            s.rest = rest
+            s.active = .Pass
+            s.overwrite = overwrite.clone()
+            s.trigger = ""
+            s.effects = []
+        })
+    }
+
+    fn arm_before(trigger: str, effects: Vec<BeforeEffect>) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.trigger = trigger.clone()
+            s.effects = effects.clone()
+        })
+    }
+
+    fn take_before(full: str) -> BeforeDecision {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            let effects: Vec<BeforeEffect> = if full == s.trigger && s.effects.len() > 0 {
+                let pending = s.effects.clone()
+                s.effects = []
+                pending
+            } else {
+                []
+            }
+            if full != s.target {
+                return BeforeDecision { step: .Continue, overwrite: .None, effects }
+            }
+            s.calls += 1
+            let mode = if s.calls == 1 { s.first } else { s.rest }
+            s.active = mode
+            match mode {
+                .FailBefore => BeforeDecision {
+                    step: .Fail,
+                    overwrite: s.overwrite.clone(),
+                    effects,
+                }
+                .Pass | .FailAfter => BeforeDecision {
+                    step: .Continue,
+                    overwrite: .None,
+                    effects,
+                }
+            }
+        })
+    }
+
+    fn take_after(full: str) -> AfterDecision {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            if full != s.target {
+                return AfterDecision { step: .Continue, overwrite: .None }
+            }
+            let mode = s.active
+            s.active = .Pass
+            match mode {
+                .FailAfter => AfterDecision { step: .Fail, overwrite: s.overwrite.clone() }
+                .Pass | .FailBefore => AfterDecision { step: .Continue, overwrite: .None }
+            }
+        })
+    }
+
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex(state, { mut s => s.calls })
+    }
+}
+
+priv fn atomic_swap_file(path: str, text: str) needs { std.sys.Fs } {
+    let tmp = "${path}.ext-swap.tmp"
+    let _ = try std.sys.Fs.write(tmp, std.bytes.of_str(text))
+    let _ = try std.sys.Fs.rename(tmp, path)
+}
+
+priv fn apply_before_effects(effects: Vec<BeforeEffect>) needs { std.os.Libc, std.sys.Fs } {
+    for eff in effects {
+        match eff {
+            .SwapFile { path, text } => atomic_swap_file(path, text)
+            .Remove { path } => { let _ = try std.sys.Fs.remove(path) }
+            .SwapSymlink { path, target } => {
+                if std.os.target_os() < 2 {
+                    let _ = try std.sys.Fs.remove(path)
+                    provide { B2bPosixLink } {
+                        let _ = try B2bPosixLink.symlink(target, path)
+                    }
+                }
+            }
+            .SwapFifo { path } => {
+                if std.os.target_os() < 2 {
+                    let _ = try std.sys.Fs.remove(path)
+                    provide { B2bPosixLink } {
+                        let _ = try B2bPosixLink.mkfifo(path, 438)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Test-only `FileReplaceHook` that runs queued external mutations in the test layer itself so
+/// production code never writes hook-supplied bytes.
+priv layer ReplaceFaultHook: FileReplaceHook needs {
+    ReplaceFaultGate, std.os.Libc, std.sys.Fs
+} {
+    fn before_publish(full: str) -> HookStep {
+        let dec = ReplaceFaultGate.take_before(full)
+        apply_before_effects(dec.effects)
+        if dec.overwrite is .Some(text) {
+            atomic_swap_file(full, text)
+        }
+        dec.step
+    }
+
+    fn after_publish(full: str) -> HookStep {
+        let dec = ReplaceFaultGate.take_after(full)
+        if dec.overwrite is .Some(text) {
+            atomic_swap_file(full, text)
+        }
+        dec.step
+    }
+}
+
+priv fn file_inode(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.inode
+}
+
+test "span_apply denies nested workspace manifests and bounds snapshot and reopen reads" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let root = stelc.drive_core.scratch_work_dir("stelc-span-apply-test")?
+        defer { run_remove_tree_quiet(root) }
+        std.os.mkdir_all("$root/src")?
+        std.os.mkdir_all("$root/nested")?
+        b2b_put(root, "src/workspace.stelc", "namespace demo\n")
+        b2b_put(root, "nested/workspace.stelc", "Workspace { members: [] }\n")
+        let disk = stelc.drive_core.system_disk()
+
+        assert read_checkout_snapshot(mut disk, root, "src/workspace.stelc") is .Ready
+        assert read_checkout_snapshot(
+            mut disk, root, "nested/workspace.stelc",
+        ) is .PathDenied { reason: .ManifestDenied }
+        assert read_checkout_snapshot(
+            mut disk, root, "src/workspace.stelc", .Some(4),
+        ) is .TooBig
+
+        let denied = commit_file_edits_hooked(mut disk, root, [FileEditPlan {
+            path: "nested/workspace.stelc",
+            base: "Workspace { members: [] }\n",
+            next: "Workspace { members: [\".\"] }\n",
+        }], ".stelc-rewrite")
+        assert denied is .Aborted { abort: .PathDenied { reason: .ManifestDenied, .. }, .. }
+
+        let stale_big = commit_file_edits_hooked(mut disk, root, [FileEditPlan {
+            path: "src/workspace.stelc",
+            base: "short",
+            next: "other",
+        }], ".stelc-rewrite")
+        assert stale_big is .Aborted { abort: .Stale { path: "src/workspace.stelc" }, .. }
+
+        let mem = stelc.drive_core.mem_files()
+        stelc.drive_core.disk_replace(mut mem, "src/m.stelc", std.bytes.of_str("0123456789"))?
+        assert read_checkout_snapshot(mut mem, "", "src/m.stelc", .Some(5)) is .TooBig
+    }
+}
+
+test "commit_file_edits_hooked writes atomically, preserves mode, leaves no temp files, and skips no-ops" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-ok")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let src_a = "fn café() {}\n"
+        let src_b = "fn b() {}\n"
+        let src_t = "fn t() {}\n"
+        b2b_put(root, "src/a.stelc", src_a)
+        b2b_put(root, "src/b.stelc", src_b)
+        b2b_put(root, "src/target/x.stelc", src_t)
+        k2f_chmod("$root/src/a.stelc", 488)?
+        let disk = stelc.drive_core.system_disk()
+        let .Ready { snap: snap_a } = read_checkout_snapshot(mut disk, root, "src/a.stelc") else {
+            assert false
+            return
+        }
+        let .Ready { snap: snap_b } = read_checkout_snapshot(mut disk, root, "src/b.stelc") else {
+            assert false
+            return
+        }
+        assert snap_a.identity is .Some(_)
+        let out = commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan {
+                path: "src/a.stelc",
+                base: snap_a.text,
+                next: "pub fn cafe() {}\n",
+                identity: snap_a.identity,
+            },
+            FileEditPlan {
+                path: "src/b.stelc",
+                base: snap_b.text,
+                next: "pub fn b() {}\n",
+                identity: snap_b.identity,
+            },
+            FileEditPlan {
+                path: "src/target/x.stelc",
+                base: src_t,
+                next: "pub fn t() {}\n",
+            },
+        ], ".stelc-rewrite")
+        match out {
+            .Applied { committed } => assert committed.len() == 3
+            _ => assert false
+        }
+        assert b2b_read(root, "src/a.stelc") == "pub fn cafe() {}\n"
+        assert b2b_read(root, "src/b.stelc") == "pub fn b() {}\n"
+        assert b2b_read(root, "src/target/x.stelc") == "pub fn t() {}\n"
+        assert k2f_perm("$root/src/a.stelc")? == 488
+        for entry in std.sys.Fs.list("$root/src")? {
+            assert !entry.name.starts_with(".stelc-rewrite.")
+        }
+        // No-op plan validates path/duplicates and skips rewriting inode or mode.
+        let inode_before = file_inode("$root/src/a.stelc")?
+        let mode_before = k2f_perm("$root/src/a.stelc")?
+        let noop = commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan {
+                path: "src/a.stelc",
+                base: "pub fn cafe() {}\n",
+                next: "pub fn cafe() {}\n",
+            },
+        ], ".stelc-rewrite")
+        match noop {
+            .Applied { committed } => assert committed.len() == 0
+            _ => assert false
+        }
+        assert file_inode("$root/src/a.stelc")? == inode_before
+        assert k2f_perm("$root/src/a.stelc")? == mode_before
+    }
+}
+
+test "commit_file_edits_hooked rejects unsafe and duplicate paths with zero writes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-reject")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let src = "fn café() {}\n"
+        b2b_put(root, "a.stelc", src)
+        let disk = stelc.drive_core.system_disk()
+        // Seed real files on POSIX for forbidden/Windows-ambiguous paths so snapshot and commit
+        // are both proven to refuse them before reading or editing.
+        for bad_disk in [
+            ".git/x.stelc",
+            ".hidden.stelc",
+            "note.txt",
+            "package.stelc",
+            "con.stelc",
+            "aux.stelc",
+            "foo:bar.stelc",
+            "a.stelc.",
+            "a.stelc ",
+        ] {
+            b2b_put(root, bad_disk, "fn nope() {}\n")
+        }
+        for bad in [
+            "../a.stelc",
+            ".git/x.stelc",
+            ".github/x.stelc",
+            ".hidden.stelc",
+            "note.txt",
+            "package.stelc",
+            "con.stelc",
+            "aux.stelc",
+            "foo:bar.stelc",
+            "a.stelc.",
+            "a.stelc ",
+            "dir./a.stelc",
+            "dir /a.stelc",
+        ] {
+            assert read_checkout_snapshot(mut disk, root, bad) is .PathDenied { .. }
+            assert commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.stelc", base: src.clone(), next: "changed\n" },
+                FileEditPlan { path: bad.clone(), base: src.clone(), next: src.clone() },
+            ], ".stelc-rewrite") is .Aborted { abort: .PathDenied { .. }, .. }
+            assert b2b_read(root, "a.stelc") == src
+        }
+        // `lint_fix_render_abort` includes the `EditPathError` reason for every variant.
+        let r_win = lint_fix_render_abort(
+            .PathDenied { path: "con.stelc", reason: .UnsafePath { why: "is a reserved Windows device name" } },
+            [],
+            .Json,
+        )
+        assert r_win.text.contains("path_denied") && r_win.text.contains("reserved Windows device name")
+        assert lint_fix_render_abort(.PathDenied { path: ".git/a.stelc", reason: .ForbiddenDir }, [], .Tty)
+            .text.contains("hidden directory")
+        assert lint_fix_render_abort(.PathDenied { path: "note.txt", reason: .NotStelcFile }, [], .Tty)
+            .text.contains("Stelc source file")
+        assert lint_fix_render_abort(.PathDenied { path: "package.stelc", reason: .ManifestDenied }, [], .Tty)
+            .text.contains("manifest")
+        assert lint_fix_render_abort(.PathDenied { path: "a.stelc", reason: .DuplicatePath }, [], .Tty)
+            .text.contains("more than once")
+        let denied_one = lint_fix_render_denied([
+            LintPathDenied {
+                path: "src/aux.stelc",
+                reason: .UnsafePath { why: "is a reserved Windows device name" },
+            },
+        ], .Tty)
+        assert denied_one.text.contains("src/aux.stelc")
+            && denied_one.text.contains("reserved Windows device name")
+            && !denied_one.text.contains("cannot read")
+        assert stelc.rewrite.spans_overlap(5, 5, 5, 5)
+        assert commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.stelc", base: src.clone(), next: src.clone() },
+            FileEditPlan { path: "a.stelc", base: src.clone(), next: src.clone() },
+        ], ".stelc-rewrite") is .Aborted {
+            abort: .PathDenied { reason: .DuplicatePath, .. },
+            ..
+        }
+        assert b2b_read(root, "a.stelc") == src
+    }
+}
+
+test "span applier rejects symlinks, symlink ancestors, and FIFOs on read and commit" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-sym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let outside = "$dir/outside"
+        let secret = "fn secret() {}\n"
+        b2b_put(root, "a.stelc", "fn a() {}\n")
+        b2b_put(outside, "target.stelc", secret)
+        provide { B2bPosixLink } {
+            let _ = B2bPosixLink.symlink("$outside/target.stelc", "$root/leaf.stelc")?
+            let _ = B2bPosixLink.symlink(outside.clone(), "$root/linkdir")?
+            let _ = B2bPosixLink.mkfifo("$root/pipe.stelc", 438)?
+        }
+        let disk = stelc.drive_core.system_disk()
+        assert read_checkout_snapshot(mut disk, root, "leaf.stelc") is .Unreadable
+        assert read_checkout_snapshot(mut disk, root, "linkdir/target.stelc") is .Unreadable
+        assert read_checkout_snapshot(mut disk, root, "../outside/target.stelc") is .PathDenied { .. }
+        assert read_checkout_snapshot(mut disk, root, "pipe.stelc") is .Unreadable
+        for bad in ["leaf.stelc", "linkdir/target.stelc", "pipe.stelc", "missing.stelc"] {
+            assert commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+                FileEditPlan { path: bad.clone(), base: secret.clone(), next: "pwned\n" },
+            ], ".stelc-rewrite") is .Aborted { abort: .NotAFile { .. }, .. }
+            assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        }
+        assert b2b_read(outside, "target.stelc") == secret
+    }
+}
+
+test "span applier rejects stale bytes or replaced inode and preserves concurrent writers on failure" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, ReplaceFaultStore, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-stale")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "a.stelc", "fn a() {}\n")
+        b2b_put(root, "b.stelc", "fn b() {}\n")
+        k2f_chmod("$root/a.stelc", 384)?
+        let disk = stelc.drive_core.system_disk()
+
+        // Stale bytes on second file roll back first file and preserve its mode.
+        let r_stale = commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "b.stelc", base: "fn old() {}\n", next: "pub fn b() {}\n" },
+        ], ".stelc-rewrite")
+        assert r_stale is .Aborted { abort: .Stale { path: "b.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert k2f_perm("$root/a.stelc")? == 384
+
+        // Replaced inode holding identical bytes is rejected when identity is supplied.
+        let .Ready { snap } = read_checkout_snapshot(mut disk, root, "b.stelc") else {
+            assert false
+            return
+        }
+        atomic_swap_file("$root/b.stelc", "fn b() {}\n")
+        assert commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan {
+                path: "b.stelc",
+                base: snap.text,
+                next: "pub fn b() {}\n",
+                identity: snap.identity,
+            },
+        ], ".stelc-rewrite") is .Aborted { abort: .Stale { path: "b.stelc" }, .. }
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+
+        // Read-only second file fails as WriteFailed and rolls back first file.
+        k2f_chmod("$root/b.stelc", 292)?
+        assert commit_file_edits_hooked(mut disk, root, [
+            FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "b.stelc", base: "fn b() {}\n", next: "pub fn b() {}\n" },
+        ], ".stelc-rewrite") is .Aborted { abort: .WriteFailed { path: "b.stelc" }, .. }
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "b.stelc") == "fn b() {}\n"
+
+        // POSIX unpublished failure must not overwrite a concurrent writer that independently wrote
+        // the exact `next` bytes onto a new inode.
+        b2b_put(root, "d.stelc", "fn d() {}\n")
+        let d_inode_before = file_inode("$root/d.stelc")?
+        ReplaceFaultGate.arm("$root/d.stelc", .FailBefore, .Pass, .Some("pub fn d() {}\n"))
+        let r_unpub = provide { ReplaceFaultHook } {
+            commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+                FileEditPlan { path: "d.stelc", base: "fn d() {}\n", next: "pub fn d() {}\n" },
+            ], ".stelc-rewrite")
+        }
+        assert r_unpub is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert ReplaceFaultGate.calls() == 1
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "pub fn d() {}\n"
+        assert file_inode("$root/d.stelc")? != d_inode_before
+
+        // Post-publish failure where a concurrent writer swaps in identical `next` bytes on a new
+        // inode leaves the concurrent file untouched and reports it unrestored.
+        b2b_put(root, "e.stelc", "fn e() {}\n")
+        ReplaceFaultGate.arm("$root/e.stelc", .FailAfter, .Pass, .Some("pub fn e() {}\n"))
+        let r_same = provide { ReplaceFaultHook } {
+            commit_file_edits_hooked(mut disk, root, [
+                FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+                FileEditPlan { path: "e.stelc", base: "fn e() {}\n", next: "pub fn e() {}\n" },
+            ], ".stelc-rewrite")
+        }
+        assert r_same is .Aborted { abort: .WriteFailed { path: "e.stelc" }, unrestored }
+            && unrestored.len() == 1 && unrestored[0] == "e.stelc"
+        assert ReplaceFaultGate.calls() == 1
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "e.stelc") == "pub fn e() {}\n"
+    }
+}
+
+test "ambiguous renameat EIO reconciles via staged identity without overwriting concurrent writers" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-span-apply-eio")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let disk = stelc.drive_core.system_disk()
+        b2b_put(root, "a.stelc", "fn a() {}\n")
+        b2b_put(root, "d.stelc", "fn d() {}\n")
+        let batch: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "d.stelc", base: "fn d() {}\n", next: "pub fn d() {}\n" },
+        ]
+
+        // 1. `EIO` after `renameat` actually installed `d.stelc`: detected via `tmp_id` and rolled
+        //    back alongside `a.stelc` (never left modified while claiming nothing changed).
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.EIO }, "", .None)
+        let r_after = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_after is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "fn d() {}\n"
+
+        // 2. `EIO` without `renameat` when `d.stelc` still holds `orig_id` + `base`: confirmed
+        //    unchanged without rewriting `d.stelc`'s inode.
+        let d_inode_unchanged = file_inode("$root/d.stelc")?
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailWithoutRename { code: std.os.EIO }, "", .None)
+        let r_same = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_same is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "fn d() {}\n"
+        assert file_inode("$root/d.stelc")? == d_inode_unchanged
+
+        // 3. `EIO` without `renameat` while a concurrent writer installs matching `next` bytes on a
+        //    different inode: leave the concurrent file untouched and report it unverified.
+        let d_inode_before = file_inode("$root/d.stelc")?
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            1,
+            .FailWithoutRename { code: std.os.EIO },
+            "$root/d.stelc",
+            .Some("pub fn d() {}\n"),
+        )
+        let r_race = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_race is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 1 && unrestored[0] == "d.stelc"
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "pub fn d() {}\n"
+        assert file_inode("$root/d.stelc")? != d_inode_before
+
+        // 4. `EACCES` (POSIX-guaranteed unchanged target) while a concurrent writer installs `next`
+        //    leaves the concurrent file untouched and reports `unrestored` empty.
+        b2b_put(root, "d.stelc", "fn d() {}\n")
+        StageHookGate.reset()
+        StageHookGate.arm_rename(
+            1,
+            .FailWithoutRename { code: std.os.EACCES },
+            "$root/d.stelc",
+            .Some("pub fn d() {}\n"),
+        )
+        let r_eacces = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_eacces is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "pub fn d() {}\n"
+
+        // 5. `ENOMEM` on `renameat` is treated as uncertain (rolls back installed `d.stelc`).
+        b2b_put(root, "d.stelc", "fn d() {}\n")
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.ENOMEM }, "", .None)
+        let r_nomem = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_nomem is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "fn d() {}\n"
+
+        // 6. Delayed `close` errno after successful `renameat` triggers abort + rollback.
+        StageHookGate.reset()
+        StageHookGate.arm_close(1, std.os.EIO)
+        let r_close = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_close is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "fn d() {}\n"
+
+        // 7. `ENOENT` after `renameat` (NFS lost-reply retransmission) is reconciled as uncertain
+        //    and rolled back alongside earlier files.
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.ENOENT }, "", .None)
+        let r_enoent = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_enoent is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "fn d() {}\n"
+
+        // 8. `FailAfterRename` combined with a delayed `close` `EIO` runs `checkout_close_pin`
+        //    on the `.Ours` path and rolls back both files (2 forward + 2 rollback closes).
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailAfterRename { code: std.os.EIO }, "", .None)
+        StageHookGate.arm_close(1, std.os.EIO)
+        let r_after_close = provide { TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_after_close is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert StageHookGate.close_calls() == 4 && StageHookGate.take_close_errno() is .None
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+        assert b2b_read(root, "d.stelc") == "fn d() {}\n"
+
+        // Also verify `replace_one_posix` directly surfaces `.PostPublishFailed` (not
+        // `.RenameUncertain`) and consumes the armed close error without any rollback calls.
+        StageHookGate.reset()
+        StageHookGate.arm_rename(0, .FailAfterRename { code: std.os.EIO }, "", .None)
+        StageHookGate.arm_close(0, std.os.EIO)
+        let .Ready(d_snap) = read_checkout_snapshot(mut disk, root, "d.stelc") else {
+            assert false
+            return
+        }
+        let d_parts: Vec<str> = ["d.stelc"]
+        let d_plan = FileEditPlan {
+            path: "d.stelc",
+            base: d_snap.text,
+            next: "fn d() { 1 }\n",
+            identity: d_snap.identity,
+        }
+        let direct = provide { NoFileReplaceHook, TestCheckoutStageHook } {
+            replace_one_posix(root, d_parts.view_of(), d_plan, ".stelc-rewrite")
+        }
+        assert direct is .PostPublishFailed { state: .Ours, .. }
+        assert StageHookGate.close_calls() == 1 && StageHookGate.take_close_errno() is .None
+    }
+}
+
+test "lint_render_fix avoids trailing blank list when every committed change is a no-op" {
+    let report = stelc.lint.LintReport.empty()
+    let ctx = Map.new<str, stelc.diag.DiagSpanContext>()
+    let plan = LintFixPlan { edits: [] }
+    let tty = lint_render_fix(report, ctx, LintFixOutcome { plan: plan.clone(), remaining: 0, unported: [] }, .Some([]), .Tty)
+    assert tty.text.contains("no files changed\n") && !tty.text.contains("committed: wrote ")
+    let js = lint_render_fix(report, ctx, LintFixOutcome { plan, remaining: 0, unported: [] }, .Some([]), .Json)
+    assert js.text.contains("\"written\": false")
+}
+
+test "commit_file_edits_hooked fails closed on non-system disks without touching ambient Fs" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let dir = std.os.temp_dir(sse_tmp(), "stelc-span-apply-mem")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "a.stelc", "fn host_only() {}\n")
+        let mem = stelc.drive_core.mem_files()
+        stelc.drive_core.disk_replace(mut mem, "$root/a.stelc", std.bytes.of_str("fn mem_base() {}\n"))?
+
+        let plan = FileEditPlan {
+            path: "a.stelc",
+            base: "fn mem_base() {}\n",
+            next: "pub fn mem_next() {}\n",
+        }
+        let out = commit_file_edits_hooked(mut mem, root, [plan.clone()], ".stelc-rewrite")
+        assert out is .Aborted { abort: .WriteFailed { path: "a.stelc" }, unrestored }
+            && unrestored.len() == 0
+        assert b2b_read(root, "a.stelc") == "fn host_only() {}\n"
+        assert read_checkout_snapshot(mut mem, root, "a.stelc") is .Ready { snap }
+            && snap.text == "fn mem_base() {}\n"
+
+        // Direct fallback call and rollback also refuse without touching ambient Fs.
+        let fb = replace_one_fallback(mut mem, root, plan)
+        assert fb is .Unpublished
+        assert b2b_read(root, "a.stelc") == "fn host_only() {}\n"
+        let lost = provide { NoCheckoutStageHook } {
+            rollback_files_hooked(mut mem, root, [FileEditPlan {
+                path: "a.stelc",
+                base: "fn mem_base() {}\n",
+                next: "pub fn mem_next() {}\n",
+            }], ".stelc-rewrite")
+        }
+        assert lost == ["a.stelc"]
+        assert b2b_read(root, "a.stelc") == "fn host_only() {}\n"
+
+        // A no-op entry for a path absent from ambient Fs fails closed as WriteFailed (not
+        // NotAFile from probing ambient Fs), while an empty batch is a no-op and path checks still
+        // run first.
+        let noop = commit_file_edits_hooked(mut mem, root, [FileEditPlan {
+            path: "missing.stelc",
+            base: "fn x() {}\n",
+            next: "fn x() {}\n",
+        }], ".stelc-rewrite")
+        assert noop is .Aborted { abort: .WriteFailed { path: "missing.stelc" }, unrestored: nu }
+            && nu.len() == 0
+        let denied = commit_file_edits_hooked(mut mem, root, [FileEditPlan {
+            path: "../escape.stelc",
+            base: "",
+            next: "",
+        }], ".stelc-rewrite")
+        assert denied is .Aborted { abort: .PathDenied { .. }, .. }
+        let empty = commit_file_edits_hooked(mut mem, root, [], ".stelc-rewrite")
+        assert empty is .Applied { committed } && committed.len() == 0
+    }
+}
+
+test "rollback reports delayed close EIO as unrestored even when cached bytes match" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, ReplaceFaultStore, StageHookStore } {
+        let dir = std.os.temp_dir(sse_tmp(), "stelc-span-apply-rb-close")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        let disk = stelc.drive_core.system_disk()
+        b2b_put(root, "a.stelc", "fn a() {}\n")
+        b2b_put(root, "d.stelc", "fn d() {}\n")
+        let batch: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.stelc", base: "fn a() {}\n", next: "pub fn a() {}\n" },
+            FileEditPlan { path: "d.stelc", base: "fn d() {}\n", next: "pub fn d() {}\n" },
+        ]
+
+        // Forward: a.stelc publishes (close 0), d.stelc fails before rename (EACCES).
+        // Rollback: a.stelc renames base back and hits delayed close EIO (close 1).
+        StageHookGate.reset()
+        StageHookGate.arm_rename(1, .FailWithoutRename { code: std.os.EACCES }, "", .None)
+        StageHookGate.arm_close(1, std.os.EIO)
+        let r_rb = provide { NoFileReplaceHook, TestCheckoutStageHook } {
+            commit_file_edits_staged(mut disk, root, batch.view_of(), ".stelc-rewrite")
+        }
+        assert r_rb is .Aborted { abort: .WriteFailed { path: "d.stelc" }, unrestored }
+            && unrestored == ["a.stelc"]
+        assert StageHookGate.close_calls() == 2
+        assert StageHookGate.take_close_errno() is .None
+        assert b2b_read(root, "a.stelc") == "fn a() {}\n"
+
+        // A failing after_publish hook still closes the pin through checkout_close_pin and reports
+        // the file unrestored during rollback.
+        b2b_put(root, "a.stelc", "pub fn a() {}\n")
+        let undo: Vec<FileEditPlan> = [
+            FileEditPlan { path: "a.stelc", base: "pub fn a() {}\n", next: "fn a() {}\n" },
+        ]
+        StageHookGate.reset()
+        StageHookGate.arm_close(0, std.os.EIO)
+        ReplaceFaultGate.arm("$root/a.stelc", .FailAfter, .Pass, .None)
+        let lost_both = provide { ReplaceFaultHook, TestCheckoutStageHook } {
+            rollback_files_hooked(mut disk, root, undo.view_of(), ".stelc-rewrite")
+        }
+        assert lost_both == ["a.stelc"]
+        assert ReplaceFaultGate.calls() == 1
+        assert StageHookGate.close_calls() == 1
+        assert StageHookGate.take_close_errno() is .None
+    }
+}

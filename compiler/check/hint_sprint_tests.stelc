@@ -1,0 +1,41 @@
+/// The refusals this sprint sharpened say what to write: a mutate-through-view, a `provide` in a
+/// `const`, and a layer/service mismatch each carry a concrete sentence naming the edit, so a
+/// reader who meets one does not have to guess the rule.
+namespace stelc.check;
+
+/// The words a diagnostic carried as `DiagArg.Word`s, joined.
+priv fn hs_word(d: stelc.Diag) -> str {
+    let words: Vec<str> = [text.clone() for a in d.args if a is stelc.DiagArg.Word { text }]
+    std.text.join(words, " / ")
+}
+
+/// A service refusal's own line, renderer-side: the typed `ServiceRefusal` it carries.
+priv fn hs_refusal(d: stelc.Diag) -> str {
+    if stelc.service_refusal_arg(d) is Option.Some(refusal) { stelc.service_refusal_message(refusal.clone()) } else { "" }
+}
+
+test "writing through a read parameter names the mut signature edit" {
+    let d = c4_refusal("fn f(x: u64) -> u64 { x = 1; x }", 1)?
+    assert d.code is stelc.Code.CannotMutateImmutableBorrow
+    assert hs_word(d).contains("cannot be written through")
+    assert hs_word(d).contains("`mut x: T`")
+}
+
+test "passing a read parameter mut names the call-site and signature edits" {
+    let d = c4_refusal("fn g(mut x: u64) -> u64 { x }\nfn f(x: u64) -> u64 { g(mut x) }", 2)?
+    assert d.code is stelc.Code.CannotMutateImmutableBorrow
+    assert hs_word(d).contains("cannot be passed `mut`")
+    assert hs_word(d).contains(".clone()")
+}
+
+test "a provide inside a const names the move into main" {
+    let e = pp_env()
+    e.own = fx_sig([stelc.TyNode.Bool], stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 3, b: 4 }, ty: stelc.Ordinal.of(0) })
+    let s = fx_state(e)
+    assert try { provide_items(e, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, stelc.Site.Whole) }, [cs_provide_wiring()], fx_e(2))?; false } catch {
+        stelc.Rejected { diags } => diags.len() == 1 && diags[0].code is stelc.Code.ServiceWiring
+            && (stelc.service_refusal_arg(diags[0]) is Option.Some(stelc.ServiceRefusal.ConstProvide))
+            && hs_refusal(diags[0]).contains("cannot appear inside a `const`") && hs_refusal(diags[0]).contains("main")
+        _ => ?
+    }
+}

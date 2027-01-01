@@ -1,0 +1,217 @@
+/// Shared checked-CFG helpers for lint rules: targeted lookups over checked graphs without
+/// reading raw CFG op rows inside individual rule files.
+namespace stelc.lint;
+
+priv fn cfg_facts_visit_call_arg0(
+    g: stelc.cfg.Cfg,
+    wanted: Map<u32, u64>,
+    arity: u64,
+    depth: u64,
+    mut seen: Set<u32>,
+    visit: (stelc.Types, u64, Option<stelc.TyId>) -> (),
+) {
+    if depth >= MAX_LINT_DEPTH || seen.len() >= wanted.len() { return }
+    let op_n = if g.ops.rows.len() < g.spans.rows.len() { g.ops.rows.len() } else { g.spans.rows.len() }
+    for oi in 0..op_n {
+        if seen.len() >= wanted.len() { return }
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        let .Some(tag) = wanted.lookup(sp) else { continue }
+        if seen.contains(sp) { continue }
+        let .Call { args, .. } = g.ops.rows[oi] else { continue }
+        if args.len() != arity { continue }
+        let _ = seen.insert(sp)
+        visit(g.types, tag, g.arg_ty(args[0]))
+    }
+    for ci in 0..g.closures.rows.len() {
+        cfg_facts_visit_call_arg0(g.closures.rows[ci].body, wanted, arity, depth + 1, mut seen, visit)
+    }
+}
+
+/// Visit the first `Op.Call` of exact `arity` at each span keyed in `wanted` across `checked`
+/// (`cfg`, `ops`, `step_cfg` via `each_checked_cfg`) and nested closures below `MAX_LINT_DEPTH`,
+/// scanning `min(ops, spans)` rows per CFG. Each CFG owns its own `Types` arena, so `visit`
+/// receives `(g.types, tag, g.arg_ty(args[0]))` inline instead of cloning `Types` into a
+/// side table. A span is marked seen on its first matching-arity call even when `Cfg.arg_ty`
+/// returns `.None`, ignoring non-calls and calls of other arities, and traversal skips remaining
+/// ops once every span in `wanted` is seen. When `arity == 0` (no first argument) or `wanted`
+/// is empty, `visit` is never invoked.
+priv fn lint_cfg_first_call_arg0(
+    checked: stelc.Checked,
+    wanted: Map<u32, u64>,
+    arity: u64,
+    visit: (stelc.Types, u64, Option<stelc.TyId>) -> (),
+) {
+    if arity == 0 { return }
+    let seen: Set<u32> = Set.new()
+    each_checked_cfg(checked, { g => cfg_facts_visit_call_arg0(g, wanted, arity, 0, mut seen, visit) })
+}
+
+priv fn visit_graph_pattern_roots(
+    g: stelc.cfg.Cfg,
+    depth: u64,
+    visit: (stelc.Types, u32, stelc.TyId) -> (),
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let op_n = if g.ops.rows.len() < g.spans.rows.len() { g.ops.rows.len() } else { g.spans.rows.len() }
+    for oi in 0..op_n {
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        let .Fill { dst, .. } = g.ops.rows[oi] else { continue }
+        let pi = stelc.Ordinal.index(dst)
+        if pi >= g.places.rows.len() || g.places.rows[pi].steps.len() != 0 { continue }
+        let .Local { local } = g.places.rows[pi].root else { continue }
+        let li = stelc.Ordinal.index(local)
+        if li >= g.locals.rows.len() { continue }
+        let row = g.locals.rows[li]
+        if row.role is stelc.LocalRole.PatternRoot { exit: .Whole } {
+            visit(g.types, sp, row.ty)
+        }
+    }
+    for ci in 0..g.closures.rows.len() {
+        visit_graph_pattern_roots(g.closures.rows[ci].body, depth + 1, visit)
+    }
+}
+
+/// Visit each whole-value `PatternRoot` staging `Op.Fill` across `checked` (`cfg`, `ops`,
+/// `step_cfg` via `each_checked_cfg`) and nested closures below `MAX_LINT_DEPTH`, scanning
+/// `min(ops, spans)` rows per graph in order. Only `exit: .Whole` roots are visited so a
+/// consuming `.Apart` binder cannot shadow an outer wildcard match. Each graph owns its own
+/// `Types` arena, so `visit` receives `(g.types, span, local_ty)` inline.
+priv fn visit_pattern_roots(
+    checked: stelc.Checked,
+    visit: (stelc.Types, u32, stelc.TyId) -> (),
+) {
+    each_checked_cfg(checked, { g => visit_graph_pattern_roots(g, 0, visit) })
+}
+
+@derive(Copy)
+priv enum RecvAccess {
+    Read
+    MutOrMove
+}
+
+priv fn push_cfg_arg_is_read(g: stelc.cfg.Cfg, arg: stelc.cfg.Arg) -> bool {
+    match arg {
+        .Temp => true
+        .Site { site } => {
+            let si = stelc.Ordinal.index(site)
+            si < g.uses.rows.len() && stelc.cfg.Use.binder(g.uses.rows[si].how) is .View
+        }
+    }
+}
+
+/// Record that the op at `span` takes its receiver as `View` (`true`) or mutates/moves it
+/// (`false`). Monotone lattice: `false` always wins, and no entry means absent (fail closed).
+priv fn push_mark_recv_read(mut out: Map<u32, bool>, span: u32, access: RecvAccess) {
+    match access {
+        .MutOrMove => out.insert(span, false)
+        .Read => if out.get_cloned(span) is .None { out.insert(span, true) }
+    }
+}
+
+/// Record monotone receiver-read evidence for one CFG `op` at `sp` (`false` always wins).
+/// `Op.Read` with `Use.Copy` records `true` for builtin `DotCopy` calls; `Op.Read` with `Use.Move`
+/// on a whole `Root.Temp` (`steps.is_empty()`) is skipped so `lower_joins` join-slot reads copying
+/// the join block's first op span do not poison read-only calls; `Op.Fill` is ignored so `let` and
+/// join-slot fills sharing an RHS span do not poison read-only calls, leaving `Op.Fill`-only spans
+/// absent so callers fail closed.
+priv fn record_op_recv_read(
+    g: stelc.cfg.Cfg,
+    op: stelc.cfg.Op,
+    sp: u32,
+    mut out: Map<u32, bool>,
+) {
+    match op {
+        .Call { args, conventions, .. } => {
+            let is_read = args.len() > 0
+                && conventions.len() == args.len()
+                && conventions[0] is .View
+                && push_cfg_arg_is_read(g, args[0])
+            push_mark_recv_read(mut out, sp, if is_read { .Read } else { .MutOrMove })
+        }
+        .Intrinsic { row, args, .. } => {
+            let n = args.len()
+            let is_read = if n > 0
+                && stelc.intrinsics.accepts_id(row, n)
+                && push_cfg_arg_is_read(g, args[0])
+                && stelc.intrinsics.binder_at(row, n, 0) is .View
+            {
+                let info = stelc.intrinsics.row_at(row)
+                let op0 = stelc.intrinsics.operand_at(info, n, 0)
+                !stelc.intrinsics.writes_elements_at(info, op0)
+            } else {
+                false
+            }
+            push_mark_recv_read(mut out, sp, if is_read { .Read } else { .MutOrMove })
+        }
+        .Pure { args, .. } => {
+            if args.len() > 0 {
+                let is_read = push_cfg_arg_is_read(g, args[0])
+                push_mark_recv_read(mut out, sp, if is_read { .Read } else { .MutOrMove })
+            }
+        }
+        .Read { site, .. } => {
+            let si = stelc.Ordinal.index(site)
+            if si >= g.uses.rows.len() {
+                push_mark_recv_read(mut out, sp, .MutOrMove)
+            } else {
+                let u = g.uses.rows[si]
+                match u.how {
+                    .Mut => push_mark_recv_read(mut out, sp, .MutOrMove)
+                    .Move => {
+                        let pi = stelc.Ordinal.index(u.place)
+                        let whole_temp = pi < g.places.rows.len()
+                            && g.places.rows[pi].root is .Temp
+                            && g.places.rows[pi].steps.is_empty()
+                        if !whole_temp {
+                            push_mark_recv_read(mut out, sp, .MutOrMove)
+                        }
+                    }
+                    .Copy => push_mark_recv_read(mut out, sp, .Read)
+                    .View | .Value => ()
+                }
+            }
+        }
+        .Bind { site, .. } => {
+            let si = stelc.Ordinal.index(site)
+            if si >= g.uses.rows.len() || g.uses.rows[si].how is .Mut | .Move {
+                push_mark_recv_read(mut out, sp, .MutOrMove)
+            }
+        }
+        .Closure { captures, .. } => {
+            for ci in 0..captures.len() {
+                let si = stelc.Ordinal.index(captures[ci])
+                if si >= g.uses.rows.len() || g.uses.rows[si].how is .Mut | .Move {
+                    push_mark_recv_read(mut out, sp, .MutOrMove)
+                }
+            }
+        }
+        .SpliceMut => push_mark_recv_read(mut out, sp, .MutOrMove)
+        .Fill | .Make | .Assert | .Enter | .Leave | .ScopeEnd => ()
+    }
+}
+
+priv fn collect_graph_call_recv_read(
+    g: stelc.cfg.Cfg,
+    depth: u64,
+    mut out: Map<u32, bool>,
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    let op_n = std.num.min(g.ops.rows.len(), g.spans.rows.len())
+    for oi in 0..op_n {
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        record_op_recv_read(g, g.ops.rows[oi], sp, mut out)
+    }
+    for ci in 0..g.closures.rows.len() {
+        collect_graph_call_recv_read(g.closures.rows[ci].body, depth + 1, mut out)
+    }
+}
+
+/// Map each expression span in `checked` (`cfg`, `ops`, `step_cfg` via `each_checked_cfg`) and
+/// nested closures below `MAX_LINT_DEPTH` to whether every tracked op at that span only reads its
+/// receiver (`true`) or may mutate or move it (`false`), scanning `min(ops, spans)` rows per CFG
+/// with `record_op_recv_read`. Unvisited and ignored-only spans stay absent so callers fail closed.
+priv fn lint_cfg_call_recv_read(checked: stelc.Checked) -> Map<u32, bool> {
+    let out: Map<u32, bool> = Map.new()
+    each_checked_cfg(checked, { g => collect_graph_call_recv_read(g, 0, mut out) })
+    out
+}

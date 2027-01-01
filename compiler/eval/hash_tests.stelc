@@ -1,0 +1,14 @@
+namespace stelc.eval;
+
+test "canonical digest sort agrees with wire hex across words and duplicates" {
+    let z = stelc.zero_hash()
+    let hs: Vec<stelc.Hash> = [
+        stelc.Hash { a: 1, ..z }, stelc.Hash { b: 1, ..z }, stelc.Hash { c: 1, ..z },
+        stelc.Hash { d: 1, ..z }, z, stelc.Hash { a: 256, ..z }, stelc.Hash { d: 256, ..z }, z
+    ]
+    let hex = [hash_hex(h) for h in hs]
+    hex.sort_unstable()
+    let sorted = sort_hashes_canon(hs)
+    assert sorted.len() == hex.len()
+    for i in 0..hex.len() { assert hash_hex(sorted[i]) == hex[i] }
+}

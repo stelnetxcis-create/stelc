@@ -1,0 +1,62 @@
+# tools/ci-host-test-inputs.tsv - mandatory input roots for tests that either:
+#   1. reach repo files outside static reachability (for example copying `std/` via `drive_copy_std`
+#      or `copy_std_sources`, native C/editor assets, or cross-platform TLS-root siblings), or
+#   2. are deep differential/e2e suites that must stay selected even when `--max-files` trims
+#      distant transitive reverse-dependency tiers.
+#
+# Read by `stelc-dev ci select-tests` and CI `scope`. Blank lines and `#` comments are ignored.
+# Keep rows strictly sorted by `test` in LC_ALL=C order.
+#
+# Columns (tab-separated):
+#   test         repo-relative `.stelc` test path under the selector's scoped roots
+#   required_os  host OS required to run the test (`linux`, `macos`, `windows`, or `any`)
+#   input_roots  comma-separated repo-relative paths or globs (`*` = one segment, whole-segment `**` = any depth)
+#
+# test	required_os	input_roots
+compiler/check/call_closure_infer_tests.stelc	any	compiler/own/**
+compiler/drive/all_first_failure_e2e_tests.stelc	linux	std/**
+compiler/drive/asan_cache_e2e_tests.stelc	linux	std/**
+compiler/drive/build/incremental_diff_tests.stelc	any	compiler/drive/build/product/**,compiler/drive/env_knobs.stelc,compiler/drive/session/checkout/**,compiler/drive/test_run/graph.stelc,compiler/drive/test_run/replay.stelc,compiler/drive/test_run/verdicts.stelc,compiler/emit/build.stelc,compiler/emit/cc/objcache.stelc,compiler/emit/cc_digest.stelc,compiler/emit/direct/bucket/buf_facts.stelc,compiler/emit/direct/bucket/cache.stelc,compiler/emit/direct/leaves.stelc,compiler/emit/direct/leaves/**,compiler/emit/direct/publish.stelc,compiler/emit/direct/receipt.stelc,compiler/emit/direct/receipt/**,compiler/emit/frozen_ctx.stelc,compiler/emit/object_receipt.stelc,compiler/emit/shard/**,compiler/emit/std_archive.stelc,compiler/emit/std_archive/**,compiler/emit/unit_ir_cache.stelc,compiler/emit/unit_ir_cache/**,compiler/query/close.stelc,compiler/query/close/**,compiler/query/closed_bundle.stelc
+compiler/drive/build/ref_swap_tests.stelc	any	compiler/drive/build/product/**,compiler/drive/env_knobs.stelc,compiler/drive/session/checkout/**,compiler/drive/test_run/graph.stelc,compiler/drive/test_run/replay.stelc,compiler/drive/test_run/verdicts.stelc,compiler/emit/build.stelc,compiler/emit/cc/objcache.stelc,compiler/emit/cc_digest.stelc,compiler/emit/direct/bucket/buf_facts.stelc,compiler/emit/direct/bucket/cache.stelc,compiler/emit/direct/leaves.stelc,compiler/emit/direct/leaves/**,compiler/emit/direct/publish.stelc,compiler/emit/direct/receipt.stelc,compiler/emit/direct/receipt/**,compiler/emit/frozen_ctx.stelc,compiler/emit/object_receipt.stelc,compiler/emit/shard/**,compiler/emit/std_archive.stelc,compiler/emit/std_archive/**,compiler/emit/unit_ir_cache.stelc,compiler/emit/unit_ir_cache/**,compiler/query/close.stelc,compiler/query/close/**,compiler/query/closed_bundle.stelc
+compiler/drive/build/targets_tests.stelc	any	std/**
+compiler/drive/build_tests.stelc	linux	std/**
+compiler/drive/chan_unwind_tests.stelc	linux	std/**
+compiler/drive/cli/rewrite/idempotency_tests.stelc	any	releases/migrations/**,std/**/*.stelc
+compiler/drive/cli/rewrite/release_tests.stelc	any	releases/migrations/**
+compiler/drive/cli_tests.stelc	any	docs/guide/**
+compiler/drive/default_call_reach_tests.stelc	linux	std/**
+compiler/drive/derive_phantom_discard_e2e_tests.stelc	linux	std/**
+compiler/drive/generic_recursive_e2e_tests.stelc	linux	std/**
+compiler/drive/hash_wipe_tests.stelc	any	std/**,compiler/emit/**,compiler/llvm/**
+compiler/drive/race_ok_e2e_tests.stelc	linux	std/**
+compiler/drive/recursive_closure_e2e_tests.stelc	any	compiler/cfg/renames.stelc,compiler/link/inst_cfg.stelc,compiler/link/lift_cfg.stelc
+compiler/drive/rt_step_edge_tests.stelc	linux	std/**
+compiler/drive/stack_env_closure_tests.stelc	linux	std/**
+compiler/drive/std_derive_vm_parity_tests.stelc	linux	std/**
+compiler/drive/symbols_dwarf_cli_tests.stelc	any	compiler/llvm/metadata.stelc,compiler/llvm/variables.stelc
+compiler/drive/test_run/verdict_env_drift_tests.stelc	any	compiler/**/*.stelc,std/**/*.stelc
+compiler/drive/trait_defaults_tests.stelc	any	compiler/check/types/generic.stelc,compiler/check/types/traits.stelc,compiler/check/types/traits/**,compiler/own/**,compiler/query/stage/sig.stelc,compiler/query/stage/types.stelc,compiler/query/stage/types/**
+compiler/drive/vm_chars_const_e2e_tests.stelc	linux	std/**,compiler/eval/**
+compiler/drive/with_timeout_e2e_tests.stelc	linux	std/**
+compiler/drive_core/toolchain/link_toolchain_tests.stelc	any	tools/install/install.ps1
+compiler/emit/cache_key_prop_tests.stelc	any	compiler/bir/layout_hash.stelc,compiler/bir/layout_hash/**,compiler/bir/symbol_id.stelc,compiler/emit/cc/ir.stelc,compiler/emit/cc/objcache.stelc,compiler/emit/cc_digest.stelc,compiler/emit/dev/projection.stelc,compiler/emit/direct/bucket/buf_facts.stelc,compiler/emit/direct/bucket/cache.stelc,compiler/emit/direct/bucket/global_buf.stelc,compiler/emit/direct/leaves.stelc,compiler/emit/direct/leaves/**,compiler/emit/frozen_ctx.stelc,compiler/emit/glue.stelc,compiler/emit/object_receipt.stelc,compiler/emit/shard/**,compiler/emit/std_archive.stelc,compiler/emit/std_archive/filter.stelc,compiler/emit/types.stelc,compiler/emit/unit_ir_cache.stelc,compiler/emit/unit_ir_cache/**,compiler/query/closed_bundle.stelc
+compiler/emit/libllvm/locate_tests.stelc	any	tools/install/install.ps1
+compiler/emit/symbols_dwarf_tests.stelc	any	compiler/llvm/metadata.stelc,compiler/llvm/variables.stelc
+compiler/eval/vm_native_cleanup_tests.stelc	any	compiler/own/**
+compiler/ir/version_tests.stelc	any	compiler/ir/version.stelc,pkg/otel/attribute.stelc
+compiler/lint/cfg_facts_tests.stelc	any	compiler/lint/**/*.stelc
+compiler/lint/fake_test_tests.stelc	any	compiler/lint/rules/landmines.stelc,pkg/verify/**/*.stelc
+compiler/own/sig_crossing_tests.stelc	any	compiler/ingest/name_key.stelc,compiler/ingest/types.stelc
+compiler/rewrite/bytes_to_vec_tests.stelc	any	std/bytes.stelc,std/mem/buf_view_of.stelc,std/vec.stelc,std/vec/ops.stelc
+compiler/syntax/editor_drift_tests.stelc	any	compiler/syntax/parse/token/kinds.stelc,editors/**
+pkg/pty/cli_bash_complete_tests.stelc	any	std/cli/complete.stelc,std/cli/complete/bash.stelc
+pkg/ui/terminal/kitty_transfer_tests.stelc	any	pkg/ui/terminal/kitty_transfer.c
+std/crypto/secret_tests.stelc	linux	std/**
+std/rt/sync_tests.stelc	linux	std/**
+std/sort_tests.stelc	linux	std/**
+std/sync/shared_tests.stelc	linux	std/**
+std/sys/darwin_tls_roots_tests.stelc	any	std/sys/**/*tls_roots*.stelc
+std/sys/pal/win/tls_roots_tests.stelc	any	std/sys/**/*tls_roots*.stelc
+std/sys/tls_roots_tests.stelc	any	std/sys/**/*tls_roots*.stelc
+std/tape_tests.stelc	linux	std/**
+std/tasks_tests.stelc	linux	std/**

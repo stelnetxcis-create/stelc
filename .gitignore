@@ -1,0 +1,24 @@
+.stelc/
+.stelc-db/
+/scratch/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/sweep/
+*.db
+*.db-*
+target/
+__pycache__/
+._*
+.DS_Store
+/stelc
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+.env
+.env.*
+# Generated signature indexes (regenerate via: stelc-dev gen-std-sig [std|pkg])
+skills/stelc/std.sig
+skills/stelc/pkg.sig
