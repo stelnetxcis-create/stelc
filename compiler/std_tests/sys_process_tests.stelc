@@ -1,0 +1,104 @@
+namespace stelc.std_tests;
+
+priv fn sh_command(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd
+}
+
+priv fn run_io_error(cmd: std.sys.Command) -> std.sys.IoError needs { std.test.Asserts } {
+    let assert .Some(err) = try {
+        provide { std.sys.SystemProcess } { std.sys.Process.run(cmd)? }
+        Option<std.sys.IoError>.None
+    } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
+        std.sys.Nonzero => .None,
+    }
+    err
+}
+
+priv fn run_nonzero(cmd: std.sys.Command) -> std.sys.Output needs { std.test.Asserts } {
+    let assert .Some(out) = try {
+        provide { std.sys.SystemProcess } { std.sys.Process.run(cmd)? }
+        Option<std.sys.Output>.None
+    } catch {
+        std.sys.IoError => .None,
+        std.sys.Nonzero { output } => .Some(output),
+    }
+    out
+}
+
+/// std.sys.Process against real children: these tests spawn and wait on real programs on the host
+/// that runs them (Linux/macOS hosts have /usr/bin and /bin), so they measure the machine, not a fake,
+/// and their timings are generous rather than exact.
+test "the system layer runs a child and reads its output" {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/printf")
+    std.sys.arg(mut cmd, "ok")
+    let out: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd)? }
+    assert out.status is .Code { code: 0 }
+    assert out.stdout == "ok"
+    assert out.stderr == ""
+}
+
+test "a child that outlives its budget is killed and the run fails TimedOut" {
+    let cmd: std.sys.Command = std.sys.command("/bin/sleep")
+    std.sys.arg(mut cmd, "30")
+    std.sys.timeout(mut cmd, 300000000)
+    let started: u64 = std.rt.monotonic_ns()
+    let err = run_io_error(cmd)
+    assert err.kind is .TimedOut
+    assert err.path == "/bin/sleep"
+    let took_ns: u64 = std.rt.monotonic_ns() - started
+    assert took_ns < 10000000000
+}
+
+test "a child within its budget runs to its exit" {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/printf")
+    std.sys.arg(mut cmd, "fine")
+    std.sys.timeout(mut cmd, 30000000000)
+    let out: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd)? }
+    assert out.status is .Code { code: 0 }
+    assert out.stdout == "fine"
+}
+
+test "a child that exits non-zero fails Nonzero, carrying how it ended and everything it said" {
+    let out = run_nonzero(sh_command("echo out-part; echo err-part 1>&2; exit 7"))
+    assert out.status is .Code { code: 7 }
+    assert out.stdout == "out-part\n"
+    assert out.stderr == "err-part\n"
+}
+
+test "a child killed by a signal fails Nonzero, carrying the signal" {
+    let out = run_nonzero(sh_command("kill -9 $$$$"))
+    assert out.status is .Signal { number: 9 }
+}
+
+test "a program that cannot start fails IoError naming it" {
+    let err = run_io_error(std.sys.command("/no-such-dir/b2-no-such-program"))
+    assert err.kind is .NotFound
+    assert err.path == "/no-such-dir/b2-no-such-program"
+}
+
+test "run_status hands a non-zero exit and its output back as data" {
+    let cmd = sh_command("echo out-part; echo err-part 1>&2; exit 7")
+    let out: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+    assert out.status is .Code { code: 7 }
+    assert out.stdout == "out-part\n"
+    assert out.stderr == "err-part\n"
+}
+
+test "a file stream that fails before the spawn keeps what its file already holds" {
+    provide { std.os.Libc } {
+        let dir: str = std.os.temp_dir("/tmp", "b2-stream-probe")?
+        let kept: str = std.path.join(dir, "out.txt")
+        provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.write_text(kept, "keep")? }
+        let cmd: std.sys.Command = std.sys.command("/bin/echo")
+        cmd.stdout = std.sys.Stream.File { path: kept.clone() }
+        cmd.stderr = std.sys.Stream.File { path: "/no-such-dir/b2-no-such-stream" }
+        let _ = run_io_error(cmd)
+        let after: str = provide { std.sys.FsSys, std.sys.SystemFs } { std.sys.Fs.read_text(kept)? }
+        assert after == "keep"
+        std.os.remove_all(dir)?
+    }
+}

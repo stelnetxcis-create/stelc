@@ -1,0 +1,109 @@
+# stelc-test
+
+End-to-end `stelc test` latency, peak RSS, per-phase breakdown, and optional head-to-head rival
+benchmark suite, implemented in pure Stelc as `stelc-dev bench-stelc-test`
+(`apps/bdev/bench/stelc_test/`). Uses `std.sys.Clock.now()` monotonic nanosecond timing
+(`host.clock: "monotonic_ns"`) and bounded, signal-aware process-group execution for `--timeout`
+(no `SIGALRM`, `perl`, `awk`, `jq`, or Python).
+
+## Isolation & Methodology
+
+- **Clean staging:** Copies only committed `HEAD` files via `git archive` (uncommitted local edits are ignored; the staged commit SHA is recorded in `policy.corpus_commit`) into an isolated
+  scratch directory under normalized `TMPDIR` (falling back to a filtered worktree copy excluding `.stelc`/`.git`/`target`/`*.base`
+  when outside a git repo). Probe `.base` templates live outside the scanned workspace tree.
+- **Uninstrumented timing:** Timed `stelc test` invocations run **without** `--self-profile-json` so
+  profiler overhead never skews wall clock. Peak RSS (`peak_rss_mib`) and per-phase durations
+  (`phases_ms`) come from a separate untimed `--self-profile-json` probe (failing closed if missing
+  or malformed). `phases_ms` always includes the six base keys
+  `{check,emit,link,test_run,select,dispatch}` (`null` when absent), merged with every stage emitted
+  in the schema-1 `--self-profile-json` object plus `unattributed` when `unattributed_ns` is reported.
+- **Environment scrubbing:** Done before the timer starts. By default, all `STELC_*`
+  variables except `STELC_STD_STORE` are scrubbed (`--keep-env` preserves them for explicit matrix
+  runs, while keeping `STELC_DEV_STATS` unset outside untimed test probes), `LD_PRELOAD` /
+  `DYLD_INSERT_LIBRARIES` are unset, and a UTF-8 `LC_CTYPE` is preserved so UTF-8 tests (such as
+  `apps/bwc -m`) run accurately.
+- **Strict parity:** Every prime and sample parses the tool's actual summary line (not just exit
+  code), rejecting missing summaries, wrong counts, or violated cache/execution contracts.
+  Execution errors (`status: "error"`) are tracked separately from parity failures
+  (`status: "parity_failed"`).
+
+## Workloads
+
+| Case | Package | Prime | What it measures |
+|---|---|---|---|
+| `toml-cold-noload` | `pkg/toml` (pure) | none | Cold compile + run from fresh DB |
+| `toml-cold-load` | `pkg/toml` (pure) | `stelc load .` | Cold compile + run after load |
+| `toml-warm` | `pkg/toml` (pure) | `load` + `test` | Full-run verdict replay (`executed == 0`) |
+| `toml-edit-1` | `pkg/toml` (pure) | `load` + `test -k` | Single-line filtered test-source edit (`executed == 1`) |
+| `toml-edit-ws` | `pkg/toml` (pure) | `load` + `test -k` | Top-of-file comment edit after `namespace` (`executed == 0`) |
+| `bwc-cold-noload` | `apps/bwc` (mixed) | none | Cold mixed pure + host-effectful run |
+| `bwc-warm-noload` | `apps/bwc` (mixed) | `stelc test` | Repeat mixed run without prior load (tracks read-only cache cliff) |
+| `bwc-cold-load` | `apps/bwc` (mixed) | `stelc load .` | Cold mixed run after load |
+| `bwc-warm-load` | `apps/bwc` (mixed) | `load` + `test` | Repeat mixed run after load |
+| `bwc-edit-1` | `apps/bwc` (mixed) | `load` + `test -k` | Single-line filtered test-source edit in mixed app |
+| `bsed-cold` / `bsed-warm` / `bsed-edit-1` | `apps/bsed` + `pkg/regex` + `pkg/verify` | `load` (+ `test`) | Multi-package workspace (catches cohort shattering) |
+| `bjq-cold` / `bjq-warm` / `bjq-edit-1` | `apps/bjq` + `pkg/regex` + `pkg/verify` | `load` (+ `test`) | Larger multi-package workspace (`--profile full`) |
+| `batch-12-cold` | `batch12` (synthetic 12-file pure) | none | Cold compile + run from fresh DB, no prior load (`cold-noload`; via `--cases`) |
+| `batch-12-warm` | `batch12` (synthetic 12-file pure) | `load` + `test` | Full-run verdict replay after `stelc load .` (`warm-load`, `executed == 0`; via `--cases`) |
+| `batch-12-edit-1` | `batch12` (synthetic 12-file pure) | `load` + `test -k` | Single-line filtered test-source edit (`executed == 1`; via `--cases`) |
+| `self-edit-build` | `stelc-compiler` (staged repo) | `load --stage-only .` + `build --dev` | Repeated 1-line semantic delta rebuild of `compiler/drive/cli.stelc` (`stelc.drive.main`; skipped if absent; all `counts` keys `null`; via `--cases`) |
+| `rivals` (`--rivals`) | Matched 51-test pure LCG | per row | Cold, warm, and filtered 1-line test-source edit vs `cargo`, `go`, `zig`, `bun` |
+
+*Note on `edit-1`:* changes a single test line calling a stable helper with a new input and its
+precomputed constant expected output — measuring filtered test-source edit latency, not
+production-code invalidation.
+
+*Note on `--rivals`:* all 5 languages assert against precomputed integer constants (exact in `u64`,
+`uint64`, and IEEE-754 double). Rivals get isolated scratch `HOME`/`TMPDIR`/`XDG_CACHE_HOME` and
+scrubbed `RUSTFLAGS`/`RUSTC_WRAPPER`/`GOFLAGS`/`GOENV`/`GOWORK`/`LD_PRELOAD` (preserving installed
+`RUSTUP_HOME`/`CARGO_HOME`/`GOROOT`). Go's cold `GOCACHE` is pre-warmed with `go build std` so cold
+times reflect the project build (matching prebuilt std in Stelc, Rust, and Zig); Go warm hits are
+parsed from `go test -json` (`Cached: true`) and reported as cached rather than executed. Cargo runs
+`--lib --offline` (skipping doctests) with default concurrency unless `--cargo-jobs N` is passed.
+Stelc runs both raw (`warm`/`edit`, primed with one ordinary `stelc test`) and `postload`
+(`warm-postload`/`edit-postload`, primed with `stelc load .` + `stelc test`) side by side.
+
+## Usage
+
+```sh
+# Quick inner-loop check (toml + bwc)
+stelc-dev bench-stelc-test --stelc ./stelc --profile quick --runs 1
+
+# Head-to-head rivals (cargo, go, zig, bun; uninstalled or broken rivals auto-skip)
+stelc-dev bench-stelc-test --stelc ./stelc --rivals --runs 3 --out /tmp/rivals.json
+
+# Generate baseline and candidate reports, then compare via stelc-dev bench-run
+stelc-dev bench-run --suite stelc-test --stelc ./stelc-base --runs 3 --out /tmp/base.json
+stelc-dev bench-run --suite stelc-test --stelc ./stelc-new  --runs 3 --out /tmp/cand.json
+stelc-dev bench-run --compare /tmp/base.json /tmp/cand.json --fail-on-regression
+```
+
+### Optional flags & JSON fields
+
+- **`--warm-home`** (or `BENCH_STELC_TEST_WARM_HOME=0|1`): reuses one shared `HOME` across
+  `cold-noload` and `cold-load` Stelc cases instead of allocating a fresh `HOME` per cold repeat.
+  When any `*-cold*` case is selected, the shared `HOME` is primed once (untimed, outside all rows);
+  if priming fails, the harness logs a note and falls back to fresh `HOME`s for cold cases.
+  `policy.warm_home` records effective usage (`true` when enabled and priming succeeded or no
+  `*-cold*` case was selected; `false` otherwise). Each row records `home_mode`: `"fresh"`,
+  `"warm"`, or `null` (skipped `self-edit-build` and non-Stelc rival rows); `cold-noload` /
+  `cold-load` rows report `"warm"` only when `--warm-home` is active, `warm-*` / `edit-*` /
+  `self-edit-build` / Stelc
+  warm and edit rival rows report `"warm"`, and `rival-50-cold-stelc` always uses `"fresh"`.
+- **`--dev-stats`**: sets `STELC_DEV_STATS` on untimed `--self-profile-json` test probes only, including
+  untimed `--self-profile-json` probes on Stelc rival rows (never on timed Stelc runs, `--warm-home`
+  priming, `self-edit-build`, or external non-Stelc rival runs, because `STELC_DEV_STATS` bypasses the
+  build-product cache). When an untimed probe passes parity and writes a non-empty
+  `.declines` sidecar or `STELC_DEV_STATS` file, the row includes
+  `dev_declines: { count, lines, complete, source }` (total lines and deduplicated lines; omitted
+  otherwise), preferring a non-blank `.declines` sidecar (`source: "declines_sidecar"`,
+  `complete: true`) and otherwise filtering `decline=` lines from the single-line
+  `STELC_DEV_STATS` file (`source: "last_stats_line"`, `complete: false`).
+- **`--fsync-probe`**: runs a 50-sample 4 KiB write and `std.sys.Fs.sync(..., .Stable)` probe
+  (`fsync` on Linux, `fcntl(F_FULLFSYNC)` on macOS) and attaches
+  `host.fsync_probe: { samples: 50, median_ms, p95_ms }` (`null` if unavailable or failed; omitted
+  unless `--fsync-probe` is passed).
+
+Set `BENCH_STELC_TEST_PROFILE` (`quick`/`default`/`full`), `BENCH_STELC_TEST_CASES`,
+`BENCH_STELC_TEST_RIVALS` (`0`/`1`), or `BENCH_STELC_TEST_WARM_HOME` (`0`/`1`) when invoking
+through `stelc-dev bench-run`.

@@ -1,0 +1,7 @@
+/// The workspace's own program: the `stelc` binary, built from its members.
+Package {
+    name: "stelc"
+    entry: "stelc.drive.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+}

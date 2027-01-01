@@ -1,0 +1,231 @@
+namespace stelc.derive;
+
+/// The hand `construct_name` table that stelc.Name replaced, frozen as it was at its last commit,
+/// as (variant, spelling) pairs. `tools/par` and the censuses read these strings byte for byte.
+pub fn old_construct_names() -> Vec<(stelc.Construct, str)> {
+    [
+        (stelc.Construct.For, "for"),
+        (stelc.Construct.Assign, "assign"),
+        (stelc.Construct.ByteSlice, "byte_slice"),
+        (stelc.Construct.Is, "is"),
+        (stelc.Construct.Destructure, "destructure"),
+        (stelc.Construct.Assert, "assert"),
+        (stelc.Construct.Region, "region"),
+        (stelc.Construct.Provide, "provide"),
+        (stelc.Construct.Scope, "scope"),
+        (stelc.Construct.FailValue, "fail_value"),
+        (stelc.Construct.Quote, "quote"),
+        (stelc.Construct.Guard, "guard"),
+        (stelc.Construct.VariantType, "variant_type"),
+        (stelc.Construct.FieldDefault, "field_default"),
+        (stelc.Construct.IndexNominal, "index_nominal"),
+        (stelc.Construct.Requires, "requires"),
+        (stelc.Construct.IntrinsicFails, "intrinsic_fails"),
+        (stelc.Construct.GroupMember, "group_member"),
+        (stelc.Construct.DefKind, "def_kind"),
+        (stelc.Construct.IntrinsicBody, "intrinsic_body"),
+        (stelc.Construct.GenericTrait, "generic_trait"),
+        (stelc.Construct.BareParamImpl, "bare_param_impl"),
+        (stelc.Construct.AmbiguousImpl, "ambiguous_impl"),
+        (stelc.Construct.UnboundImplParam, "unbound_impl_param"),
+        (stelc.Construct.TraitOpForm, "trait_op_form"),
+        (stelc.Construct.TraitPath, "trait_path"),
+        (stelc.Construct.ImplDepth, "impl_depth"),
+        (stelc.Construct.ImplCall, "impl_call"),
+        (stelc.Construct.Refinement, "refinement"),
+        (stelc.Construct.UnsignedDep, "unsigned_dep"),
+        (stelc.Construct.FnTypeFrom, "fn_type_from"),
+        (stelc.Construct.TypeForm, "type_form"),
+        (stelc.Construct.Totality, "totality"),
+        (stelc.Construct.Malformed, "malformed")
+    ]
+}
+
+/// The hand `code_name` table that stelc.Name replaced, frozen as (code, spelling) pairs.
+pub fn old_code_names() -> Vec<(stelc.Code, str)> {
+    [
+        (stelc.Code.StoreError, "store_error"),
+        (stelc.Code.InternalError, "internal_error"),
+        (stelc.Code.UnsupportedDefKind, "unsupported_def_kind"),
+        (stelc.Code.UnsupportedType, "unsupported_type"),
+        (stelc.Code.UnsupportedPattern, "unsupported_pattern"),
+        (stelc.Code.InvalidIntrinsicSignature, "invalid_intrinsic_signature"),
+        (stelc.Code.TypeMismatch, "type_mismatch"),
+        (stelc.Code.InvalidOperator, "invalid_operator"),
+        (stelc.Code.UnknownField, "unknown_field"),
+        (stelc.Code.MissingStructField, "missing_struct_field"),
+        (stelc.Code.ExtraStructField, "extra_struct_field"),
+        (stelc.Code.InvalidIndexType, "invalid_index_type"),
+        (stelc.Code.InvalidPlace, "invalid_place"),
+        (stelc.Code.CannotMutateImmutableBorrow, "cannot_mutate_immutable_borrow"),
+        (stelc.Code.SealedFieldWrite, "sealed_field_write"),
+        (stelc.Code.MoveFromIndex, "move_from_index"),
+        (stelc.Code.InvalidInoutArgument, "invalid_inout_argument"),
+        (stelc.Code.AliasedCallArguments, "aliased_call_arguments"),
+        (stelc.Code.AliasedLoopSource, "aliased_loop_source"),
+        (stelc.Code.UseAfterMove, "use_after_move"),
+        (stelc.Code.RegionEscapeReturn, "region_escape_return"),
+        (stelc.Code.RegionEscapeAssign, "region_escape_assign"),
+        (stelc.Code.RegionEscapeLoopControl, "region_escape_loop_control"),
+        (stelc.Code.WorkerViolation, "worker_violation"),
+        (stelc.Code.TotalityViolation, "totality_violation"),
+        (stelc.Code.ContractViolationStatic, "contract_violation_static"),
+        (stelc.Code.LoopArityMismatch, "loop_arity_mismatch"),
+        (stelc.Code.LoopBreakTypeMismatch, "loop_break_type_mismatch"),
+        (stelc.Code.ForBreakValueWithoutElse, "for_break_value_without_else"),
+        (stelc.Code.LoopFallthrough, "loop_fallthrough"),
+        (stelc.Code.InfiniteLoopWithoutType, "infinite_loop_without_type"),
+        (stelc.Code.NonExhaustiveMatch, "non_exhaustive_match"),
+        (stelc.Code.UnreachableMatchArm, "unreachable_match_arm"),
+        (stelc.Code.InvalidConstExpression, "invalid_const_expression"),
+        (stelc.Code.ArgumentArityMismatch, "argument_arity_mismatch"),
+        (stelc.Code.ConventionMismatch, "convention_mismatch"),
+        (stelc.Code.LinearCopy, "linear_copy"),
+        (stelc.Code.LinearNotConsumed, "linear_not_consumed"),
+        (stelc.Code.ServiceWiring, "service_wiring"),
+        (stelc.Code.LayerServiceMismatch, "layer_service_mismatch"),
+        (stelc.Code.LayerCapturesBorrow, "layer_captures_borrow"),
+        (stelc.Code.MissingProvider, "missing_provider"),
+        (stelc.Code.AmbiguousProvider, "ambiguous_provider"),
+        (stelc.Code.ProviderCycle, "provider_cycle"),
+        (stelc.Code.InvalidErrorType, "invalid_error_type"),
+        (stelc.Code.UnhandledFailure, "unhandled_failure"),
+        (stelc.Code.UndeclaredFailure, "undeclared_failure"),
+        (stelc.Code.UnreachableCatchArm, "unreachable_catch_arm"),
+        (stelc.Code.UntypedLiteral, "untyped_literal"),
+        (stelc.Code.LiteralOutOfRange, "literal_out_of_range"),
+        (stelc.Code.TraitImpl, "trait_impl"),
+        (stelc.Code.DeriveAttr, "derive_attr"),
+        (stelc.Code.TypeArgument, "type_argument"),
+        (stelc.Code.DotCall, "dot_call"),
+        (stelc.Code.SecondClassClosure, "second_class_closure"),
+        (stelc.Code.ExternSignature, "extern_signature"),
+        (stelc.Code.RefutableLet, "refutable_let"),
+        (stelc.Code.LetElseFallsThrough, "let_else_falls_through"),
+        (stelc.Code.UnboundName, "unbound_name"),
+        (stelc.Code.UnclosedDelimiter, "unclosed_delimiter"),
+        (stelc.Code.OldSyntax, "old_syntax"),
+        (stelc.Code.UnterminatedString, "unterminated_string"),
+        (stelc.Code.DuplicateDefinition, "duplicate_definition"),
+        (stelc.Code.NotBuiltYet, "not_built_yet"),
+        (stelc.Code.LiveView, "live_view"),
+        (stelc.Code.CallAliases, "call_aliases"),
+        (stelc.Code.ViewEscapes, "view_escapes"),
+        (stelc.Code.CopyOfHandle, "copy_of_handle"),
+        (stelc.Code.MutPlaceEmpty, "mut_place_empty"),
+        (stelc.Code.OwnershipUncertified, "ownership_uncertified"),
+        (stelc.Code.Syntax, "syntax_error")
+    ]
+}
+
+/// The stage-gap Constructs added after the hand table was frozen: each names one piece of work
+/// a stage does not handle yet, and the censuses read the spelling. Pinned, not derived twice.
+pub fn stage_construct_names() -> Vec<(stelc.Construct, str)> {
+    [
+        (stelc.Construct.FieldBorn, "field_born"),
+        (stelc.Construct.ForeignOpMix, "foreign_op_mix"),
+        (stelc.Construct.Todo, "todo"),
+        (stelc.Construct.BundleItems, "bundle_items"),
+        (stelc.Construct.ImplOps, "impl_ops"),
+        (stelc.Construct.Layer, "layer"),
+        (stelc.Construct.LayerStep, "layer_step"),
+        (stelc.Construct.CalleeFacts, "callee_facts"),
+        (stelc.Construct.SharedNode, "shared_node"),
+        (stelc.Construct.FixedPoint, "fixed_point"),
+        (stelc.Construct.LinkRuntime, "link_runtime"),
+        (stelc.Construct.PrintLiteral, "print_literal"),
+        (stelc.Construct.PrintName, "print_name"),
+        (stelc.Construct.PrintDerived, "print_derived"),
+        (stelc.Construct.PrintBinder, "print_binder"),
+        (stelc.Construct.WriteShape, "write_shape"),
+        (stelc.Construct.WriteExpansion, "write_expansion"),
+        (stelc.Construct.WriteControl, "write_control"),
+        (stelc.Construct.WriteCall, "write_call"),
+        (stelc.Construct.ForeignDeclaration, "foreign_declaration"),
+        (stelc.Construct.InvalidBir, "invalid_bir"),
+        (stelc.Construct.TraitObject, "trait_object")
+    ]
+}
+
+/// The Codes added after the hand table was frozen (`codes.stelc`).
+pub fn late_code_names() -> Vec<(stelc.Code, str)> {
+    [
+        (stelc.Code.NotCopyable, "not_copyable"),
+        (stelc.Code.ReservedCopy, "reserved_copy"),
+        (stelc.Code.MovedReadParam, "moved_read_param"),
+        (stelc.Code.InvalidRepr, "invalid_repr"),
+        (stelc.Code.JumpOutOfDefer, "jump_out_of_defer"),
+        (stelc.Code.EffectKindMismatch, "effect_kind_mismatch"),
+        (stelc.Code.LoopMoveCapture, "loop_move_capture"),
+        (stelc.Code.BlockExpand, "block_expand"),
+        (stelc.Code.MissingRuntime, "missing_runtime"),
+        (stelc.Code.Emit, "emit"),
+        (stelc.Code.ManifestRefused, "manifest_refused"),
+        (stelc.Code.TypedHole, "typed_hole"),
+        (stelc.Code.InvalidCopy, "invalid_copy"),
+        (stelc.Code.OrphanImpl, "orphan_impl"),
+        (stelc.Code.OverlappingImpl, "overlapping_impl"),
+        (stelc.Code.InvalidPatternGuard, "invalid_pattern_guard"),
+        (stelc.Code.TestEngineUnavailable, "test_engine_unavailable"),
+        (stelc.Code.BlanketImpl, "blanket_impl"),
+        (stelc.Code.PrivacyViolation, "privacy_violation"),
+        (stelc.Code.SealedFieldRead, "sealed_field_read"),
+        (stelc.Code.DbgInExternal, "dbg_in_external"),
+        (stelc.Code.UndeclaredDep, "undeclared_dep"),
+    ]
+}
+
+test "every Construct of the old construct_name table prints the same name" {
+    let rows = old_construct_names()
+    let wrong: Vec<str> = []
+    for (c, text) in rows { if stelc.Name.name(c) != text { wrong.push(text.clone()) } }
+    assert rows.len() == 34
+    assert wrong.len() == 0
+}
+
+test "every Feature prints its old feature_name, a Construct as construct: <name>" {
+    let plain: Vec<(stelc.Feature, str)> = [(stelc.Feature.Generics, "generics"), (stelc.Feature.TraitCall, "trait_call"), (stelc.Feature.Closure, "closure"), (stelc.Feature.Service, "service"), (stelc.Feature.Region, "borrowed_view"), (stelc.Feature.Concurrency, "concurrency"), (stelc.Feature.ConstCall, "const_call"), (stelc.Feature.Effects, "effects"), (stelc.Feature.Budget, "budget"), (stelc.Feature.Ownership, "ownership"), (stelc.Feature.Other, "other")]
+    let wrong: Vec<str> = []
+    for (f, text) in plain { if stelc.feature_name(f) != text { wrong.push(text.clone()) } }
+    for (c, text) in old_construct_names() { if stelc.feature_name(stelc.Feature.Construct { what: c }) != "construct: ${text}" { wrong.push(text.clone()) } }
+    assert wrong.len() == 0
+}
+
+test "the Construct and Code tables are one row per variant" {
+    let constructs: Vec<(stelc.Construct, str)> = []
+    for (c, text) in old_construct_names() { constructs.push((c, text.clone())) }
+    for (c, text) in stage_construct_names() { constructs.push((c, text.clone())) }
+    let wrong: Vec<str> = []
+    let seen_constructs: Set<str> = Set.new()
+    for (c, text) in constructs {
+        if stelc.feature_name(.Construct { what: c }) != "construct: ${text}" {
+            wrong.push(text.clone())
+        }
+        let _ = seen_constructs.insert_str_view(text)
+    }
+    let codes = old_code_names()
+    for (c, text) in late_code_names() { codes.push((c, text.clone())) }
+    let bad: Vec<str> = []
+    let seen_codes: Set<str> = Set.new()
+    for (c, text) in codes {
+        if stelc.code_name(c) != text {
+            bad.push(text.clone())
+        }
+        let _ = seen_codes.insert_str_view(text)
+    }
+    assert constructs.len() == std.Variants.count<stelc.Construct>()
+    assert codes.len() == std.Variants.count<stelc.Code>()
+    assert wrong.len() == 0
+    assert bad.len() == 0
+    assert seen_constructs.len() == constructs.len()
+    assert seen_codes.len() == codes.len()
+}
+
+test "every Code of the old code_name table prints the same name, Syntax as syntax_error" {
+    let rows = old_code_names()
+    let wrong: Vec<str> = []
+    for (c, text) in rows { if stelc.code_name(c) != text { wrong.push(text.clone()) } }
+    assert rows.len() == 71
+    assert wrong.len() == 0
+    assert stelc.code_name(stelc.Code.Syntax) == "syntax_error"
+}

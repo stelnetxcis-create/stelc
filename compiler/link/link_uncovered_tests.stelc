@@ -1,0 +1,58 @@
+namespace stelc.link;
+
+test "an uncovered hash names each unit that references it, or says no unit does" {
+    let caller = stelc.Hash { a: 611, b: 0, c: 0, d: 0 }
+    let missing = stelc.Hash { a: 612, b: 0, c: 0, d: 0 }
+    let lu = LinkUnit { id: caller, unit: library_caller(caller)?, refs: [Option.Some(caller), Option.Some(missing), Option<stelc.Hash>.None] }
+    assert link_uncovered_reason(missing, [lu]) == "link_uncovered (rule 119): #612 is referenced but placed nowhere; named by #611"
+    assert link_uncovered_reason(missing, []) == "link_uncovered (rule 119): #612 is referenced but placed nowhere; named by no unit (a constant or runtime table)"
+}
+
+priv fn quote_def_fn(dst_ty: u32) -> compiler.BirFunction {
+    frt_op_fn(
+        [.QuoteDef { dst: 0, ref_id: 1 }, .Const { dst: 1, value: .Unit }], [dst_ty, 0], 0, 1,
+    )
+}
+
+test "quoted definitions link as identities without a runtime body" {
+    let caller = stelc.Hash { a: 613, b: 0, c: 0, d: 0 }
+    let handle = stelc.ingest.slot_target_handle(stelc.ingest.Target.Follow { lineage: stelc.ingest.Lineage { hi: 3, lo: 9 } })
+    let def_ty = stelc.Hash { a: 614, b: 0, c: 0, d: 0 }
+    let u = handoff_fn_unit(
+        caller, quote_def_fn(2),
+        [.Unit, .Scalar { scalar: .U64 }, .Struct { def: 2 }],
+        [.Here, .QuoteDef { slot: 0 }, cb_slot(1)],
+    )?
+    let env = library_env([caller])
+    stelc.Sigs.push_instance(mut env, def_ty, stelc.Sig { hash: def_ty, generics: [], types: stelc.Types { nodes: [stelc.TyNode.Int { signed: false, bits: 64 }] }, node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 3, b: 9 }, fields: [stelc.SigField { name: "id", ty: stelc.Ordinal.of(0), private: false, has_default: false }], ownership: stelc.DeclOwnership.Affine } }, [])
+    let lu = LinkUnit { id: caller, unit: u, refs: [Option.Some(caller), Option.Some(handle), Option.Some(def_ty)] }
+    let raw = link_library([lu], env, Option.None)?
+    let decoded = compiler.decode_version(raw.view_of(), compiler.WIRE_VERSION)?
+    assert decoded.module.functions.len() == 1
+    assert (for r in decoded.module.refs { if r is compiler.BirRef.Lineage { lin } && lin.hi == 3 && lin.lo == 9 { break true } } else { false })
+}
+
+test "a quoted definition whose handle carries no lineage refuses instead of naming its content" {
+    let caller = stelc.Hash { a: 615, b: 0, c: 0, d: 0 }
+    let pinned = stelc.Hash { a: 616, b: 0, c: 0, d: 0 }
+    let u = handoff_fn_unit(
+        caller, quote_def_fn(1), [.Unit, .Scalar { scalar: .U64 }], [.Here, .QuoteDef { slot: 0 }],
+    )?
+    let lu = LinkUnit { id: caller, unit: u, refs: [Option.Some(caller), Option.Some(pinned)] }
+    assert try { link_library([lu], library_env([caller]), Option.None)?; false } catch {
+        compiler.BodyGap { reason } => reason.contains("rule 140")
+        _ => ?
+    }
+}
+
+test "remap_type keeps a closure's forwards_fails and remaps a Mut element" {
+    let map: Vec<u32> = [3u32, 2, 1, 0]
+    let refs: Vec<Option<u32>> = []
+    let fallible = remap_type(compiler.BirTypeNode.Closure { params: [compiler.BirFnParam { ty: 1, convention: compiler.ParamConvention.Move }], ret: 2, forwards_fails: true }, map, refs)?
+    assert fallible is .Closure { params, ret, forwards_fails }
+        && forwards_fails && ret == 1u32 && params.len() == 1 && params[0].ty == 2u32
+    let plain = remap_type(compiler.BirTypeNode.Closure { params: [], ret: 3, forwards_fails: false }, map, refs)?
+    assert plain is .Closure { forwards_fails, .. } && !forwards_fails
+    let moved = remap_type(compiler.BirTypeNode.Mut { elem: 0 }, map, refs)?
+    assert moved is compiler.BirTypeNode.Mut { elem } && elem == 3u32
+}

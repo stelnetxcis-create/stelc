@@ -1,0 +1,425 @@
+namespace stelc.codec
+
+/// A definition with one open reference, so the shortest non-self reference is one wire byte
+/// (`DEF_REF_TAG_OPEN`) and the floors below are their true minima.
+pub fn floor_def() -> stelc.Def {
+    let d = empty_def()
+    d.refs = [stelc.DefRef.Open]
+    d.types.push(std.meta.TyNode.Unit)
+    d
+}
+
+priv fn encoded_len(write: (mut Vec<u8>) -> () fails E) -> u64 fails E {
+    let out: Vec<u8> = []
+    write(mut out)?
+    out.len()
+}
+
+@derive(Copy)
+priv enum Subdecoder {
+    Type, Pattern, Expr, FromSteps, Params, TypeParams, RefSet, Attrs, AttrArg, AttrArgs,
+}
+
+priv fn read_malformed_at(kind: Subdecoder, bs: [u8]) -> Option<u64> {
+    let r = Reader {}
+    let d = empty_def()
+    try {
+        match kind {
+            .Type => { let _ = read_type(bs, mut r, mut d)? }
+            .Pattern => { let _ = read_pattern(bs, mut r, mut d)? }
+            .Expr => { let _ = read_expr(bs, mut r, mut d)? }
+            .FromSteps => { let _ = read_from_steps(bs, mut r, 0)? }
+            .Params => { let _ = read_params(bs, mut r, mut d)? }
+            .TypeParams => { let _ = read_type_params(bs, mut r, mut d, 0)? }
+            .RefSet => { let _ = read_ref_set(bs, mut r, mut d)? }
+            .Attrs => { let _ = read_attrs(bs, mut r, mut d)? }
+            .AttrArg => { let _ = read_attr_arg(bs, mut r, mut d)? }
+            .AttrArgs => { let _ = read_attr_args(bs, mut r, mut d)? }
+        }
+        .None
+    } catch { Malformed { at } => .Some(at), Unsupported { .. } => .None }
+}
+
+priv fn bool_attr_arg(move key: str, value: bool) -> std.meta.AttrArg {
+    std.meta.AttrArg { key, value: std.meta.AttrValue.Bool { value } }
+}
+
+priv fn roundtrip_attr_args(
+    d: stelc.Def, args: Vec<std.meta.AttrArg>,
+) -> (u64, Vec<std.meta.AttrArg>) needs { std.test.Asserts } fails { Malformed, Unsupported } {
+    let out: Vec<u8> = []
+    put_attr_args(d, args, mut out)?
+    let r = Reader {}
+    let da = empty_def()
+    let back = read_attr_args(out.view_of(), mut r, mut da)?
+    std.test.assert_msg(r.at == out.len(), "attr args n=${args.len()} did not consume wire")
+    let again: Vec<u8> = []
+    put_attr_args(d, back, mut again)?
+    std.test.assert_msg(again == out, "attr args n=${args.len()} re-encode mismatch")
+    (out.len(), back)
+}
+
+priv fn put_attr_args_malformed(d: stelc.Def, args: Vec<std.meta.AttrArg>) -> bool {
+    let out: Vec<u8> = []
+    try { put_attr_args(d, args, mut out)?; false }
+        catch { Malformed { .. } => true, Unsupported { .. } => false }
+}
+
+priv fn raw_attr_args_wire(d: stelc.Def, args: [std.meta.AttrArg]) -> Vec<u8>
+    fails { Malformed, Unsupported } {
+    let out: Vec<u8> = []
+    put_le(mut out, args.len(), 4)
+    for a in args { put_attr_arg_leading(d, a, mut out)? }
+    out
+}
+
+/// Each count floor is a hand-computed minimum wire length, and `nominal_count` refuses a count
+/// whose items cannot fit, so an over-estimate refuses a *valid* stream. Encoding one minimal
+/// instance of each row pins the constant to the encoder rather than to its comment. `AttrArg` and
+/// `AttrValue` live in `compiler/syntax/items.stelc`, the hand-written `Def*` and `Type*` row
+/// structs live in `compiler/def.stelc`, and their wire encoding orders live in
+/// `compiler/codec/nominal.stelc` and `compiler/codec/signature.stelc`.
+test "each count floor equals its minimal wire length" {
+    let d = floor_def()
+    let arg = bool_attr_arg("a", false)
+    assert encoded_len({ mut out => put_attr_arg(d, arg, mut out)? })? == FLOOR_ATTR_ARG + 1
+    let leading: Vec<std.meta.AttrArg> = [bool_attr_arg("", false)]
+    assert encoded_len({ mut out => put_attr_args(d, leading, mut out)? })? == 4 + FLOOR_ATTR_ARG
+    let attr = stelc.DefAttr { owner: std.meta.Def { id: 0 }, args: [] }
+    assert encoded_len({ mut out => put_attr(d, attr, mut out)? })? == FLOOR_ATTR
+    let field = stelc.DefField { name: "a", ty: std.meta.Ty { id: 0 }, born: Option.None, attrs: [], private: false, default: Option.None }
+    assert encoded_len({ mut out => put_nominal_field(d, 0, field, mut out)? })? == FLOOR_FIELD
+    let variant = stelc.DefVariant { name: "a", private: false, fields: [], attrs: [] }
+    assert encoded_len({ mut out => put_nominal_variant(d, variant, mut out)? })? == FLOOR_VARIANT
+    let params: Vec<stelc.TypeParam> = [stelc.TypeParam { bounds: [] }]
+    assert encoded_len({ mut out => put_type_params(d, params, mut out)? })? == 4 + FLOOR_TYPE_PARAM
+    let bound = stelc.TypeParam { bounds: [stelc.TypeBound { target: std.meta.Def { id: 0 }, args: [] }] }
+    let bound_len = encoded_len({ mut out => put_type_params(d, [bound.clone()], mut out)? })?
+    assert bound_len == 4 + 4 + FLOOR_TYPE_BOUND
+}
+
+test "leading unlabeled attribute arg round-trips only at index 0 and rejects Fn" {
+    let d = floor_def()
+    let vals: Vec<std.meta.AttrValue> = [
+        std.meta.AttrValue.Bool { value: false },
+        std.meta.AttrValue.Int { value: 42 },
+        std.meta.AttrValue.Str { value: "/{id}" },
+        std.meta.AttrValue.Variant { name: "Get" },
+    ]
+    // Standalone (n == 1), followed by one keyed arg (n == 2), and past the linear cap (n == 13).
+    for v in vals {
+        let lead = std.meta.AttrArg { key: "", value: v.clone() }
+        let (one_len, back) = roundtrip_attr_args(d, [lead.clone()])?
+        assert one_len >= 4 + FLOOR_ATTR_ARG && back.len() == 1u64 && back[0].key == ""
+
+        let (_, back2) = roundtrip_attr_args(d, [lead.clone(), bool_attr_arg("k", true)])?
+        assert back2.len() == 2u64 && back2[0].key == "" && back2[1].key == "k"
+        assert back2[1].value is std.meta.AttrValue.Bool { value: true }
+
+        let many: Vec<std.meta.AttrArg> = [lead]
+        for i: u64 in 1..13 { many.push(bool_attr_arg("k$i", (i % 2) == 0)) }
+        let (_, back3) = roundtrip_attr_args(d, many)?
+        assert back3.len() == 13u64 && back3[0].key == "" && back3[12].key == "k12"
+    }
+
+    // Truncated 12-byte buffer for count 1 leaves 8 payload bytes, below the 9-byte floor.
+    assert read_malformed_at(.AttrArgs, [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == .Some(0)
+
+    // Standalone put_attr_arg / read_attr_arg still reject an empty key.
+    let empty_arg = bool_attr_arg("", false)
+    let standalone: Vec<u8> = []
+    assert try { put_attr_arg(d, empty_arg, mut standalone)?; false } catch { Malformed { at } => at == 0, Unsupported { .. } => false }
+    assert read_malformed_at(.AttrArg, [0u8, 0, 0, 0, 0, 0, 0, 0, 0]) == .Some(0)
+
+    // Non-leading empty keys fail Malformed in put_attr_args and read_attr_args.
+    let empty_empty: Vec<std.meta.AttrArg> = [empty_arg.clone(), empty_arg.clone()]
+    assert put_attr_args_malformed(d, [bool_attr_arg("a", true), empty_arg.clone()])
+    assert put_attr_args_malformed(d, empty_empty)
+    let wire1 = raw_attr_args_wire(d, [bool_attr_arg("a", true), bool_attr_arg("", true)])?
+    assert read_malformed_at(.AttrArgs, wire1.view_of()) is .Some
+    assert read_malformed_at(.AttrArgs, raw_attr_args_wire(d, empty_empty.view_of())?) is .Some
+
+    // Index 12 (n == 13 branch): empty key after the leading slot is rejected on put and read.
+    let bad13: Vec<std.meta.AttrArg> = [empty_arg.clone()]
+    for i: u64 in 1..12 { bad13.push(bool_attr_arg("b$i", false)) }
+    bad13.push(empty_arg.clone())
+    assert put_attr_args_malformed(d, bad13)
+    assert read_malformed_at(.AttrArgs, raw_attr_args_wire(d, bad13.view_of())?) is .Some
+
+    // Leading empty key with a Fn value fails Malformed on put and read.
+    let fn_arg = std.meta.AttrArg { key: "", value: std.meta.AttrValue.Fn { def: std.meta.Def { id: 0 } } }
+    assert put_attr_args_malformed(d, [fn_arg])
+    assert read_malformed_at(.AttrArgs, [1u8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4]) == .Some(8)
+}
+
+test "single DEF_REF_TAG_OPEN attr list and standalone type_params round-trip at 5-byte floor" {
+    assert FLOOR_ATTR == 5 && FLOOR_TYPE_BOUND == 5
+    let d = floor_def()
+    let open = std.meta.Def { id: 0 }
+
+    let attrs_out: Vec<u8> = []
+    put_attrs(d, [stelc.DefAttr { owner: open, args: [] }], mut attrs_out)?
+    assert attrs_out.len() == 4 + FLOOR_ATTR
+    let ra = Reader {}
+    let da = empty_def()
+    let attrs_back = read_attrs(attrs_out.view_of(), mut ra, mut da)?
+    assert ra.at == attrs_out.len() && attrs_back.len() == 1 && attrs_back[0].args.len() == 0
+    assert da.refs[attrs_back[0].owner.id] is stelc.DefRef.Open
+    assert read_malformed_at(.Attrs, attrs_out.view_of()[0u64..attrs_out.len() - 1]) == .Some(0)
+
+    let tp_out: Vec<u8> = []
+    put_type_params(d, [stelc.TypeParam { bounds: [stelc.TypeBound { target: open, args: [] }], linear: false }], mut tp_out)?
+    assert tp_out.len() == 4 + 4 + FLOOR_TYPE_BOUND
+    let rt = Reader {}
+    let dt = empty_def()
+    let tp_back = read_type_params(tp_out.view_of(), mut rt, mut dt, 0)?
+    assert rt.at == tp_out.len() && tp_back.len() == 1 && tp_back[0].bounds.len() == 1
+    assert tp_back[0].bounds[0].args.len() == 0 && dt.refs[tp_back[0].bounds[0].target.id] is stelc.DefRef.Open
+    assert read_malformed_at(.TypeParams, tp_out.view_of()[0u64..tp_out.len() - 1]) == .Some(4)
+}
+
+/// The general from-clause form is the only one these floors bound: a single-valued clause takes
+/// the compact forms. Two rows cost the 5-byte tag and count, a `Result` row is the row floor and a
+/// parameter row is a root tag plus its index and a flag.
+test "each from-clause floor equals its minimal wire length" {
+    let result = std.meta.FromRow { root: std.meta.Escaping.Result, origins: [] }
+    let param = std.meta.FromRow { root: std.meta.Escaping.Param { index: 0 }, origins: [] }
+    let row_out: Vec<u8> = []
+    put_from_clause(std.meta.FromClause { rows: [result, param] }, 1, mut row_out)?
+    assert row_out.len() == 5 + FLOOR_FROM_ROW + 6
+    let place = std.meta.Source { selection: std.meta.Selection.Place, param: 0, steps: [] }
+    let sourced = std.meta.FromRow { root: std.meta.Escaping.Result, origins: [place] }
+    let src_out: Vec<u8> = []
+    put_from_clause(std.meta.FromClause { rows: [sourced] }, 1, mut src_out)?
+    assert src_out.len() == 5 + 1 + 1 + 4 + FLOOR_FROM_SOURCE
+}
+
+priv fn cf_try_decode(bs: [u8]) -> bool {
+    try {
+        let d = decode(bs)?
+        let _ = try { let _ = encode(d)?; true } catch { Malformed { .. } => false, Unsupported { .. } => false }
+        true
+    } catch {
+        Malformed { .. } => false
+        Unsupported { .. } => false
+    }
+}
+
+priv fn cf_try_subdecoders(bs: [u8]) {
+    let kinds: [Subdecoder; 8] = [
+        .Type, .Pattern, .Expr, .FromSteps, .Params, .TypeParams, .RefSet, .Attrs,
+    ]
+    for kind in kinds { let _ = read_malformed_at(kind, bs) }
+}
+
+priv fn cf_push_seed(mut out: Vec<Vec<u8>>, d: stelc.Def) {
+    let opt: Option<Vec<u8>> = try { Option.Some { value: encode(d)? } } catch { Malformed { .. } => Option.None, Unsupported { .. } => Option.None }
+    if opt is Option.Some { value: b } { out.push(b) }
+}
+
+priv fn cf_fuzz_seeds() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    // Fn with [T; 0] param and Unit body
+    let df = fn_unit_def()
+    df.types.push(std.meta.TyNode.Array { elem: std.meta.Ty { id: 0 }, len: 0u32 })
+    let param = stelc.Param { binder: .View { ty: std.meta.Ty { id: 1 } }, attrs: [] }
+    if df.kind is stelc.DefKind.Fn { func } {
+        df.kind = .Fn { func: stelc.DefFn {
+            params: [param], export_name: .Some("f_zero"), ..func.clone()
+        } }
+    }
+    cf_push_seed(mut out, df)
+
+    // Struct with field
+    let ds = empty_def()
+    ds.types.push(std.meta.TyNode.Unit)
+    ds.kind = stelc.DefKind.Struct {
+        origin: [0; 16], type_params: [], ownership: stelc.DeclOwnership.Affine,
+        fields: [stelc.DefField { name: "x", ty: std.meta.Ty { id: 0 }, born: Option.None, attrs: [], private: false, default: Option.None }],
+        repr: stelc.StructRepr.Default,
+    }
+    cf_push_seed(mut out, ds)
+
+    // Enum with 2 variants
+    let de = empty_def()
+    de.types.push(std.meta.TyNode.Unit)
+    de.kind = stelc.DefKind.Enum {
+        origin: [0; 16], type_params: [], ownership: stelc.DeclOwnership.Affine,
+        variants: [
+            stelc.DefVariant { name: "A", private: false, fields: [], attrs: [] },
+            stelc.DefVariant { name: "B", private: false, fields: [stelc.DefField { name: "v", ty: std.meta.Ty { id: 0 }, born: Option.None, attrs: [], private: false, default: Option.None }], attrs: [] },
+        ],
+        repr: stelc.EnumRepr.Default,
+    }
+    cf_push_seed(mut out, de)
+
+    // Const
+    let dc = empty_def()
+    dc.types.push(std.meta.TyNode.Unit)
+    dc.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Unit })
+    dc.kind = stelc.DefKind.Const { origin: [0; 16], ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 0 }, budget: Option.None }
+    cf_push_seed(mut out, dc)
+
+    // Test
+    let dt = empty_def()
+    dt.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "café" } })
+    dt.kind = stelc.DefKind.Test { params: [], body: std.meta.Expr { id: 0 } }
+    cf_push_seed(mut out, dt)
+
+    // Refined
+    let dr = empty_def()
+    dr.types.push(std.meta.TyNode.Unit)
+    dr.exprs.push(std.meta.ExprNode.Lit { lit: std.meta.Literal.Bool { value: true } })
+    dr.kind = stelc.DefKind.Refined { origin: [0; 16], base: std.meta.Ty { id: 0 }, rule: std.meta.Expr { id: 0 } }
+    cf_push_seed(mut out, dr)
+
+    // Service
+    let dsv = empty_def()
+    dsv.kind = stelc.DefKind.Service { origin: [0; 16], ops: [], shareable: true }
+    cf_push_seed(mut out, dsv)
+
+    // Trait
+    let dtr = empty_def()
+    dtr.kind = stelc.DefKind.Trait { origin: [0; 16], type_params: [], ops: [], deriver_fn: Option.None, attrs: Option.None, uses: [] }
+    cf_push_seed(mut out, dtr)
+
+    // Bundle
+    let db = empty_def()
+    db.kind = stelc.DefKind.Bundle { items: [] }
+    cf_push_seed(mut out, db)
+
+    // Layer + Impl + recursive-group member
+    if (try proof_hex("060074c182ec5136d5fa657afe08d5354eabe3ddadea699a464ca23582564c42b14b000000000000000000000000000100000005000000736c65657000000000000000000001000000000203000000000000000000000000000000000000000000")).ok() is Option.Some { value: b } { out.push(b) }
+    let dm = fn_unit_def()
+    dm.group = Option.Some { value: stelc.GroupMember { group_hash: stelc.Hash { a: 1, b: 2, c: 3, d: 4 }, index: 0u32, count: 2u32 } }
+    cf_push_seed(mut out, dm)
+    out
+}
+
+test "codec hostile fuzz: nested preallocation OOM bombs fail Malformed fast" {
+    {
+        // 300 nested Tuple types (7), Tuple/Or/Slice patterns (4/5/6), and Block/Tuple exprs
+        // (7/19), each claiming n = remaining bytes (~4500); wire_cap(256) keeps allocation tiny.
+        let depth: u64 = 300
+        let total = depth * 5 + 4096
+        let bombs: [(Subdecoder, u8); 6] = [
+            (.Type, 7u8), (.Pattern, 4u8), (.Pattern, 5u8),
+            (.Pattern, 6u8), (.Expr, 7u8), (.Expr, 19u8),
+        ]
+        for (kind, tag) in bombs {
+            let bomb: Vec<u8> = Vec.with_capacity<u8>(total)
+            for i: u64 in 0..depth {
+                bomb.push(tag)
+                put_le(mut bomb, total - (i * 5 + 5), 4)
+            }
+            for _: u64 in 0..4096 { bomb.push(0u8) }
+            let ok = read_malformed_at(kind, bomb.view_of()) is .Some
+            std.test.assert_msg(ok, "nested bomb tag=$tag")
+        }
+
+        // FromClause (tag 3) origins preallocation bomb: claims k = rem / FLOOR_FROM_SOURCE before invalid source.
+        let fc_bomb: Vec<u8> = Vec.with_capacity<u8>(65536)
+        fc_bomb.push(3u8)
+        put_le(mut fc_bomb, 1, 4)
+        fc_bomb.push(0u8)
+        fc_bomb.push(1u8)
+        let fc_rem: u64 = 65500
+        put_le(mut fc_bomb, fc_rem / FLOOR_FROM_SOURCE, 4)
+        fc_bomb.push(99u8)
+        for _: u64 in 0..fc_rem { fc_bomb.push(0u8) }
+        let rfc = Reader {}
+        assert try { let _ = read_from_clause(fc_bomb.view_of(), mut rfc, 1)?; false } catch { Malformed { .. } => true }
+
+        // item_text invalid UTF-8 reports stream-relative offset (at + off), matching name_read and read_literal.
+        let bad_item_txt: Vec<u8> = [0xAAu8, 0xBBu8, 4u8, 0u8, 0u8, 0u8, 'a', 'b', 0xffu8, 'c']
+        let rit = Reader { at: 2 }
+        assert try { let _ = item_text(bad_item_txt.view_of(), mut rit)?; false } catch { Malformed { at } => at == 8 }
+
+        // 0xFFFF_FFFF count bombs across all DefTag tags and subdecoders.
+        for tag: u64 in 0..12 {
+            let bomb: Vec<u8> = [tag.to_u8(), 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+            assert !cf_try_decode(bomb.view_of())
+        }
+        let max_cnt: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8]
+        cf_try_subdecoders(max_cnt.view_of())
+        // Deep > MAX_WIRE_DEPTH (600) Slice type & QuoteTree Bin.
+        let deep_ty: Vec<u8> = Vec.filled(600, 5u8)
+        deep_ty.push(0u8)
+        assert read_malformed_at(.Type, deep_ty.view_of()) is .Some
+        // Invalid UTF-8 string literal (tag 12, len 3, invalid bytes).
+        let bad_utf8: Vec<u8> = [12u8, 3u8, 0u8, 0u8, 0u8, 0xffu8, 0xfeu8, 0x80u8]
+        let ru = Reader {}
+        assert try { let _ = read_literal(bad_utf8.view_of(), mut ru)?; false } catch { Malformed { .. } => true }
+    }
+}
+
+test "codec hostile fuzz: truncations, trailing bytes, bit-flips and 2000 random mutations never trap" {
+    let seeds = cf_fuzz_seeds()
+    assert seeds.len() >= 10
+    {
+        assert !cf_try_decode([])
+        for s in seeds {
+            // Every valid seed decodes cleanly.
+            assert cf_try_decode(s.view_of())
+            // Every proper prefix truncation is rejected.
+            for k: u64 in 0..s.len() {
+                assert !cf_try_decode(s.view_of()[0u64..k])
+            }
+            // Trailing garbage bytes are always rejected.
+            for extra: u8 in [0u8, 1u8, 0xffu8] {
+                let tr = s.clone(); tr.push(extra)
+                assert !cf_try_decode(tr.view_of())
+            }
+            // Single-byte bit-flips across every position never trap.
+            for i: u64 in 0..s.len() {
+                for mask: u8 in [0x01u8, 0x80u8, 0xffu8] {
+                    let mut_b = s.clone()
+                    mut_b[i] = mut_b[i] ^ mask
+                    let _ = cf_try_decode(mut_b.view_of())
+                }
+            }
+        }
+        // Deterministic property corpus: mutated seeds + random payloads with huge counts & 0xFE headers.
+        verify.property(name: "codec_hostile_fuzz_mutations", seed: 0x9E3779B97F4A7C15u64, trials: 2000u64, shrink_replays: 256u64) { mut t =>
+            let mode = t.pick(4u64)
+            let buf: Vec<u8> = if mode == 0u64 {
+                let b = t.bytes(95u64)
+                b.push(t.draw<u8>())
+                b
+            } else if mode == 1u64 {
+                let base = seeds[t.pick(seeds.len())].clone()
+                if base.len() == 0u64 {
+                    base
+                } else {
+                    let flips = t.uint_span(1u64, 4u64)
+                    for _: u64 in 0..flips {
+                        let pos = t.pick(base.len())
+                        base[pos] = t.draw<u8>()
+                    }
+                    base
+                }
+            } else if mode == 2u64 {
+                // Member header (254) with hostile index/count/body.
+                let b: Vec<u8> = Vec.filled(48, 0u8)
+                b[0] = MEMBER_PREFIX
+                for j: u64 in 33..48 { b[j] = t.draw<u8>() }
+                b
+            } else {
+                // Inject 0xFF 0xFF 0xFF 0xFF count into a valid seed.
+                let base = seeds[t.pick(seeds.len())].clone()
+                if base.len() == 0u64 {
+                    base
+                } else {
+                    let pos = t.pick(base.len())
+                    for k: u64 in 0..4 { if pos + k < base.len() { base[pos + k] = 0xffu8 } }
+                    base
+                }
+            }
+            t.show("mode", mode)
+            t.show("len", buf.len())
+            let _ = cf_try_decode(buf.view_of())
+            if t.pick(4u64) == 0u64 { cf_try_subdecoders(buf.view_of()) }
+            true
+        }
+    }
+}

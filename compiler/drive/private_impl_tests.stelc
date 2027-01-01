@@ -1,0 +1,538 @@
+namespace stelc.drive;
+
+fn private_show_file(member: str, body: str) -> str {
+    "namespace p;\npriv trait Show { fn show(r: Self) -> u64; }\npriv struct Row { n: u64 }\npriv impl Show for Row { fn show(r: Row) -> u64 { $body } }\npub fn ${member}_run() -> u64 { Show.show(Row { n: 7 }) }\n"
+}
+
+@derive(Eq)
+priv struct PrivImplRow {
+    name: stelc_core.DefName
+    path: str
+    form: Vec<u8>
+    slots: Vec<stelc_core.DefName>
+}
+
+priv struct PrivImplCheck {
+    session: stelc.query.QuerySession
+    edits: u64
+    /// Sorted source paths whose digest differed in `checkout_edit` when the layout matched.
+    changed_files: Vec<str>
+    /// Sorted unique source paths owning the `EditOp`s admitted into K2.
+    edit_files: Vec<str>
+    fallback: stelc.drive_core.QueryFallback
+    paths: Map<stelc_core.DefName, str>
+}
+
+priv struct PrivShowRun {
+    values: Vec<u64>
+    stats: stelc.query.QueryStats
+    replayed_from: Option<stelc.query.CacheStamp>
+}
+
+priv fn private_impl_pkgs() -> (Vec<stelc.PkgMeta>, Map<stelc.PackageId, str>) {
+    let src = stelc.PkgMeta { id: stelc.PackageId.of_root("src"), root: "src", entry: "", trust: .User, allow_ffi: false, deps: ["dep"] }
+    let dep = stelc.PkgMeta { id: stelc.PackageId.of_root("dep"), root: "dep", entry: "", trust: .User, allow_ffi: false, test_deps: ["src"] }
+    let names = Map.new<stelc.PackageId, str>()
+    names.insert(src.id, "src")
+    names.insert(dep.id, "dep")
+    ([src, dep], names)
+}
+
+priv fn private_impl_delta(files: Vec<(str, str)>, pkgs: Vec<stelc.PkgMeta>) -> (stelc.ingest.IngestDelta, Vec<stelc_core.ContentDigest>, Map<str, stelc_core.ContentDigest>) {
+    let ops: Vec<stelc.ingest.DeltaOp> = Vec.with_capacity<stelc.ingest.DeltaOp>(files.len())
+    let digests: Vec<stelc_core.ContentDigest> = Vec.with_capacity<stelc_core.ContentDigest>(files.len())
+    let by_path = Map.with_capacity<str, stelc_core.ContentDigest>(files.len())
+    for (path, text) in files {
+        let batch = if path.starts_with("dep/") { "dep" } else { "src" }
+        let digest = stelc.query.as_digest(stelc.ingest.source_digest(text.clone()))
+        digests.push(digest)
+        by_path.insert(path.clone(), digest)
+        ops.push(.Upsert { unit: stelc.ingest.SourceUnit { path: path.clone(), batch, text: text.clone() } })
+    }
+    (stelc.ingest.IngestDelta { pkgs: pkgs.clone(), ops }, digests, by_path)
+}
+
+priv fn private_impl_request(cache_dir: str, pkgs: Vec<stelc.PkgMeta>, names: Map<stelc.PackageId, str>, scope: stelc.query.QueryScope) -> stelc.query.QueryRequest {
+    let req = evidence_request()
+    req.cache_dir = cache_dir.clone()
+    req.checkout = .None
+    req.scope = scope.clone()
+    req.workers = 1
+    req.parameters.insert(stelc.query.close_target_key(), stelc_core.packed(stelc.query.CloseTarget { triple: stelc.drive_core.host_target_triple() }))
+    qv2_pkg_parameters(names, pkgs, [], mut req)
+    req
+}
+
+priv fn private_impl_init(store_dir: str, cache_dir: str) -> stelc_core.PublishFence needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, stelc.store_v2.DiskFault } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    std.sys.Fs.make_dir_all("$cache_dir/selected")?
+    let cuts = stelc.store_v2.Cuts {}
+    stelc.store_v2.initialize(store_dir.clone(), stelc.query.K2_WRITER, "main", mut cuts)?
+    stelc.store_v2.recover_tip(store_dir)?.owner()
+}
+
+priv fn private_impl_sorted_paths(files: [(str, str)], wanted: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (path, _) in files {
+        if wanted.contains(path) { out.push(path.clone()) }
+    }
+    assert out.len() == wanted.len()
+    out.sort()
+    out
+}
+
+priv fn private_impl_check(store_dir: str, cache_dir: str, files: Vec<(str, str)>) -> PrivImplCheck needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, stelc.store_v2.DiskFault, ImportFault, stelc.query.QueryFault, NotFound } {
+    let (pkgs, names) = private_impl_pkgs()
+    let (delta, digests, file_map) = private_impl_delta(files.clone(), pkgs.clone())
+    let cmd = Command.Check { names: [] }
+    let req = private_impl_request(cache_dir.clone(), pkgs, names.clone(), .Workspace([]))
+    let units: Vec<stelc.drive_core.ManifestFile> = []
+    let test_paths = Set.new<str>()
+    for (p, _) in files {
+        let is_test = test_file_path(p)
+        if is_test { let _ = test_paths.insert(p.clone()) }
+        units.push(stelc.drive_core.ManifestFile { path: p.clone(), batch: if p.starts_with("dep/") { "dep" } else { "src" }, is_test })
+    }
+    let ix = checkout_index(QueryStd {}.key, delta.clone(), digests, units.view_of(), names.clone(), req.clone(), cmd.clone(), "") ?? fail NotFound {}
+    let owner = stelc.store_v2.recover_tip(store_dir)?
+    let before_names = Map.new<stelc_core.DefId, stelc_core.DefName>()
+    for entry in owner.admit_catalog()? { before_names.insert(entry.id, entry.name.clone()) }
+    let decls: Vec<V2Decl> = []
+    let sites = ImportSites {}
+    let changed = Set.new<str>()
+    let prof = stelc.drive_core.RunProfile.off()
+    let fallback = stelc.drive_core.QueryFallback.NoFallback
+    let patch = checkout_edit(mut owner, cmd, req.clone(), ix.clone(), Set.new<u64>(), delta.clone(), .WhenClean, .Traps, QueryStd {}, .None, .Check, file_map, mut changed, mut prof, mut fallback, mut decls, mut sites)
+    let edits = if move patch is .Patch(ops) {
+        fallback = .NoFallback
+        ops
+    } else {
+        decls = []
+        sites = ImportSites {}
+        import_query_edits(mut owner, QueryStd {}, delta, .WhenClean, [], 1, names.clone(), mut decls, mut sites, test_paths)?
+    }
+    let paths = Map.with_capacity<stelc_core.DefName, str>(decls.len())
+    for d in decls { paths.insert(d.name.clone(), d.path.clone()) }
+    let touched = Set.new<str>()
+    for op in edits {
+        match op {
+            .CreateDef { name, .. } | .RenameDef { name, .. } => {
+                let p = paths.get_cloned(name) ?? fail NotFound {}
+                let _ = touched.insert(p)
+            }
+            .UpdateDef { id, .. } => {
+                let name = before_names.get_cloned(id) ?? fail NotFound {}
+                let p = paths.get_cloned(name) ?? fail NotFound {}
+                let _ = touched.insert(p)
+            }
+            _ => fail NotFound {}
+        }
+    }
+    let edit_files = private_impl_sorted_paths(files.view_of(), touched)
+    let changed_files = private_impl_sorted_paths(files.view_of(), changed)
+    let edit_count = edits.len()
+    let _ = stelc.query.ingest_k2(mut owner, move edits)?
+    let table = if sites.reuse is .Some((key, _)) { CatalogImage { key } }
+        else { pack_catalog_with(StdOverlay {}, move CheckoutCatalog { declarations: move decls, runtime: [] }) }
+    req.checkout = .Some(checkout_digest(ix))
+    req.catalog = .Some(table.key)
+    let session = stelc.query.QuerySession.check(move owner, req)?
+    if session.is_clean() {
+        assert save_catalog(cache_dir.clone(), .Some(session.result.evaluated), move table).miss is .None
+        assert save_checkout(cache_dir, ix, .Traps, false, sites).miss is .None
+    }
+    PrivImplCheck { session, edits: edit_count, changed_files, edit_files, fallback, paths }
+}
+
+priv fn private_impl_id(entries: [stelc_core.DefEntry], want: stelc_core.DefName) -> stelc_core.DefId fails { NotFound } {
+    for entry in entries {
+        if entry.name == want { return entry.id }
+    }
+    fail NotFound {}
+}
+
+priv fn private_impl_row(rows: [PrivImplRow], want: stelc_core.DefName) -> PrivImplRow fails { NotFound } {
+    for row in rows {
+        if row.name == want {
+            return PrivImplRow { name: row.name.clone(), path: row.path.clone(), form: row.form.clone(), slots: row.slots.clone() }
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn private_impl_snapshot(store_dir: str, paths: Map<stelc_core.DefName, str>) -> Vec<PrivImplRow> needs { std.sys.Fs } fails { std.sys.IoError, stelc.store_v2.DiskFault, stelc_core.SourceFault, NotFound, std.Malformed } {
+    let owner = stelc.store_v2.recover_tip(store_dir)?
+    let pin = stelc.query.CacheStamp.of(owner)
+    let entries = owner.admit_catalog()?
+    entries.sort_unstable_by(|a: stelc_core.DefEntry, b: stelc_core.DefEntry| -> Ordering { a.name.cmp(b.name) })
+    let by_id = Map.with_capacity<stelc_core.DefId, stelc_core.DefName>(entries.len())
+    for entry in entries { by_id.insert(entry.id, entry.name.clone()) }
+    assert paths.len() == entries.len()
+    let rows: Vec<PrivImplRow> = Vec.with_capacity<PrivImplRow>(entries.len())
+    for entry in entries {
+        let fetched = owner.fetch_input(pin.fence, stelc.store_v2.member(entry.id, .Form))?
+        let raw = fetched.bytes ?? fail NotFound {}
+        let content = stelc_core.unpacked<stelc_core.DefContent>(raw)?
+        let slots: Vec<stelc_core.DefName> = Vec.with_capacity<stelc_core.DefName>(content.slots.len())
+        for id in content.slots {
+            slots.push(by_id.get_cloned(id) ?? fail NotFound {})
+        }
+        let path = paths.get_cloned(entry.name) ?? fail NotFound {}
+        rows.push(PrivImplRow { name: entry.name.clone(), path, form: content.form.clone(), slots })
+    }
+    rows
+}
+
+/// Close and execute both callers together in the isolated selected-root cache,
+/// borrowing the workspace seal without evicting it, even when switching snapshots.
+priv fn private_show_calls(store_dir: str, cache_dir: str, snap: Option<stelc_core.Snapshot>) -> PrivShowRun needs { std.sys.Fs, std.sys.Process } fails { NotFound, std.sys.IoError, stelc.store_v2.DiskFault, stelc_core.SourceFault, stelc.query.QueryFault, CloseFault, stelc.Unsupported, std.Malformed, stelc.eval.Gap, stelc.eval.Trap } {
+    let (pkgs, names) = private_impl_pkgs()
+    let owner = stelc.store_v2.recover_tip(store_dir)?
+    if snap is .Some(at) { owner.checkout(at)? }
+    let entries = owner.admit_catalog()?
+    let dep_id = private_impl_id(entries.view_of(), stelc_core.DefName { pkg: "dep", ns: "p", label: "dep_run" })?
+    let src_id = private_impl_id(entries.view_of(), stelc_core.DefName { pkg: "src", ns: "p", label: "src_run" })?
+    let dep_prod = stelc.query.member_product(dep_id, .Link)
+    let src_prod = stelc.query.member_product(src_id, .Link)
+    let req = private_impl_request("$cache_dir/selected", pkgs, names, .Roots([dep_prod, src_prod]))
+    req.borrow_dir = .Some(cache_dir.clone())
+    let cs = stelc.query.QuerySession.check(move owner, req)?
+    defer cs.close()
+    assert cs.is_clean()
+    let stats = cs.result.stats
+    let replayed_from = cs.result.replayed_from
+    let dep_closed = cs.closed(dep_prod)?
+    let src_closed = cs.closed(src_prod)?
+    PrivShowRun {
+        values: [sec_run_vm(dep_closed)?, sec_run_vm(src_closed)?],
+        stats,
+        replayed_from,
+    }
+}
+
+priv fn private_impl_cold_snapshot(tag: str, dep_src: str, src_src: str, other_src: str) -> Vec<PrivImplRow> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, stelc.store_v2.DiskFault, stelc_core.SourceFault, ImportFault, stelc.query.QueryFault, NotFound, std.Malformed } {
+    let cstore = "/cold-$tag"
+    let ccache = "/cold-cache-$tag"
+    let _ = private_impl_init(cstore, ccache)?
+    let fresh = private_impl_check(cstore, ccache, [
+        ("src/a.stelc", src_src.clone()),
+        ("dep/a.stelc", dep_src.clone()),
+        ("src/other.stelc", other_src.clone()),
+    ])?
+    assert fresh.session.is_clean()
+    let paths = fresh.paths
+    fresh.session.close()
+    private_impl_snapshot(cstore, paths)?
+}
+
+test "private impl markers in two packages survive a cold load and reopen as distinct rows" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let initial = private_impl_init("/store", "/cache")?
+            let cold = private_impl_check("/store", "/cache", [
+                ("dep/a.stelc", private_show_file("dep", "r.n + 1")),
+                ("src/a.stelc", private_show_file("src", "r.n")),
+            ])?
+            assert cold.session.is_clean() && cold.edits == 8 && cold.session.result.owner != initial
+            cold.session.close()
+
+            let reopened = stelc.store_v2.recover_tip("/store")?
+            let pin = stelc.query.PinnedCheckout.open(move reopened)?
+            let entries = pin.entries()?
+            let dep_name = stelc_core.DefName { pkg: "dep", ns: "p", label: "Show_for_Row" }
+            let src_name = stelc_core.DefName { pkg: "src", ns: "p", label: "Show_for_Row" }
+            let dep = private_impl_id(entries.view_of(), dep_name.clone())?
+            let src = private_impl_id(entries.view_of(), src_name.clone())?
+            assert entries.len() == 8 && dep != src
+            assert pin.name(dep) == .Some(dep_name) && pin.name(src) == .Some(src_name)
+            let dep_member = pin.member(dep) ?? fail NotFound {}
+            let src_member = pin.member(src) ?? fail NotFound {}
+            assert dep_member.visibility is .Private && dep_member.sidecar.owner is .WrittenHead(_)
+            assert src_member.visibility is .Private && src_member.sidecar.owner is .WrittenHead(_)
+            let ws_head = std.sys.Fs.read("/cache/HEAD")?
+            let run = private_show_calls("/store", "/cache", .None)?
+            assert run.values == [8u64, 7u64] && run.stats.rebuilds == 0
+            assert std.sys.Fs.read("/cache/HEAD")? == ws_head
+        }
+    }
+}
+
+test "private impl callers follow their own bodies across additions, simultaneous edits and snapshot switches" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dep = private_show_file("dep", "r.n + 1")
+            let src = private_show_file("src", "r.n")
+            // Keep the second package nonempty before it gains its own impl.
+            let other = "namespace other; pub fn untouched() -> u64 { 1 }"
+            let _ = private_impl_init("/store", "/cache")?
+            let first = private_impl_check("/store", "/cache", [("dep/a.stelc", dep.clone()), ("src/other.stelc", other.clone())])?
+            assert first.session.is_clean() && first.edits == 5 && first.edit_files == ["dep/a.stelc", "src/other.stelc"]
+            first.session.close()
+
+            let added = private_impl_check("/store", "/cache", [
+                ("dep/a.stelc", dep.clone()),
+                ("src/other.stelc", other.clone()),
+                ("src/a.stelc", src.clone()),
+            ])?
+            assert added.session.is_clean() && added.edits == 4 && added.edit_files == ["src/a.stelc"]
+            assert added.fallback is stelc.drive_core.QueryFallback.LayoutChanged && added.changed_files.len() == 0
+            let added_stamp = added.session.result.evaluated
+            let original_snap = added_stamp.snapshot
+            let added_paths = added.paths
+            added.session.close()
+            let original_rows = private_impl_snapshot("/store", added_paths)?
+            let orig_head = std.sys.Fs.read("/cache/HEAD")?
+            let orig_run = private_show_calls("/store", "/cache", .None)?
+            assert orig_run.values == [8u64, 7u64] && orig_run.stats.rebuilds == 0
+            assert std.sys.Fs.read("/cache/HEAD")? == orig_head
+
+            let next_dep = private_show_file("dep", "r.n + 3")
+            let next_src = private_show_file("src", "r.n + 5")
+            let both = private_impl_check("/store", "/cache", [
+                ("dep/a.stelc", next_dep.clone()),
+                ("src/other.stelc", other.clone()),
+                ("src/a.stelc", next_src.clone()),
+            ])?
+            assert both.session.is_clean() && both.edits == 2
+            assert both.changed_files == ["dep/a.stelc", "src/a.stelc"]
+            assert both.edit_files == ["dep/a.stelc", "src/a.stelc"]
+            assert both.fallback is stelc.drive_core.QueryFallback.NonFnEdit
+            assert both.session.result.stats.rebuilds == 0 && both.session.result.replayed_from == .Some(added_stamp)
+            let both_producers = both.session.result.stats.producers
+            let edited_owner = both.session.result.owner
+            let edited_stamp = both.session.result.evaluated
+            let edited_paths = both.paths
+            both.session.close()
+            let edited_rows = private_impl_snapshot("/store", edited_paths)?
+            let edit_head = std.sys.Fs.read("/cache/HEAD")?
+            let edit_run = private_show_calls("/store", "/cache", .None)?
+            assert edit_run.values == [10u64, 12u64] && edit_run.stats.rebuilds == 0
+            let saved_run = private_show_calls("/store", "/cache", .Some(original_snap))?
+            assert saved_run.values == [8u64, 7u64] && saved_run.stats.rebuilds == 0 && saved_run.replayed_from == .Some(edited_stamp)
+            assert stelc.store_v2.recover_tip("/store")?.owner() == edited_owner
+            let back_run = private_show_calls("/store", "/cache", .None)?
+            assert back_run.values == [10u64, 12u64] && back_run.stats.rebuilds == 0 && back_run.stats.seal_hit && back_run.stats.producers == 0
+            assert std.sys.Fs.read("/cache/HEAD")? == edit_head
+
+            let one = private_impl_check("/store", "/cache", [
+                ("dep/a.stelc", dep.clone()),
+                ("src/other.stelc", other.clone()),
+                ("src/a.stelc", next_src.clone()),
+            ])?
+            assert one.session.is_clean() && one.edits == 1
+            assert one.changed_files == ["dep/a.stelc"]
+            assert one.edit_files == ["dep/a.stelc"]
+            assert one.fallback is stelc.drive_core.QueryFallback.NonFnEdit
+            assert one.session.result.stats.rebuilds == 0 && one.session.result.replayed_from == .Some(edited_stamp)
+            assert one.session.result.stats.producers < both_producers
+            let restored_paths = one.paths
+            one.session.close()
+            let restored_rows = private_impl_snapshot("/store", restored_paths)?
+            let rest_run = private_show_calls("/store", "/cache", .None)?
+            assert rest_run.values == [8u64, 12u64] && rest_run.stats.rebuilds == 0
+
+            let dep_impl = private_impl_row(original_rows.view_of(), stelc_core.DefName { pkg: "dep", ns: "p", label: "Show_for_Row" })?
+            let src_impl = private_impl_row(original_rows.view_of(), stelc_core.DefName { pkg: "src", ns: "p", label: "Show_for_Row" })?
+            assert dep_impl.path == "dep/a.stelc" && src_impl.path == "src/a.stelc" && dep_impl.form != src_impl.form && dep_impl.slots != src_impl.slots
+            let dep_show = private_impl_row(original_rows.view_of(), stelc_core.DefName { pkg: "dep", ns: "p", label: "Show" })?
+            let src_show = private_impl_row(original_rows.view_of(), stelc_core.DefName { pkg: "src", ns: "p", label: "Show" })?
+            assert dep_show.path == "dep/a.stelc" && src_show.path == "src/a.stelc" && dep_show.form != src_show.form
+
+            assert original_rows == private_impl_cold_snapshot("orig", dep, src, other)?
+            assert edited_rows == private_impl_cold_snapshot("edit", next_dep, next_src, other)?
+            assert restored_rows == private_impl_cold_snapshot("rest", dep, next_src, other)?
+        }
+    }
+}
+
+test "priv impl requires a private trait, type argument, target type, or bound" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let hdr = """
+                namespace dep;
+                pub trait Pub { fn val(x: Self) -> u64; }
+                pub trait Marker {}
+                pub trait Tagged<T> {}
+                pub trait Bound {}
+                priv trait Secret {}
+                pub struct Open { pub n: u64 }
+                pub struct SealedFields { priv n: u64 }
+                pub struct Wrap<T> { pub x: T }
+                pub struct Pair<T> { pub x: T }
+                priv struct Hidden { n: u64 }
+                pub enum OpenEnum { A }
+                priv enum HiddenEnum { A }
+                priv type HiddenPos = u64 where self > 0u64
+            """
+            let ok_impls = """
+                namespace dep;
+                priv impl Secret for Open {}
+                priv impl Pub for Hidden { fn val(x: Hidden) -> u64 { x.n } }
+                priv impl Marker for HiddenEnum {}
+                priv impl Marker for HiddenPos {}
+                priv impl Tagged<Hidden> for Open {}
+                priv impl Tagged<HiddenEnum.A> for SealedFields {}
+                priv impl Marker for Wrap<Hidden> {}
+                priv impl Marker for (Open, Hidden) {}
+                priv impl Marker for [Hidden] {}
+                priv impl Marker for [Hidden; 2] {}
+                priv impl<T: Secret> Pub for Wrap<T> { fn val(x: Wrap<T>) -> u64 { 1 } }
+                priv impl<T: Tagged<Hidden>> Pub for Pair<T> { fn val(x: Pair<T>) -> u64 { 2 } }
+                impl Marker for Open {}
+            """
+            let _ = private_impl_init("/ok-s", "/ok-c")?
+            let ok = private_impl_check("/ok-s", "/ok-c", [
+                ("dep/a.stelc", hdr.clone()),
+                ("dep/b.stelc", ok_impls),
+                ("src/a.stelc", "namespace src; pub fn keep() -> u64 { 0 }"),
+            ])?
+            let ok_clean = ok.session.is_clean()
+            ok.session.close()
+            assert ok_clean
+
+            let bad_cases = [
+                ("pub-struct", "priv impl Pub for Open { fn val(x: Open) -> u64 { x.n } }"),
+                ("priv-field", "priv impl Marker for SealedFields {}"),
+                ("marker", "priv impl Marker for Open {}"),
+                ("builtin", "priv impl Marker for u64 {}"),
+                ("pub-arg", "priv impl Tagged<Open> for Open {}"),
+                ("pub-variant", "priv impl Tagged<OpenEnum.A> for Open {}"),
+                ("pub-bound", "priv impl<T: Bound> Marker for Wrap<T> {}"),
+                ("pub-tuple", "priv impl Marker for (Open, u64) {}"),
+                ("pub-slice", "priv impl Marker for [Open] {}"),
+            ]
+            for (label, decl) in bad_cases {
+                let sdir = "/bad-s-$label"
+                let cdir = "/bad-c-$label"
+                let _ = private_impl_init(sdir, cdir)?
+                let bad = private_impl_check(sdir, cdir, [
+                    ("dep/a.stelc", "$hdr\n$decl\n"),
+                    ("src/a.stelc", "namespace src; pub fn keep() -> u64 { 0 }"),
+                ])?
+                let issues = stelc.query.reported_issues(bad.session.result.issues.view_of())
+                let saw_priv = false
+                for issue in issues {
+                    let f = stelc.query.decode_answer<stelc.drive_core.Fault>(issue.fault)?
+                    if f.why is Why.Rejected { diags } && diags.len() > 0
+                        && diags[0].code is stelc.Code.PrivacyViolation
+                        && diags[0].site is stelc.Site.Decl { part: stelc.DeclSitePart.Header }
+                        && diags[0].args.len() == 1
+                        && diags[0].args[0] is stelc.DiagArg.Word { text }
+                        && text == stelc.PRIV_IMPL_PUBLIC_HEAD_MSG
+                    {
+                        saw_priv = true
+                    }
+                }
+                let clean = bad.session.is_clean()
+                bad.session.close()
+                assert !clean && saw_priv
+            }
+        }
+    }
+}
+
+/// One package owns the trait, the other owns the type. Neither impl is an orphan.
+test "private impl markers cannot hide overlapping implementations of the same trait and type" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let show = "namespace p; pub trait Show { fn show(r: Self) -> u64; }"
+            let row = "namespace p; pub struct Row { pub n: u64 }"
+            let left = "priv impl Show for Row { fn show(r: Row) -> u64 { r.n + 1 } }"
+            let right = "priv impl Show for Row { fn show(r: Row) -> u64 { r.n } }"
+            let initial = private_impl_init("/store", "/cache")?
+            let checked = private_impl_check("/store", "/cache", [
+                ("dep/a.stelc", show),
+                ("dep/a_tests.stelc", "namespace p; $left"),
+                ("src/a.stelc", "$row $right"),
+            ])?
+            defer checked.session.close()
+            assert !checked.session.is_clean()
+            let issues = stelc.query.reported_issues(checked.session.result.issues.view_of())
+            assert (for issue in issues {
+                let f = stelc.query.decode_answer<stelc.drive_core.Fault>(issue.fault)?
+                if f.why is Why.Rejected { diags } && diags.len() > 0 && diags[0].code is stelc.Code.OverlappingImpl { break true }
+            } else { false })
+            assert stelc.store_v2.recover_tip("/store")?.owner() == initial
+        }
+    }
+}
+
+test "bare impls with private trait, target, arg, or bound publish private signatures" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dep = """
+                namespace dep;
+                pub trait Pub { fn val(x: Self) -> u64; }
+                pub trait Tagged<T> { fn tag(x: Self) -> u64; }
+                priv trait Secret { fn hide(x: Self) -> u64; }
+                pub struct Open { pub n: u64 }
+                pub struct Wrap<T> { pub x: T }
+                priv struct Hidden { n: u64 }
+                impl Pub for Open { fn val(x: Open) -> u64 { x.n } }
+                impl Pub for Hidden { fn val(x: Hidden) -> u64 { x.n + 1 } }
+                impl Secret for Open { fn hide(x: Open) -> u64 { x.n + 2 } }
+                impl Tagged<Hidden> for Open { fn tag(x: Open) -> u64 { x.n + 3 } }
+                impl<T: Secret> Pub for Wrap<T> { fn val(x: Wrap<T>) -> u64 { Secret.hide(x.x) } }
+                pub fn leak() -> Hidden { Hidden { n: 5 } }
+                pub fn use_local() -> u64 {
+                    Pub.val(Hidden { n: 1 }) + Secret.hide(Open { n: 1 })
+                        + Pub.val(Wrap { x: Open { n: 1 } })
+                }
+            """
+            let src_ok = """
+                namespace src;
+                pub fn run() -> u64 { dep.Pub.val(dep.Open { n: 9 }) + dep.use_local() }
+            """
+            let _ = private_impl_init("/store", "/cache")?
+            let ok = private_impl_check("/store", "/cache", [
+                ("dep/a.stelc", dep.clone()),
+                ("src/a.stelc", src_ok),
+            ])?
+            assert ok.session.is_clean()
+            // Stored member visibility stays the written keyword (Public for bare impls), every
+            // user-written impl carries WrittenHead rather than Marker, and SigShellRow.is_private
+            // reflects whether the trait, trait args, target type, or generic bounds are private.
+            let tip = stelc.store_v2.recover_tip("/store")?
+            let entries = tip.admit_catalog()?
+            let cases = [
+                ("Pub_for_Open", false),
+                ("Pub_for_Hidden", true),
+                ("Secret_for_Open", true),
+                ("Tagged_Hidden_for_Open", true),
+                ("Pub_for_Wrap", true),
+            ]
+            for (label, want_priv) in cases {
+                let id = private_impl_id(
+                    entries.view_of(),
+                    stelc_core.DefName { pkg: "dep", ns: "dep", label: label.clone() },
+                )?
+                let m = ok.session.member_at(id)? ?? fail NotFound {}
+                assert m.visibility is .Public && m.sidecar.owner is .WrittenHead(_)
+                let prod = stelc.query.member_product(id, .Contract)
+                let raw = ok.session.output(prod, .Signature)? ?? fail NotFound {}
+                let shell = stelc.query.decode_answer<stelc.query.SigShellRow>(raw)?
+                assert shell.is_private == want_priv
+            }
+            ok.session.close()
+
+            // Foreign package cannot invoke a bare impl of a public trait on a private target
+            // or gated on a private bound, even when a value of that type crosses a signature.
+            for (idx, body) in [
+                ("1", "dep.Pub.val(dep.leak())"),
+                ("2", "dep.Pub.val(dep.Wrap { x: dep.Open { n: 1 } })"),
+                ("3", "dep.Open { n: 1 }.hide()"),
+            ] {
+                let sdir = "/bad-s-$idx"
+                let cdir = "/bad-c-$idx"
+                let _ = private_impl_init(sdir, cdir)?
+                let bad = private_impl_check(sdir, cdir, [
+                    ("dep/a.stelc", dep.clone()),
+                    ("src/a.stelc", "namespace src; pub fn run() -> u64 { $body }"),
+                ])?
+                let clean = bad.session.is_clean()
+                bad.session.close()
+                assert !clean
+            }
+        }
+    }
+}

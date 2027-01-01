@@ -1,0 +1,173 @@
+/// Single source of truth for `STELC_*` environment-variable classification for test-verdict
+/// caching (`test_run/verdicts.stelc`).
+///
+/// Every non-`STELC_RT_*`, non-Apple-app-SDK `STELC_*` knob referenced in non-test `compiler/` or
+/// `std/` code lives in [[ENV_KNOB_SPECS]], and `test_run/verdict_env_drift_tests.stelc` checks
+/// both directions: no unclassified `STELC_*` reference exists, and every row here is still
+/// referenced outside this table and `build/product/model.stelc`.
+namespace stelc.drive
+
+/// Classification of a `STELC_*` environment variable for test verdict caching.
+/// Unrelated external `STELC_*` shell variables return `None` from [[verdict_stelc_env]] and do
+/// not invalidate verdicts.
+@derive(Copy, Eq)
+priv enum VerdictStelcEnv {
+    /// Hashed into both pure-VM and native verdict contexts.
+    All
+    /// Hashed only into the native verdict context (and whole-run replay).
+    Native
+    /// Known operational, cosmetic, cache-location, unread, or separately-bound knob; never hashed.
+    Ignored
+}
+
+/// One `STELC_*` environment variable's verdict-cache policy.
+priv struct EnvKnobSpec {
+    priv name: str
+    priv verdict: VerdictStelcEnv
+}
+
+/// All classified `STELC_*` knobs outside the `STELC_RT_*` prefix (always `.All`) and active
+/// non-macOS Apple SDK overrides from `compiler.TARGET_PROFILES` (`.Native`). Kept strictly sorted
+/// in ASCII order for binary search.
+///
+/// Notable classifications:
+/// - `STELC_STD_SNAPSHOT` is promoted from `BUILD_PRODUCT_ENV_KNOBS` to `.All` because it gates
+///   `QueryStd.overlay`. `STELC_STD_STORE` is `.Ignored` for verdicts because `k2_run_library`
+///   packs the resolved `QueryStd` dir and digests.
+/// - `STELC_TOOLCHAIN`, `STELC_TOOLCHAIN_ACTIVE`, and `STELC_TOOLCHAIN_AUTO` only select or
+///   dispatch the compiler binary before execution (`identity.image` binds it), so they are
+///   `.Ignored`.
+/// - `STELC_MACOSX_SDK` stays listed only because `AppleSdk.MacOsx.env_override()` names it in
+///   `compiler/codegen/target_profile.stelc`; `link_apple.stelc` returns `None` for `MacOs`, so it
+///   is never read and is `.Ignored` instead of busting native verdict caches.
+priv const ENV_KNOB_SPECS: [EnvKnobSpec; 91] = [
+    EnvKnobSpec { name: "STELC_AGENT", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_BACKTRACE", verdict: .Native },
+    EnvKnobSpec { name: "STELC_BUDGET_AUDIT", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_CACHE_DIR", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_CACHE_MAX_GB", verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.CALLS_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_CC", verdict: .Native },
+    EnvKnobSpec { name: "STELC_CODESIGN", verdict: .Native },
+    EnvKnobSpec { name: "STELC_CPU", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DB", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_DEV_BACKEND", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_CAPTURE", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_CAPTURE_PID", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_CC", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_FRESH", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_JIT", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_PROVISION", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_STANDALONE", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_STATS", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_DEV_STRICT", verdict: .Native },
+    EnvKnobSpec { name: "STELC_DEV_TEST_HOST", verdict: .All },
+    EnvKnobSpec { name: "STELC_DIRECT_LD", verdict: .Native },
+    EnvKnobSpec { name: "STELC_EMIT_RELOCS", verdict: .Native },
+    EnvKnobSpec { name: "STELC_GIT", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_JOBS", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_JOBSERVER", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_JOBSERVER_SLOTS", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_KEEP_STAGE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_KEEP_SYMS", verdict: .Native },
+    EnvKnobSpec { name: "STELC_LD", verdict: .Native },
+    EnvKnobSpec { name: "STELC_LIBLLVM", verdict: .Native },
+    EnvKnobSpec { name: "STELC_LIBLLVM_TRACE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_LLVM_BIN", verdict: .Native },
+    EnvKnobSpec { name: "STELC_LLVM_DLL", verdict: .Native },
+    EnvKnobSpec { name: "STELC_LTO", verdict: .Native },
+    EnvKnobSpec { name: "STELC_MACOSX_SDK", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_MUSL_SYSROOT", verdict: .Native },
+    EnvKnobSpec { name: "STELC_NATIVE_PROBE_TIMEOUT_MS", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_NATIVE_TARGET", verdict: .Native },
+    EnvKnobSpec { name: "STELC_NO_LTO", verdict: .Native },
+    EnvKnobSpec { name: "STELC_NO_RELR", verdict: .Native },
+    EnvKnobSpec { name: "STELC_NO_VERDICT_CACHE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_OBJ_CACHE", verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.TOOLCHAIN_OFFLINE_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PERF_WARN", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PGO_GENERATE", verdict: .Native },
+    EnvKnobSpec { name: "STELC_PGO_USE", verdict: .Native },
+    EnvKnobSpec { name: "STELC_PKG_ALLOW_LOCAL", verdict: .All },
+    EnvKnobSpec { name: "STELC_PKG_CACHE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PKG_OFFICIAL_REPO", verdict: .All },
+    EnvKnobSpec { name: "STELC_PROFILE_ALLOC_SAMPLE_BYTES", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PROFILE_ALLOC_SITES", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PROFILE_HEAP_LIVE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PROFILE_STATS_FD", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_PROFILE_STATS_PPID", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_QUERY_CACHE_MB", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_QUERY_PROFILE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_QUERY_V2_COLD", verdict: .All },
+    EnvKnobSpec { name: "STELC_QUERY_V2_STRICT", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_RELEASE_CC", verdict: .Native },
+    EnvKnobSpec { name: stelc.drive_core.TOOLCHAIN_RELEASE_REPO_ALIAS_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.UPDATE_RELEASE_URL_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_SEED_BATCH", verdict: .Native },
+    EnvKnobSpec { name: "STELC_SESSION", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_STD_SNAPSHOT", verdict: .All },
+    EnvKnobSpec { name: "STELC_STD_STORE", verdict: .Ignored },
+    EnvKnobSpec { name: TEST_ALL_REACHING_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_TEST_CC", verdict: .Native },
+    EnvKnobSpec { name: "STELC_TEST_COHORT", verdict: .Ignored },
+    EnvKnobSpec { name: compiler.TEST_DONE_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: stelc.runner.WS_TEST_LOCKED_IDS_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: stelc.runner.WS_TEST_LOCKED_STORES_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_TEST_PROFILE", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_TEST_STREAK", verdict: .All },
+    EnvKnobSpec { name: "STELC_TEST_TIMEOUT_MS", verdict: .All },
+    EnvKnobSpec { name: "STELC_TEST_VM", verdict: .All },
+    EnvKnobSpec { name: "STELC_THREADS", verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.TOOLCHAIN_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.TOOLCHAIN_ACTIVE_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.TOOLCHAIN_AUTO_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: stelc.drive_core.TOOLCHAIN_REPO_ENV, verdict: .All },
+    EnvKnobSpec { name: stelc.drive_core.ELF_USE_MOLD_ENV, verdict: .Native },
+    EnvKnobSpec { name: "STELC_VERIFY", verdict: .All },
+    EnvKnobSpec { name: stelc.emit.VERIFY_INCREMENTAL_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_WASM_LD", verdict: .Native },
+    EnvKnobSpec { name: "STELC_WIN_DIRECT_LLD", verdict: .Native },
+    EnvKnobSpec { name: "STELC_WORKER_IDLE_MS", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_WORKER_INO", verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_WS_TEST_BRANCH", verdict: .Ignored },
+    EnvKnobSpec { name: stelc.runner.WS_TEST_COMPILER_ENV, verdict: .Ignored },
+    EnvKnobSpec { name: "STELC_WS_TEST_DB", verdict: .Ignored },
+]
+
+/// Binary-search [[ENV_KNOB_SPECS]] for `name` without cloning its stored string.
+priv fn env_knob_policy(name: str) -> Option<VerdictStelcEnv> {
+    let lo: u64 = 0u64
+    let hi: u64 = ENV_KNOB_SPECS.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match ENV_KNOB_SPECS[mid].name.cmp(name) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return .Some(ENV_KNOB_SPECS[mid].verdict)
+        }
+    }
+    .None
+}
+
+/// Whether `name` is an active (non-macOS) Apple app-target SDK override from
+/// `compiler.TARGET_PROFILES`. `MacOs` is skipped because `stelc.drive_core.apple_sdk_env` returns
+/// `None` for it (`STELC_MACOSX_SDK` is never read).
+priv fn verdict_is_apple_sdk_env(name: str) -> bool {
+    for p in compiler.TARGET_PROFILES {
+        if p.os is compiler.TargetOsKind.MacOs { continue }
+        if compiler.apple_sdk(p.os) is .Some(sdk) && sdk.env_override() == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Classify a `STELC_*` variable name for test verdict caching.
+/// Returns `None` for non-`STELC_*` names and for unrelated external `STELC_*` shell variables.
+priv fn verdict_stelc_env(name: str) -> Option<VerdictStelcEnv> {
+    if !name.starts_with("STELC_") { return .None }
+    if name.starts_with("STELC_RT_") { return .Some(.All) }
+    if env_knob_policy(name) is .Some(verdict) { return .Some(verdict) }
+    if verdict_is_apple_sdk_env(name) { return .Some(.Native) }
+    .None
+}

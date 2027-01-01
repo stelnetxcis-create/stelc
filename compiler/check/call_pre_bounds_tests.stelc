@@ -1,0 +1,52 @@
+namespace stelc.check;
+
+/// The law is on the callee, not on the call node. Selecting a different lineage or
+/// changing the bound must change the result, even though the parameter stays u64.
+@derive(Copy)
+pub enum PreArg { Widen, Literal { bits: u64 } }
+
+priv fn pre_fixture(arg: PreArg, width: u8, signed: bool, limit: u64, second: bool, bound: bool) -> PreDecision fails { stelc.Unsupported } {
+    let word: std.meta.Ty = std.meta.Ty { id: 0 }
+    let param: std.meta.ExprNode = std.meta.ExprNode.Param { index: 0 }
+    let source: stelc.Def = fx_def([param, std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: limit } },
+        std.meta.ExprNode.Binary { op: std.meta.BinOp.Le, lhs: std.meta.Expr { id: 0 }, rhs: std.meta.Expr { id: 1 } }], [], [])
+    source.types = [std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 }]
+    let pre: Vec<std.meta.Expr> = if second { [std.meta.Expr { id: 2 }, std.meta.Expr { id: 0 }] } else { [std.meta.Expr { id: 2 }] }
+    source.kind = stelc.DefKind.Fn { func: stelc.DefFn { type_params: [], budget: Option.None, todo: Option.None,
+        params: [stelc.Param { binder: std.meta.Binder.View { ty: word }, attrs: [] }], ret: word, from_clause: std.meta.FromClause { rows: [] }, errors: [], services: [], pre, post: [],
+        body: std.meta.Expr { id: 0 }, overflow: std.meta.OverflowMode.Default, always_inline: false } }
+    let types = fx_types([stelc.TyNode.Int { signed, bits: width }, stelc.TyNode.Int { signed: false, bits: 64 }])
+    let locals = stelc.Column.new<stelc.LocalId, stelc.cfg.CfgLocal>()
+    stelc.Column.append(mut locals, stelc.cfg.CfgLocal { ty: stelc.Ordinal.of(0), binder: stelc.Binder.View })
+    let b = CfgBuilder.start(types, locals, stelc.cfg.FnHeader { ret: stelc.Ordinal.of(1), param_count: 1 })
+    let value = match arg {
+        PreArg.Widen => {
+            let place = b.local(stelc.Ordinal.of(0))?
+            let input = b.read(place, stelc.cfg.Use.Value)?
+            b.intrinsic(stelc.Ordinal.of(1), stelc.intrinsics.IntrinsicId.Cast, [stelc.cfg.Arg.Temp { temp: input }], [])?
+        }
+        PreArg.Literal { bits } => b.pure(stelc.Ordinal.of(1), stelc.cfg.Scalar.Lit { bits }, [])?
+    }
+    let dst = b.temp(stelc.Ordinal.of(1))
+    let call = b.emit(stelc.cfg.Op.Call { dst, callee: stelc.Callee.Slot { slot: 0 }, args: [stelc.cfg.Arg.Temp { temp: value }], type_args: [], evidence: [], conventions: [stelc.Binder.View] })?
+    b.end(stelc.cfg.Term.Return { value: dst })?
+    stelc.cfg.seal(mut b.g, b.blocks, b.uses)
+    let defs: Map<stelc.ingest.Lineage, stelc.Def> = Map.new()
+    defs.insert(stelc.ingest.Lineage { hi: 0, lo: 1 }, source)
+    pre_direct_call_cfg(b.g, cfg_pass_index(b.g, Option.None), call, stelc.Sigs { slot: [0], defs: [], sigs: [], edges: [] }, [stelc.ingest.Lineage { hi: 0, lo: if bound { 1 } else { 2 } }], defs)
+}
+
+test "an unsigned widening proves the upper bound of its input, not a narrower bound" {
+    let cast = PreArg.Widen
+    assert pre_fixture(cast, 32, false, 4294967295, false, true)? is PreDecision.Proven
+    assert pre_fixture(cast, 32, false, 4294967294, false, true)? is PreDecision.Unknown
+    assert pre_fixture(cast, 32, true, 4294967295, false, true)? is PreDecision.Unknown
+}
+
+test "an argument outside the actual callee bound violates it, and every clause needs proof" {
+    let lit = PreArg.Literal { bits: 4294967296 }
+    assert pre_fixture(lit, 64, false, 4294967295, false, true)? is PreDecision.Violated
+    assert pre_fixture(lit, 64, false, 4294967296, false, true)? is PreDecision.Proven
+    assert pre_fixture(lit, 64, false, 4294967296, true, true)? is PreDecision.Unknown
+    assert pre_fixture(lit, 64, false, 4294967296, false, false)? is PreDecision.Unknown
+}

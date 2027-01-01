@@ -1,0 +1,1593 @@
+/// Promote read-only, non-captured pattern bindings (and their `PatternRoot { exit: Whole }`
+/// staging locals) whose address is lent via `IntrinsicId.Lend` from `T` to `view T`, emitting
+/// `Lend` directly on the scrutinee's place instead of borrowing a `LendingTemp` stack slot.
+/// Fail-closed: any local that is mutated, moved, captured, escaped into spliced-call metadata,
+/// non-thin when dereferenced, or not backed by a single-fill `PatternRoot { exit: Whole }` stays
+/// untouched so `stelc.own` keeps exact `Lend` provenance, variant-arm checks, and `TestTier.Pure`.
+namespace stelc.check;
+
+@derive(Eq, Copy)
+priv enum PatViewTyKind { Thin, PairOrParam, ViewOrMut, Bad }
+
+@derive(Copy)
+priv struct RootCand {
+    read_oi: u32
+    fill_oi: u32
+    src_temp: stelc.cfg.TempId
+    site: stelc.cfg.UseId
+    src_place: stelc.cfg.PlaceId
+    src_loc: u32
+    src_whole: bool
+    src_has_elem: bool
+}
+
+priv struct BindDef {
+    is_bind: bool
+    read_oi: u32
+    def_oi: u32
+    src_temp: stelc.cfg.TempId
+    site: stelc.cfg.UseId
+    pat_root: u32
+    direct_root: bool
+    steps: Vec<stelc.cfg.Step>
+    step_tys: Vec<stelc.TyId>
+}
+
+priv struct PlaceChain {
+    root: stelc.cfg.Root
+    root_ty: stelc.TyId
+    steps: Vec<stelc.cfg.Step>
+    step_tys: Vec<stelc.TyId>
+}
+
+priv struct PatViewScan {
+    op_block: Vec<u32>
+    op_pos: Vec<u32>
+    temp_def: Vec<Option<u32>>
+    temp_multi: Vec<bool>
+    temp_uses: Vec<u32>
+    temp_val_uses: Vec<u32>
+    local_bad: Vec<bool>
+    local_partial_or_mut: Vec<bool>
+    local_lent: Vec<bool>
+    local_needs_deref: Vec<bool>
+    local_defs: Vec<Vec<u32>>
+    local_kind: Vec<PatViewTyKind>
+    local_switch_count: Vec<u32>
+    local_switch_bad: Vec<bool>
+    local_switch_view_bad: Vec<bool>
+    site_uses: Vec<u32>
+    site_read_ops: Vec<u32>
+    site_arg_ops: Vec<u32>
+    site_whole_lend: Vec<bool>
+}
+
+priv fn pat_view_is_read(how: stelc.cfg.Use) -> bool {
+    how is stelc.cfg.Use.View | stelc.cfg.Use.Value | stelc.cfg.Use.Copy
+}
+
+priv fn pat_view_is_borrow_read(how: stelc.cfg.Use) -> bool {
+    how is stelc.cfg.Use.View | stelc.cfg.Use.Value
+}
+
+/// Ref-free, non-writable scalar subset of `implicit_copy == true` (`holds_ref == false`, always
+/// `ValMode.Static` under `Release.Copy`). Excludes `View | Slice | Fn` whose mode follows the
+/// source root (and `Slice`, which carries element-write authority).
+priv fn pat_view_is_trivial_copy(types: stelc.Types, id: stelc.TyId) -> bool {
+    let i = stelc.Ordinal.index(id)
+    i < types.nodes.len() && types.nodes[i] is stelc.TyNode.Unit | stelc.TyNode.Never
+        | stelc.TyNode.Bool | stelc.TyNode.Int | stelc.TyNode.Float
+}
+
+priv fn pat_view_edge_target(term: stelc.cfg.Term, edge: u64) -> Option<stelc.cfg.BlockId> {
+    match term {
+        stelc.cfg.Term.Goto { to } => if edge == 0 { .Some(to) } else { .None }
+        stelc.cfg.Term.Branch { yes, no, .. } => if edge == 0 { .Some(yes) } else if edge == 1 { .Some(no) } else { .None }
+        stelc.cfg.Term.Switch { arms, default, .. } => if edge < arms.len() { .Some(arms[edge].to) } else if edge == arms.len() { default } else { .None }
+        stelc.cfg.Term.Fallible { ok, failures, interrupt } => if edge == 0 { .Some(ok) } else if edge - 1 < failures.len() { .Some(failures[edge - 1].to) } else if edge - 1 == failures.len() { interrupt } else { .None }
+        _ => .None
+    }
+}
+
+/// True when every def of a multi-def local is the same form (`Op.Bind` or `Op.Fill` of a
+/// borrow `Op.Read`) unwinding to the same whole-exit `PatternRoot` (e.g. an or-pattern).
+priv fn pat_view_same_pat_root_defs(g: stelc.cfg.Cfg, sc: PatViewScan, li: u64) -> bool {
+    let defs = sc.local_defs[li]
+    if defs.len() < 2 { return false }
+    let want_pr = std.u64.MAX
+    let want_bind = false
+    for k in 0..defs.len() {
+        let (is_bind, site): (bool, stelc.cfg.UseId) = match g.ops.rows[defs[k].to_u64()] {
+            stelc.cfg.Op.Bind { site, .. } => (true, site)
+            stelc.cfg.Op.Fill { src, .. } => {
+                let .Some(roi) = sc.temp_def[stelc.Ordinal.index(src)] else { return false }
+                let stelc.cfg.Op.Read { site, .. } = g.ops.rows[roi.to_u64()] else { return false }
+                (false, site)
+            }
+            _ => return false
+        }
+        let u = g.uses.rows[stelc.Ordinal.index(site)]
+        if !is_bind && !pat_view_is_borrow_read(u.how) { return false }
+        let .Some((root, _, _)) = pat_view_unwind(g, sc, u.place) else { return false }
+        let stelc.cfg.Root.Local { local: pr_id } = root else { return false }
+        let pr = stelc.Ordinal.index(pr_id)
+        if !(g.locals.rows[pr].role is stelc.LocalRole.PatternRoot { exit: stelc.PatternExit.Whole }) { return false }
+        if k == 0 { want_pr = pr; want_bind = is_bind }
+        else if pr != want_pr || is_bind != want_bind { return false }
+    }
+    true
+}
+
+priv fn pat_view_ty_is_view_of(types: stelc.Types, dst_ty: stelc.TyId, elem_ty: stelc.TyId) -> bool {
+    let i = stelc.Ordinal.index(dst_ty)
+    i < types.nodes.len() && match types.nodes[i] {
+        stelc.TyNode.View { elem } => stelc.Ordinal.index(elem) == stelc.Ordinal.index(elem_ty)
+        _ => false
+    }
+}
+
+priv fn pat_view_ensure_ty(mut types: stelc.Types, elem: stelc.TyId) -> stelc.TyId {
+    let want = stelc.Ordinal.index(elem)
+    for i in 0..types.nodes.len() {
+        if types.nodes[i] is stelc.TyNode.View { elem: e } && stelc.Ordinal.index(e) == want {
+            return stelc.Ordinal.of(i)
+        }
+    }
+    let id: stelc.TyId = stelc.Ordinal.of(types.nodes.len())
+    types.nodes.push(stelc.TyNode.View { elem })
+    id
+}
+
+priv fn pat_view_ty_kind(env: Env, types: stelc.Types, id: stelc.TyId) -> PatViewTyKind {
+    loop (from: Option<u32> = .None, cur_id: stelc.TyId = id, fuel: u64 = 16) {
+        if fuel == 0 { break PatViewTyKind.Bad }
+        let .Some(n) = pat_view_node_clone(env, types, from, cur_id) else { break PatViewTyKind.Bad }
+        match n {
+            stelc.TyNode.View | stelc.TyNode.Mut => break PatViewTyKind.ViewOrMut
+            stelc.TyNode.Str | stelc.TyNode.Slice | stelc.TyNode.Param => break PatViewTyKind.PairOrParam
+            stelc.TyNode.Unit | stelc.TyNode.Bool | stelc.TyNode.Int | stelc.TyNode.Float
+            | stelc.TyNode.Array | stelc.TyNode.Tuple | stelc.TyNode.Simd | stelc.TyNode.Buf => break PatViewTyKind.Thin
+            stelc.TyNode.Named { slot, args } => {
+                if from is .None && slot.slots.len() == 0 {
+                    break if env.own.node is stelc.SigNode.Struct | stelc.SigNode.Enum { PatViewTyKind.Thin } else { PatViewTyKind.Bad }
+                }
+                let row_opt = match from {
+                    .None => stelc.row_at(env.sigs, slot)
+                    .Some(owner) => stelc.sig_walk(env.sigs, owner, slot, 0)
+                }
+                let .Some(row) = row_opt else { break PatViewTyKind.Bad }
+                if row.to_u64() >= env.sigs.sig_count() { break PatViewTyKind.Bad }
+                match env.sigs.sig_view(row.to_u64()).node {
+                    stelc.SigNode.Struct | stelc.SigNode.Enum => break PatViewTyKind.Thin
+                    stelc.SigNode.Refined { base, .. } => {
+                        if args.len() != 0 { break PatViewTyKind.Bad }
+                        continue(.Some(row), base, fuel - 1)
+                    }
+                    _ => break PatViewTyKind.Bad
+                }
+            }
+            _ => break PatViewTyKind.Bad
+        }
+    }
+}
+
+priv fn pat_view_elem_is_thin(env: Env, types: stelc.Types, id: stelc.TyId) -> Option<stelc.TyId> {
+    let i = stelc.Ordinal.index(id)
+    if i < types.nodes.len() && types.nodes[i] is stelc.TyNode.View { elem } && pat_view_ty_kind(env, types, elem) is .Thin {
+        .Some(elem)
+    } else {
+        .None
+    }
+}
+
+/// True when `id` resolves directly to `SigNode.Enum` (matching `lower_switch_tags`).
+priv fn pat_view_is_enum(env: Env, types: stelc.Types, id: stelc.TyId) -> bool {
+    let i = stelc.Ordinal.index(id)
+    if i >= types.nodes.len() { return false }
+    let stelc.TyNode.Named { slot, .. } = types.nodes[i] else { return false }
+    if slot.slots.len() == 0 { return env.own.node is stelc.SigNode.Enum }
+    let .Some(row) = stelc.row_at(env.sigs, slot) else { return false }
+    row.to_u64() < env.sigs.sig_count() && env.sigs.sig_view(row.to_u64()).node is stelc.SigNode.Enum
+}
+
+priv fn pat_view_node_clone(env: Env, types: stelc.Types, from: Option<u32>, id: stelc.TyId) -> Option<stelc.TyNode> {
+    let idx = stelc.Ordinal.index(id)
+    match from {
+        .None => if idx < types.nodes.len() { .Some(types.nodes[idx].clone()) } else { .None }
+        .Some(owner) => {
+            let sig = env.sigs.sig_view(owner.to_u64())
+            if idx < sig.types.nodes.len() { .Some(sig.types.nodes[idx].clone()) } else { .None }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TrackedSeen {
+    priv row: u32
+    priv guards: u32
+}
+
+@derive(Copy)
+priv struct PatSubst {
+    priv from: Option<u32>
+    priv ty: stelc.TyId
+    priv seen_len: u64
+}
+
+@derive(Copy)
+priv enum TrackedOutcome { Tracked, Untracked, Cut }
+
+/// Per-branch depth cap matching `stelc.own`'s `MAX_TYPE_DEPTH`.
+priv const PAT_VIEW_TRACKED_MAX_DEPTH: u64 = 64
+
+/// Cap on uncached nominal and compound expansions in `pat_view_ty_tracked`.
+/// Primitive leaves and memoized hits do not consume this budget.
+priv const PAT_VIEW_WALK_BUDGET: u64 = 4096
+
+priv struct TrackedWalk {
+    priv budget: u64 = PAT_VIEW_WALK_BUDGET
+    priv untracked: Set<u32> = Set.new()
+}
+
+priv fn pat_view_tracked_charge(mut walk: TrackedWalk) -> bool {
+    if walk.budget == 0 { return false }
+    walk.budget -= 1
+    true
+}
+
+priv fn pat_view_tracked_members(
+    env: Env,
+    row: u32,
+    arg_count: u64,
+) -> Option<(Vec<stelc.TyId>, bool, bool)> {
+    let members: Vec<stelc.TyId> = []
+    let sig = env.sigs.sig_view(row.to_u64())
+    if arg_count != sig.generics.len() { return .None }
+    match sig.node {
+        .Struct { fields, ownership, .. } => {
+            for field_idx in 0..fields.len() { members.push(fields[field_idx].ty) }
+            .Some((move members, false, ownership is .Linear))
+        }
+        .Enum { variants, ownership, .. } => {
+            for variant_idx in 0..variants.len() {
+                for field_idx in 0..variants[variant_idx].fields.len() {
+                    members.push(variants[variant_idx].fields[field_idx].ty)
+                }
+            }
+            .Some((move members, true, ownership is .Linear))
+        }
+        .Refined { base, .. } => {
+            if arg_count != 0 { return .None }
+            members.push(base)
+            .Some((move members, false, false))
+        }
+        _ => .None
+    }
+}
+
+priv fn pat_view_tracked_named(
+    env: Env,
+    types: stelc.Types,
+    from: Option<u32>,
+    slot: stelc.SlotPath,
+    args: Vec<stelc.TyId>,
+    subst: Vec<Option<PatSubst>>,
+    seen: Vec<TrackedSeen>,
+    guards: u32,
+    depth: u64,
+    mut walk: TrackedWalk,
+) -> TrackedOutcome {
+    if from is .None && slot.slots.len() == 0 { return .Cut }
+    let row_opt = match from {
+        .None => stelc.row_at(env.sigs, slot)
+        .Some(owner) => stelc.sig_walk(env.sigs, owner, slot, 0)
+    }
+    let .Some(row) = row_opt else { return .Cut }
+    if row.to_u64() >= env.sigs.sig_count() { return .Cut }
+    for entry in seen {
+        if entry.row == row {
+            return if guards > entry.guards { .Tracked } else { .Cut }
+        }
+    }
+    if args.len() == 0 && walk.untracked.contains(row) { return .Untracked }
+    if !pat_view_tracked_charge(mut walk) { return .Cut }
+    let bound_args: Vec<Option<PatSubst>> = Vec.with_capacity(args.len())
+    for arg in args {
+        match pat_view_node_clone(env, types, from, arg) {
+            .Some(.Param { index }) => {
+                let param_idx = index.to_u64()
+                bound_args.push(if param_idx < subst.len() {
+                    subst[param_idx]
+                } else {
+                    .None
+                })
+            }
+            .Some(_) => bound_args.push(.Some(PatSubst { from, ty: arg, seen_len: seen.len() }))
+            .None => bound_args.push(.None)
+        }
+    }
+    let .Some((members, is_enum, is_linear)) = pat_view_tracked_members(env, row, args.len())
+        else { return .Cut }
+    if is_linear { return .Tracked }
+    let next_seen = seen.clone()
+    next_seen.push(TrackedSeen { row, guards })
+    let next_guards = if is_enum { guards + 1 } else { guards }
+    let saw_cut = false
+    for member in members {
+        match pat_view_ty_tracked_rec(
+            env, types, .Some(row), member, bound_args, next_seen, next_guards, depth - 1,
+            mut walk,
+        ) {
+            .Tracked => return .Tracked
+            .Cut => saw_cut = true
+            .Untracked => ()
+        }
+    }
+    if saw_cut { return .Cut }
+    if args.len() == 0 {
+        let _ = walk.untracked.insert(row)
+    }
+    .Untracked
+}
+
+/// Conservative under-approximation of `stelc.own`'s `ty_vpaths[ty].len() > 0`: returns `.Tracked`
+/// only when a `Term.Switch` temp of `id` is guaranteed a `Root.Temp` node in `OwnPathTree` (so
+/// `variant_known_with` can verify nested `VariantField` steps without rewriting the switch).
+/// Each `PatSubst` records the enclosing `seen` prefix at the call site so nested instantiations
+/// like `Option<Option<u64>>` are never mistaken for recursive enums, and `TrackedSeen.guards`
+/// counts enclosing enums so mutually recursive guarded cycles stay tracked. `.Untracked` is only
+/// returned when no branch stopped on `seen`, `depth == 0`, `budget == 0`, or an unresolved node,
+/// so closed rows cached in `walk.untracked` are stack-, depth-, and budget-independent.
+priv fn pat_view_ty_tracked_rec(
+    env: Env,
+    types: stelc.Types,
+    from: Option<u32>,
+    id: stelc.TyId,
+    subst: Vec<Option<PatSubst>>,
+    seen: Vec<TrackedSeen>,
+    guards: u32,
+    depth: u64,
+    mut walk: TrackedWalk,
+) -> TrackedOutcome {
+    if depth == 0 { return .Cut }
+    let .Some(node) = pat_view_node_clone(env, types, from, id) else { return .Cut }
+    match node {
+        .Buf | .Str | .View | .Mut | .Slice => .Tracked
+        .Unit | .Never | .Bool | .Int | .Float | .Simd | .Fn | .Closure => .Untracked
+        .Infer | .Variant => .Cut
+        .Param { index } => {
+            if !pat_view_tracked_charge(mut walk) { return .Cut }
+            let param_idx = index.to_u64()
+            if param_idx < subst.len()
+                && subst[param_idx] is .Some(bound)
+                && bound.seen_len <= seen.len() {
+                let trimmed = [seen[j] for j in 0..bound.seen_len]
+                self(env, types, bound.from, bound.ty, [], trimmed, guards, depth - 1, mut walk)
+            } else { .Cut }
+        }
+        .Array { len, elem } => {
+            if len == 0 { return .Untracked }
+            if !pat_view_tracked_charge(mut walk) { return .Cut }
+            self(env, types, from, elem, subst, seen, guards, depth - 1, mut walk)
+        }
+        .Tuple { items } => {
+            if items.len() == 0 { return .Untracked }
+            if !pat_view_tracked_charge(mut walk) { return .Cut }
+            let saw_cut = false
+            for item in items {
+                match self(env, types, from, item, subst, seen, guards, depth - 1, mut walk) {
+                    .Tracked => return .Tracked
+                    .Cut => saw_cut = true
+                    .Untracked => ()
+                }
+            }
+            if saw_cut { .Cut } else { .Untracked }
+        }
+        .Named { slot, args } => pat_view_tracked_named(
+            env, types, from, slot, args, subst, seen, guards, depth, mut walk,
+        )
+    }
+}
+
+priv fn pat_view_ty_tracked(env: Env, types: stelc.Types, id: stelc.TyId) -> bool {
+    let walk = TrackedWalk {}
+    pat_view_ty_tracked_rec(
+        env, types, .None, id, [], [], 0, PAT_VIEW_TRACKED_MAX_DEPTH, mut walk,
+    ) is .Tracked
+}
+
+priv fn pat_view_inline_cell_leaf(
+    types: stelc.Types,
+    id: stelc.TyId,
+    param_is_cell: bool,
+) -> Option<bool> {
+    let index = stelc.Ordinal.index(id)
+    if index >= types.nodes.len() { return .Some(true) }
+    match types.nodes[index] {
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .View | .Mut | .Slice | .Fn | .Closure => {
+            .Some(false)
+        }
+        .Param => .Some(param_is_cell)
+        .Infer => .Some(true)
+        _ => .None
+    }
+}
+
+/// Conservative over-approximation of `stelc.own`'s `TypeQ.InlineCell`, reusing a caller-owned
+/// `TypeQuery` within a single unmutated `types` snapshot. Returns true whenever `id` may reach an
+/// inline `@interior_mut` struct (stopping at `View | Mut | Slice | Buf | Str | Fn | Closure`), or
+/// fails closed to true on `stelc.Unsupported` (including `TyNode.Infer`, out-of-range `TyId`,
+/// empty body-table `slot.slots`, unguarded cycles, depth/step exhaustion, arity mismatches, and
+/// unknown signatures). When `param_is_cell` is true (owned scrutinee or `pat_tag_view`), also
+/// queries `TypeQ.HasParam` so monomorphizing `T` to `Atomic<U>` cannot regress; note
+/// `TypeQ.HasParam` also traverses `TyNode.Buf`, staying conservatively true for owned generic
+/// buffers.
+priv fn pat_view_has_inline_cell_with(
+    mut query: stelc.own.TypeQuery,
+    env: Env,
+    types: stelc.Types,
+    id: stelc.TyId,
+    param_is_cell: bool,
+) -> bool {
+    if pat_view_inline_cell_leaf(types, id, param_is_cell) is .Some(result) { return result }
+    let grants = stelc.own.TypeGrants {
+        def_hash: stelc.zero_hash(),
+        copy_params: [],
+        clone_params: [],
+        linear_params: [],
+    }
+    try {
+        let has_cell = stelc.own.TypeQuery.basic(
+            mut query, grants, types, env.sigs, .InlineCell, id,
+        )? != 0
+        has_cell || (param_is_cell && stelc.own.TypeQuery.basic(
+            mut query, grants, types, env.sigs, .HasParam, id,
+        )? != 0)
+    } catch {
+        stelc.Unsupported { .. } => true
+    }
+}
+
+/// Single-shot wrapper over `pat_view_has_inline_cell_with` for callers such as `pat_tag_view`.
+priv fn pat_view_has_inline_cell(
+    env: Env,
+    types: stelc.Types,
+    id: stelc.TyId,
+    param_is_cell: bool,
+) -> bool {
+    if pat_view_inline_cell_leaf(types, id, param_is_cell) is .Some(result) { return result }
+    let query = stelc.own.TypeQuery.new()
+    pat_view_has_inline_cell_with(mut query, env, types, id, param_is_cell)
+}
+
+priv fn pat_view_body_has_lend(g: stelc.cfg.Cfg) -> bool {
+    for op in g.ops.rows {
+        if op is .Intrinsic { row: .Lend, args, .. }
+            && args.len() == 1 && args[0] is .Site {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pat_view_has_site_lend(g: stelc.cfg.Cfg) -> bool {
+    if pat_view_body_has_lend(g) { return true }
+    for i in 0..g.closures.rows.len() {
+        if self(g.closures.rows[i].body) { return true }
+    }
+    false
+}
+
+priv fn pat_view_mark(mut flags: Vec<bool>, idx: u64) {
+    if idx < flags.len() { flags[idx] = true }
+}
+
+/// Mark the root local of `pid` in `flags` when `pid` is in bounds and rooted at a local.
+priv fn pat_view_mark_place(g: stelc.cfg.Cfg, pid: stelc.cfg.PlaceId, mut flags: Vec<bool>) {
+    let pi = stelc.Ordinal.index(pid)
+    if pi < g.places.rows.len() && g.places.rows[pi].root is .Local { local } {
+        pat_view_mark(mut flags, stelc.Ordinal.index(local))
+    }
+}
+
+/// Mark locals referenced by `g`, skipping unreferenced bare `Root.Local` rows.
+/// Callers mark formal parameters separately (`0..root_param_count` for the root body,
+/// `cl.params` for closures).
+priv fn pat_view_mark_body_locals(g: stelc.cfg.Cfg, mut flags: Vec<bool>) {
+    // Fail closed when `pat_view_sync_locals` would not update this body or its snapshots.
+    if g.capture_facts.len() != 0 || g.locals.rows.len() != flags.len() {
+        for flag in mut flags { flag = true }
+        return
+    }
+    if g.header.publish_local is .Some(pl) { pat_view_mark(mut flags, pl.to_u64()) }
+    // `CfgBuilder.detached_unseeded` pre-interns bare `Root.Local` rows for every earlier parent
+    // local; `pat_view_sync_locals` retypes those via `cfg_sync_local_places`. Keep projected
+    // rows marked so no stale projection missing `Step.Deref` can survive a promotion.
+    for pl in g.places.rows {
+        if pl.steps.len() != 0 && pl.root is .Local { local } {
+            pat_view_mark(mut flags, stelc.Ordinal.index(local))
+        }
+    }
+    for path in g.paths.rows {
+        if path.steps.len() != 0 && path.root is .Local { local } {
+            pat_view_mark(mut flags, stelc.Ordinal.index(local))
+        }
+    }
+    for u in g.uses.rows { pat_view_mark_place(g, u.place, mut flags) }
+    for op in g.ops.rows {
+        match op {
+            .Fill { dst, .. } => pat_view_mark_place(g, dst, mut flags)
+            .Bind { local, .. } => pat_view_mark(mut flags, stelc.Ordinal.index(local))
+            .ScopeEnd { locals } => {
+                for l in locals { pat_view_mark(mut flags, stelc.Ordinal.index(l)) }
+            }
+            .Call { callee, .. } => if callee is .Local { local } {
+                pat_view_mark(mut flags, local.to_u64())
+            }
+            .Read | .Make | .Intrinsic | .Pure | .Closure | .Assert
+            | .Enter | .Leave | .SpliceMut => ()
+        }
+    }
+    for scl in g.spliced_calls {
+        if scl.callee is .Local { local } { pat_view_mark(mut flags, local.to_u64()) }
+        for a in scl.args {
+            if a.place is .Some(p) { pat_view_mark_place(g, p, mut flags) }
+        }
+        for c in scl.captures { pat_view_mark_place(g, c.place, mut flags) }
+    }
+}
+
+priv fn pat_view_mark_closure_subtree(cl: stelc.cfg.CfgClosure, mut flags: Vec<bool>) {
+    for l in cl.captures { pat_view_mark(mut flags, stelc.Ordinal.index(l)) }
+    for l in cl.params { pat_view_mark(mut flags, stelc.Ordinal.index(l)) }
+    pat_view_mark_body_locals(cl.body, mut flags)
+    if cl.body.closures.rows.len() != 0 { pat_view_mark_closures(cl.body.closures.rows, .None, mut flags) }
+}
+
+priv fn pat_view_mark_closures(closures: Vec<stelc.cfg.CfgClosure>, skip: Option<u64>, mut flags: Vec<bool>) {
+    for i in 0..closures.len() {
+        if skip is .Some(s) && s == i { continue }
+        let cl = closures[i]
+        for l in cl.captures { pat_view_mark(mut flags, stelc.Ordinal.index(l)) }
+        for l in cl.params { pat_view_mark(mut flags, stelc.Ordinal.index(l)) }
+        pat_view_mark_body_locals(cl.body, mut flags)
+        if cl.body.closures.rows.len() != 0 { self(cl.body.closures.rows, .None, mut flags) }
+    }
+}
+
+priv fn pat_view_bump_temp(mut uses: Vec<u32>, t: stelc.cfg.TempId) {
+    let i = stelc.Ordinal.index(t)
+    if i < uses.len() { uses[i] += 1u32 }
+}
+
+priv fn pat_view_bump_args(mut uses: Vec<u32>, mut val_uses: Vec<u32>, args: Vec<stelc.cfg.Arg>) {
+    for a in args {
+        if a is stelc.cfg.Arg.Temp { temp } {
+            pat_view_bump_temp(mut uses, temp)
+            pat_view_bump_temp(mut val_uses, temp)
+        }
+    }
+}
+
+priv fn pat_view_bump_val(mut sc: PatViewScan, t: stelc.cfg.TempId) {
+    pat_view_bump_temp(mut sc.temp_uses, t)
+    pat_view_bump_temp(mut sc.temp_val_uses, t)
+}
+
+priv fn pat_view_scan(env: Env, g: stelc.cfg.Cfg, types: stelc.Types, protected: Vec<bool>) -> PatViewScan {
+    let nl = g.locals.rows.len()
+    let no = g.ops.rows.len()
+    let nt = g.temps.rows.len()
+    let nu = g.uses.rows.len()
+    let sc = PatViewScan {
+        op_block: Vec.filled(no, std.u32.MAX),
+        op_pos: Vec.filled(no, 0u32),
+        temp_def: Vec.filled(nt, Option<u32>.None),
+        temp_multi: Vec.filled(nt, false),
+        temp_uses: Vec.filled(nt, 0u32),
+        temp_val_uses: Vec.filled(nt, 0u32),
+        local_bad: Vec.filled(nl, false),
+        local_partial_or_mut: Vec.filled(nl, false),
+        local_lent: Vec.filled(nl, false),
+        local_needs_deref: Vec.filled(nl, false),
+        local_defs: Vec.filled(nl, Vec.new<u32>()),
+        local_kind: Vec.with_capacity(nl),
+        local_switch_count: Vec.filled(nl, 0u32),
+        local_switch_bad: Vec.filled(nl, false),
+        local_switch_view_bad: Vec.filled(nl, false),
+        site_uses: Vec.filled(nu, 0u32),
+        site_read_ops: Vec.filled(nu, 0u32),
+        site_arg_ops: Vec.filled(nu, 0u32),
+        site_whole_lend: Vec.filled(nu, false),
+    }
+    for i in 0..nl {
+        if (i < protected.len() && protected[i]) || i < g.header.param_count.to_u64() { sc.local_bad[i] = true }
+    }
+    if g.header.publish_local is .Some(pl) { pat_view_mark(mut sc.local_bad, pl.to_u64()) }
+    pat_view_mark_closures(g.closures.rows, .None, mut sc.local_bad)
+    for scl in g.spliced_calls {
+        for a in scl.args {
+            if a.temp is .Some(t) { pat_view_bump_val(mut sc, t) }
+            if a.place is .Some(p) {
+                match g.places.rows[stelc.Ordinal.index(p)].root {
+                    stelc.cfg.Root.Local { local } => pat_view_mark(mut sc.local_bad, stelc.Ordinal.index(local))
+                    stelc.cfg.Root.Temp { temp } => pat_view_bump_temp(mut sc.temp_val_uses, temp)
+                    _ => ()
+                }
+            }
+        }
+        for c in scl.captures {
+            match g.places.rows[stelc.Ordinal.index(c.place)].root {
+                stelc.cfg.Root.Local { local } => pat_view_mark(mut sc.local_bad, stelc.Ordinal.index(local))
+                stelc.cfg.Root.Temp { temp } => pat_view_bump_temp(mut sc.temp_val_uses, temp)
+                _ => ()
+            }
+        }
+    }
+    for cl in g.closures.rows {
+        if cl.inline is .Some(meta) {
+            for st in meta.stubs { if st.param is .Some(t) { pat_view_bump_val(mut sc, t) } }
+        }
+    }
+    for pl in g.places.rows {
+        if pl.root is stelc.cfg.Root.Temp { temp } { pat_view_bump_temp(mut sc.temp_uses, temp) }
+        for st in pl.steps { if st is stelc.cfg.Step.Element { at } { pat_view_bump_val(mut sc, at) } }
+    }
+    for bi in 0..g.blocks.rows.len() {
+        let blk = g.blocks.rows[bi]
+        for p in blk.params {
+            let ti = stelc.Ordinal.index(p.temp)
+            if ti < nt { sc.temp_multi[ti] = true; sc.temp_def[ti] = .None }
+        }
+        for ea in blk.edge_args { for a in ea.args { pat_view_bump_val(mut sc, a) } }
+        for pos in 0..blk.ops.len() {
+            let oi = stelc.Ordinal.index(blk.ops[pos])
+            sc.op_block[oi] = bi.to_u32()
+            sc.op_pos[oi] = pos.to_u32()
+        }
+        match blk.term {
+            stelc.cfg.Term.Branch { cond, .. } => pat_view_bump_val(mut sc, cond)
+            stelc.cfg.Term.Switch { on, .. } => pat_view_bump_temp(mut sc.temp_uses, on)
+            stelc.cfg.Term.Return { value } | stelc.cfg.Term.Raise { value, .. } => pat_view_bump_val(mut sc, value)
+            stelc.cfg.Term.Nonlocal { value: .Some(t), .. } => pat_view_bump_val(mut sc, t)
+            stelc.cfg.Term.Fallible { failures, .. } => for f in failures {
+                let ti = stelc.Ordinal.index(f.error)
+                if ti < nt { sc.temp_multi[ti] = true; sc.temp_def[ti] = .None }
+            }
+            _ => ()
+        }
+    }
+    for oi in 0..no {
+        let op = g.ops.rows[oi]
+        if op.defined_temp() is .Some(t) {
+            let ti = stelc.Ordinal.index(t)
+            if ti < nt && !sc.temp_multi[ti] {
+                if sc.temp_def[ti] is .Some { sc.temp_multi[ti] = true; sc.temp_def[ti] = .None }
+                else { sc.temp_def[ti] = .Some(oi.to_u32()) }
+            }
+        }
+        pat_view_scan_op(g, types, oi, op, mut sc)
+    }
+    // A by-place `Arg.Site` in `Call`/`Intrinsic`/`Pure` may legitimately share one `UseId` with
+    // its acquisition `Op.Read` (`Cfg.use_consumers`). Remapping `u.place` updates both ops at
+    // once; rewritten definition/lend/switch sites still require `site_uses[ui] == 1`.
+    for ui in 0..nu {
+        let u = g.uses.rows[ui]
+        let pl = g.places.rows[stelc.Ordinal.index(u.place)]
+        let cnt = sc.site_uses[ui]
+        if cnt == 1u32 { continue }
+        let acq_pair = cnt == 2u32 && sc.site_read_ops[ui] == 1u32 && sc.site_arg_ops[ui] == 1u32
+            && stelc.Ordinal.index(u.op) < no
+            && match g.ops.rows[stelc.Ordinal.index(u.op)] {
+                stelc.cfg.Op.Read { site: rs, .. } => stelc.Ordinal.index(rs) == ui
+                _ => false
+            }
+        match pl.root {
+            stelc.cfg.Root.Local { local } => {
+                let li = stelc.Ordinal.index(local)
+                if cnt == 0u32 {
+                    sc.local_needs_deref[li] = true
+                    if !pat_view_is_read(u.how) { sc.local_partial_or_mut[li] = true; sc.local_bad[li] = true }
+                } else if acq_pair {
+                    if sc.site_whole_lend[ui] { sc.local_needs_deref[li] = true }
+                } else {
+                    sc.local_bad[li] = true
+                    if !pat_view_is_read(u.how) { sc.local_partial_or_mut[li] = true }
+                }
+            }
+            stelc.cfg.Root.Temp { temp } => {
+                if cnt > 1u32 && !acq_pair { pat_view_bump_temp(mut sc.temp_val_uses, temp) }
+            }
+            _ => ()
+        }
+    }
+    // `Use.Value` can lower to `Release.Take` (move) when its result feeds an owning sink.
+    // Exclude any non-trivially-copyable local (and any `PatternRoot` feeding an owning sibling)
+    // so promotion never redirects a `Release.Take` through `Deref` (`PartialGap.ElementLinear`).
+    let temp_wants_own = Vec.filled(nt, false)
+    let local_wants_own = Vec.filled(nl, false)
+    let pub_loc = g.header.publish_local
+    let n_params = g.header.param_count.to_u64()
+    for i in 0..nl {
+        let is_pub = pub_loc is .Some(pl) && pl.to_u64() == i
+        let is_ext = i < n_params || is_pub || (i < protected.len() && protected[i]) || g.locals.rows[i].binder is stelc.Binder.Mut
+        let is_reassign = sc.local_defs[i].len() > 1 && !pat_view_same_pat_root_defs(g, sc, i)
+        if (sc.local_partial_or_mut[i] || is_ext || is_reassign) && !pat_view_is_trivial_copy(types, g.locals.rows[i].ty) {
+            local_wants_own[i] = true
+        }
+    }
+    for scl in g.spliced_calls {
+        for a in scl.args {
+            if a.temp is .Some(t) && !pat_view_is_trivial_copy(types, g.temp_ty(t)) { temp_wants_own[stelc.Ordinal.index(t)] = true }
+        }
+    }
+    let temp_fills = Vec.filled(nt, 0u32)
+    let block_preds = Vec.filled(g.blocks.rows.len(), 0u32)
+    for oi in 0..no {
+        if g.ops.rows[oi] is stelc.cfg.Op.Fill { dst, .. } {
+            let pl = g.places.rows[stelc.Ordinal.index(dst)]
+            if pl.steps.len() == 0 && pl.root is stelc.cfg.Root.Temp { temp } {
+                let ti = stelc.Ordinal.index(temp)
+                temp_fills[ti] += 1u32
+                if temp_fills[ti] == 2u32 && !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[ti] = true }
+            }
+        }
+    }
+    for blk in g.blocks.rows {
+        for ea in blk.edge_args {
+            if pat_view_edge_target(blk.term, ea.edge.to_u64()) is .Some(to_id) {
+                block_preds[stelc.Ordinal.index(to_id)] += 1u32
+            }
+        }
+    }
+    for bi in 0..g.blocks.rows.len() {
+        if block_preds[bi] > 1u32 {
+            for p in g.blocks.rows[bi].params {
+                let ti = stelc.Ordinal.index(p.temp)
+                if !pat_view_is_trivial_copy(types, g.temp_ty(p.temp)) { temp_wants_own[ti] = true }
+            }
+        }
+    }
+    for oi in 0..no {
+        match g.ops.rows[oi] {
+            stelc.cfg.Op.Make { parts, .. } => for t in parts {
+                if !pat_view_is_trivial_copy(types, g.temp_ty(t)) { temp_wants_own[stelc.Ordinal.index(t)] = true }
+            }
+            stelc.cfg.Op.Call { args, conventions, .. } => for j in 0..args.len() {
+                if args[j] is stelc.cfg.Arg.Temp { temp } && (j >= conventions.len() || conventions[j] is stelc.Binder.Move) {
+                    if !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[stelc.Ordinal.index(temp)] = true }
+                }
+            }
+            stelc.cfg.Op.Intrinsic { row, args, .. } => {
+                let ir = stelc.intrinsics.row_at(row)
+                for j in 0..args.len() {
+                    let needs_own = !stelc.intrinsics.accepts_id(row, args.len())
+                        || !(stelc.intrinsics.binder_at(row, args.len(), j) is stelc.Binder.View)
+                        || (ir.writes_elements && (args.len() != ir.args.len() || stelc.intrinsics.writes_elements_at(ir, j)))
+                        || (ir.caps & stelc.Cap.Unsafe.bit()) != 0u64
+                    if !needs_own { continue }
+                    match args[j] {
+                        stelc.cfg.Arg.Temp { temp } => if !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[stelc.Ordinal.index(temp)] = true }
+                        stelc.cfg.Arg.Site { site } => {
+                            let pl = g.places.rows[stelc.Ordinal.index(g.uses.rows[stelc.Ordinal.index(site)].place)]
+                            match pl.root {
+                                stelc.cfg.Root.Local { local } => {
+                                    let li = stelc.Ordinal.index(local)
+                                    if !pat_view_is_trivial_copy(types, g.locals.rows[li].ty) { local_wants_own[li] = true }
+                                }
+                                stelc.cfg.Root.Temp { temp } => {
+                                    let ti = stelc.Ordinal.index(temp)
+                                    if !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[ti] = true }
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+            }
+            stelc.cfg.Op.Fill { dst, src } => {
+                let pl = g.places.rows[stelc.Ordinal.index(dst)]
+                if (pl.steps.len() > 0 || pl.root is stelc.cfg.Root.Arena) && !pat_view_is_trivial_copy(types, pl.ty) {
+                    temp_wants_own[stelc.Ordinal.index(src)] = true
+                }
+            }
+            _ => ()
+        }
+    }
+    for blk in g.blocks.rows {
+        match blk.term {
+            stelc.cfg.Term.Return { value } | stelc.cfg.Term.Raise { value, .. } => {
+                if !pat_view_is_trivial_copy(types, g.temp_ty(value)) { temp_wants_own[stelc.Ordinal.index(value)] = true }
+            }
+            stelc.cfg.Term.Nonlocal { value: .Some(value), .. } => {
+                if !pat_view_is_trivial_copy(types, g.temp_ty(value)) { temp_wants_own[stelc.Ordinal.index(value)] = true }
+            }
+            _ => ()
+        }
+    }
+    let own_ch = true
+    while own_ch {
+        own_ch = false
+        for blk in g.blocks.rows {
+            for ea in blk.edge_args {
+                let .Some(to_id) = pat_view_edge_target(blk.term, ea.edge.to_u64()) else { continue }
+                let to_blk = g.blocks.rows[stelc.Ordinal.index(to_id)]
+                for j in 0..ea.args.len() {
+                    if j < to_blk.params.len() && temp_wants_own[stelc.Ordinal.index(to_blk.params[j].temp)] {
+                        let a = ea.args[j]
+                        let ai = stelc.Ordinal.index(a)
+                        if !temp_wants_own[ai] && !pat_view_is_trivial_copy(types, g.temp_ty(a)) {
+                            temp_wants_own[ai] = true
+                            own_ch = true
+                        }
+                    }
+                }
+            }
+        }
+        for oi in 0..no {
+            match g.ops.rows[oi] {
+                stelc.cfg.Op.Fill { dst, src } => {
+                    let pl = g.places.rows[stelc.Ordinal.index(dst)]
+                    if pl.steps.len() != 0 { continue }
+                    let dst_own = match pl.root {
+                        stelc.cfg.Root.Local { local } => local_wants_own[stelc.Ordinal.index(local)]
+                        stelc.cfg.Root.Temp { temp } => temp_wants_own[stelc.Ordinal.index(temp)]
+                        _ => false
+                    }
+                    let si = stelc.Ordinal.index(src)
+                    if dst_own && !temp_wants_own[si] && !pat_view_is_trivial_copy(types, g.temp_ty(src)) {
+                        temp_wants_own[si] = true
+                        own_ch = true
+                    }
+                }
+                stelc.cfg.Op.Read { dst, site } => {
+                    if !temp_wants_own[stelc.Ordinal.index(dst)] { continue }
+                    let u = g.uses.rows[stelc.Ordinal.index(site)]
+                    if !(u.how is stelc.cfg.Use.Value | stelc.cfg.Use.Move | stelc.cfg.Use.Copy) { continue }
+                    let pl = g.places.rows[stelc.Ordinal.index(u.place)]
+                    if pat_view_is_trivial_copy(types, pl.ty) { continue }
+                    match pl.root {
+                        stelc.cfg.Root.Local { local } => {
+                            let li = stelc.Ordinal.index(local)
+                            if !local_wants_own[li] && !pat_view_is_trivial_copy(types, g.locals.rows[li].ty) { local_wants_own[li] = true; own_ch = true }
+                        }
+                        stelc.cfg.Root.Temp { temp } => {
+                            let ti = stelc.Ordinal.index(temp)
+                            if !temp_wants_own[ti] && !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[ti] = true; own_ch = true }
+                        }
+                        _ => ()
+                    }
+                }
+                stelc.cfg.Op.Bind { local, site } => {
+                    if !local_wants_own[stelc.Ordinal.index(local)] { continue }
+                    let u = g.uses.rows[stelc.Ordinal.index(site)]
+                    let pl = g.places.rows[stelc.Ordinal.index(u.place)]
+                    if pat_view_is_trivial_copy(types, pl.ty) { continue }
+                    match pl.root {
+                        stelc.cfg.Root.Local { local: sl } if u.how is stelc.cfg.Use.Value | stelc.cfg.Use.Move | stelc.cfg.Use.Copy => {
+                            let li = stelc.Ordinal.index(sl)
+                            if !local_wants_own[li] && !pat_view_is_trivial_copy(types, g.locals.rows[li].ty) { local_wants_own[li] = true; own_ch = true }
+                        }
+                        stelc.cfg.Root.Temp { temp } => {
+                            // `mode_bind_moves` ignores `u.how` (`pat_leaf_binds` emits `Use.View`) and moves
+                            // whenever the source temp is not `ValMode.Lent`.
+                            let ti = stelc.Ordinal.index(temp)
+                            if !temp_wants_own[ti] && !pat_view_is_trivial_copy(types, g.temp_ty(temp)) { temp_wants_own[ti] = true; own_ch = true }
+                        }
+                        _ => ()
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for i in 0..nl {
+        if local_wants_own[i] { sc.local_bad[i] = true }
+    }
+    for bi in 0..g.blocks.rows.len() {
+        let stelc.cfg.Term.Switch { on, .. } = g.blocks.rows[bi].term else { continue }
+        let ti = stelc.Ordinal.index(on)
+        let on_ty = g.temp_ty(on)
+        let on_is_view = stelc.Ordinal.index(on_ty) < types.nodes.len() && types.nodes[stelc.Ordinal.index(on_ty)] is stelc.TyNode.View
+        let .Some(def_oi) = sc.temp_def[ti] else { continue }
+        let stelc.cfg.Op.Read { site, .. } = g.ops.rows[def_oi.to_u64()] else { continue }
+        let ui = stelc.Ordinal.index(site)
+        let pl = g.places.rows[stelc.Ordinal.index(g.uses.rows[ui].place)]
+        let stelc.cfg.Root.Local { local } = pl.root else { continue }
+        let li = stelc.Ordinal.index(local)
+        if pl.steps.len() == 0 {
+            sc.local_switch_count[li] += 1u32
+            if sc.op_block[def_oi.to_u64()] != bi.to_u32() || sc.temp_val_uses[ti] != 0u32 || sc.site_uses[ui] != 1u32 || stelc.Ordinal.index(on_ty) != stelc.Ordinal.index(g.locals.rows[li].ty) {
+                sc.local_switch_bad[li] = true
+            }
+            if !on_is_view { sc.local_switch_view_bad[li] = true }
+        } else if pl.steps.len() == 1 && pl.steps[0] is stelc.cfg.Step.Deref && !on_is_view {
+            sc.local_switch_view_bad[li] = true
+        }
+    }
+    for i in 0..nl {
+        let loc = g.locals.rows[i]
+        let kind = pat_view_ty_kind(env, types, loc.ty)
+        sc.local_kind.push(kind)
+        if kind is .ViewOrMut | .Bad || (kind is .PairOrParam && sc.local_needs_deref[i]) { sc.local_bad[i] = true }
+        if !(loc.role is stelc.LocalRole.User || loc.role is stelc.LocalRole.PatternRoot { exit: stelc.PatternExit.Whole }) {
+            sc.local_bad[i] = true
+        }
+    }
+    sc
+}
+
+priv fn pat_view_note_site(g: stelc.cfg.Cfg, site: stelc.cfg.UseId, mut sc: PatViewScan, read_ok: bool) {
+    let ui = stelc.Ordinal.index(site)
+    sc.site_uses[ui] += 1u32
+    let u = g.uses.rows[ui]
+    let pl = g.places.rows[stelc.Ordinal.index(u.place)]
+    if pl.root is stelc.cfg.Root.Temp { temp } {
+        if !read_ok || !pat_view_is_read(u.how) || pl.steps.len() == 0 {
+            pat_view_bump_temp(mut sc.temp_val_uses, temp)
+        }
+        return
+    }
+    let stelc.cfg.Root.Local { local } = pl.root else { return }
+    let li = stelc.Ordinal.index(local)
+    if !read_ok || !pat_view_is_read(u.how) {
+        sc.local_partial_or_mut[li] = true
+        sc.local_bad[li] = true
+    } else {
+        sc.local_needs_deref[li] = true
+    }
+}
+
+priv fn pat_view_scan_op(
+    g: stelc.cfg.Cfg,
+    types: stelc.Types,
+    oi: u64,
+    op: stelc.cfg.Op,
+    mut sc: PatViewScan,
+) {
+    match op {
+        stelc.cfg.Op.Fill { dst, src } => {
+            pat_view_bump_val(mut sc, src)
+            let pl = g.places.rows[stelc.Ordinal.index(dst)]
+            match pl.root {
+                stelc.cfg.Root.Local { local } => {
+                    let li = stelc.Ordinal.index(local)
+                    if pl.steps.len() != 0 { sc.local_partial_or_mut[li] = true; sc.local_bad[li] = true }
+                    else { sc.local_defs[li].push(oi.to_u32()) }
+                }
+                stelc.cfg.Root.Temp { temp } => pat_view_bump_temp(mut sc.temp_val_uses, temp)
+                _ => ()
+            }
+        }
+        stelc.cfg.Op.Bind { local, site } => {
+            sc.local_defs[stelc.Ordinal.index(local)].push(oi.to_u32())
+            pat_view_note_site(g, site, mut sc, true)
+        }
+        stelc.cfg.Op.Read { site, .. } => {
+            sc.site_read_ops[stelc.Ordinal.index(site)] += 1u32
+            pat_view_note_site(g, site, mut sc, true)
+        }
+        stelc.cfg.Op.Make { parts, .. } => for t in parts { pat_view_bump_val(mut sc, t) }
+        stelc.cfg.Op.Assert { cond } => pat_view_bump_val(mut sc, cond)
+        stelc.cfg.Op.Pure { args, .. } => {
+            pat_view_bump_args(mut sc.temp_uses, mut sc.temp_val_uses, args)
+            for a in args {
+                if a is stelc.cfg.Arg.Site { site } {
+                    sc.site_arg_ops[stelc.Ordinal.index(site)] += 1u32
+                    pat_view_note_site(g, site, mut sc, true)
+                }
+            }
+        }
+        .Call { callee, args, conventions, .. } => {
+            pat_view_bump_args(mut sc.temp_uses, mut sc.temp_val_uses, args)
+            if callee is stelc.Callee.Local { local } {
+                pat_view_mark(mut sc.local_partial_or_mut, local.to_u64())
+                pat_view_mark(mut sc.local_bad, local.to_u64())
+            }
+            for j in 0..args.len() {
+                if args[j] is stelc.cfg.Arg.Site { site } {
+                    sc.site_arg_ops[stelc.Ordinal.index(site)] += 1u32
+                    let ok = j < conventions.len() && conventions[j] is .View
+                    pat_view_note_site(g, site, mut sc, ok)
+                }
+            }
+        }
+        stelc.cfg.Op.Intrinsic { dst, row, args, .. } => {
+            pat_view_bump_args(mut sc.temp_uses, mut sc.temp_val_uses, args)
+            let ir = stelc.intrinsics.row_at(row)
+            let pure_read = ir.deterministic && (ir.caps & stelc.Cap.Unsafe.bit()) == 0u64 && !ir.writes_elements
+            for j in 0..args.len() {
+                let stelc.cfg.Arg.Site { site } = args[j] else { continue }
+                let ui = stelc.Ordinal.index(site)
+                sc.site_uses[ui] += 1u32
+                sc.site_arg_ops[ui] += 1u32
+                let u = g.uses.rows[ui]
+                let pl = g.places.rows[stelc.Ordinal.index(u.place)]
+                if pl.root is stelc.cfg.Root.Temp { temp } {
+                    let is_lend = row is stelc.intrinsics.IntrinsicId.Lend && args.len() == 1 && j == 0
+                    let view_slot = is_lend || (pure_read && stelc.intrinsics.accepts_id(row, args.len()) && stelc.intrinsics.binder_at(row, args.len(), j) is stelc.Binder.View)
+                    if !pat_view_is_read(u.how) || !view_slot || pl.steps.len() == 0 {
+                        pat_view_bump_temp(mut sc.temp_val_uses, temp)
+                    }
+                    continue
+                }
+                let stelc.cfg.Root.Local { local } = pl.root else { continue }
+                let li = stelc.Ordinal.index(local)
+                if !pat_view_is_read(u.how) {
+                    sc.local_partial_or_mut[li] = true
+                    sc.local_bad[li] = true
+                } else if row is stelc.intrinsics.IntrinsicId.Lend && args.len() == 1 && j == 0 {
+                    sc.local_lent[li] = true
+                    if pl.steps.len() == 0 && pat_view_ty_is_view_of(types, g.temp_ty(dst), g.locals.rows[li].ty) {
+                        sc.site_whole_lend[ui] = true
+                    } else {
+                        sc.local_needs_deref[li] = true
+                    }
+                } else {
+                    let view_slot = stelc.intrinsics.accepts_id(row, args.len()) && stelc.intrinsics.binder_at(row, args.len(), j) is stelc.Binder.View
+                    if !pure_read || !view_slot { sc.local_bad[li] = true }
+                    sc.local_needs_deref[li] = true
+                }
+            }
+        }
+        stelc.cfg.Op.Closure { captures, .. } => for site in captures { pat_view_note_site(g, site, mut sc, false) }
+        stelc.cfg.Op.SpliceMut { site } => pat_view_note_site(g, site, mut sc, false)
+        stelc.cfg.Op.Enter | stelc.cfg.Op.Leave | stelc.cfg.Op.ScopeEnd => ()
+    }
+}
+
+priv fn pat_view_collect_chain(places: Vec<stelc.cfg.Place>, pid: stelc.cfg.PlaceId) -> Option<PlaceChain> {
+    let chain: Vec<u64> = []
+    let cur = stelc.Ordinal.index(pid)
+    let cap = places.len()
+    for _ in 0..cap {
+        let p = places[cur]
+        match p.up {
+            .Some(up) => {
+                if p.steps.len() == 0 { return .None }
+                chain.push(cur)
+                cur = stelc.Ordinal.index(up)
+            }
+            .None => {
+                if p.steps.len() != 0 { return .None }
+                let steps: Vec<stelc.cfg.Step> = Vec.with_capacity(chain.len())
+                let step_tys: Vec<stelc.TyId> = Vec.with_capacity(chain.len())
+                let k = chain.len()
+                while k > 0 {
+                    k -= 1
+                    let row = places[chain[k]]
+                    steps.push(row.steps[row.steps.len() - 1])
+                    step_tys.push(row.ty)
+                }
+                return .Some(PlaceChain { root: p.root, root_ty: p.ty, steps, step_tys })
+            }
+        }
+    }
+    .None
+}
+
+priv fn pat_view_no_intervening_write(g: stelc.cfg.Cfg, sc: PatViewScan, read_oi: u32, fill_oi: u32, strict: bool) -> bool {
+    let rb = sc.op_block[read_oi.to_u64()]
+    if rb == std.u32.MAX || rb != sc.op_block[fill_oi.to_u64()] { return false }
+    let rp = sc.op_pos[read_oi.to_u64()].to_u64()
+    let fp = sc.op_pos[fill_oi.to_u64()].to_u64()
+    if fp <= rp { return false }
+    if strict { return rp + 1 == fp }
+    let ops = g.blocks.rows[rb.to_u64()].ops
+    for k in (rp + 1)..fp {
+        match g.ops.rows[stelc.Ordinal.index(ops[k])] {
+            stelc.cfg.Op.Pure { args, .. } => {
+                for a in args {
+                    if a is stelc.cfg.Arg.Site { site } && !pat_view_is_read(g.uses.rows[stelc.Ordinal.index(site)].how) { return false }
+                }
+            }
+            stelc.cfg.Op.Read { site, .. } => {
+                if !pat_view_is_read(g.uses.rows[stelc.Ordinal.index(site)].how) { return false }
+            }
+            stelc.cfg.Op.Intrinsic { row: stelc.intrinsics.IntrinsicId.Lend, .. } => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn pat_view_root_cand(
+    env: Env,
+    types: stelc.Types,
+    g: stelc.cfg.Cfg,
+    sc: PatViewScan,
+    root_param_count: u64,
+    li: u64,
+    mut query: stelc.own.TypeQuery,
+) -> Option<RootCand> {
+    if sc.local_bad[li] || !(sc.local_kind[li] is .Thin) || sc.local_defs[li].len() != 1 { return .None }
+    if !(g.locals.rows[li].role is stelc.LocalRole.PatternRoot { exit: stelc.PatternExit.Whole }) { return .None }
+    let fill_oi = sc.local_defs[li][0]
+    let stelc.cfg.Op.Fill { src, .. } = g.ops.rows[fill_oi.to_u64()] else { return .None }
+    let si = stelc.Ordinal.index(src)
+    let .Some(read_oi) = sc.temp_def[si] else { return .None }
+    if sc.temp_uses[si] != 1u32 { return .None }
+    let stelc.cfg.Op.Read { site, .. } = g.ops.rows[read_oi.to_u64()] else { return .None }
+    if sc.site_uses[stelc.Ordinal.index(site)] != 1u32 { return .None }
+    let u = g.uses.rows[stelc.Ordinal.index(site)]
+    if !pat_view_is_borrow_read(u.how) { return .None }
+    let pl = g.places.rows[stelc.Ordinal.index(u.place)]
+    let stelc.cfg.Root.Local { local: sl } = pl.root else { return .None }
+    if stelc.Ordinal.index(sl) == li || stelc.Ordinal.index(pl.ty) != stelc.Ordinal.index(g.locals.rows[li].ty) { return .None }
+    let has_elem = false
+    for st in pl.steps {
+        if st is stelc.cfg.Step.UnionField { return .None }
+        if st is stelc.cfg.Step.Element { has_elem = true }
+    }
+    if !pat_view_no_intervening_write(g, sc, read_oi, fill_oi, has_elem) { return .None }
+    let sl_idx = stelc.Ordinal.index(sl)
+    let src_owned = sl_idx >= root_param_count || g.locals.rows[sl_idx].binder is stelc.Binder.Move
+    if pat_view_has_inline_cell_with(mut query, env, types, g.locals.rows[li].ty, src_owned) {
+        return .None
+    }
+    .Some(RootCand { read_oi, fill_oi, src_temp: src, site, src_place: u.place, src_loc: stelc.Ordinal.index(sl).to_u32(), src_whole: pl.steps.len() == 0, src_has_elem: has_elem })
+}
+
+priv fn pat_view_unwind(g: stelc.cfg.Cfg, sc: PatViewScan, start: stelc.cfg.PlaceId) -> Option<(stelc.cfg.Root, Vec<stelc.cfg.Step>, Vec<stelc.TyId>)> {
+    let first = pat_view_collect_chain(g.places.rows, start)?
+    let cur_root = first.root
+    let steps = first.steps
+    let step_tys = first.step_tys
+    for _ in 0..(g.temps.rows.len() + 1) {
+        let stelc.cfg.Root.Temp { temp } = cur_root else { return .Some((cur_root, steps, step_tys)) }
+        let .Some(hop_oi) = sc.temp_def[stelc.Ordinal.index(temp)] else { return .None }
+        let stelc.cfg.Op.Read { site, .. } = g.ops.rows[hop_oi.to_u64()] else { return .None }
+        if sc.site_uses[stelc.Ordinal.index(site)] != 1u32 { return .None }
+        let u = g.uses.rows[stelc.Ordinal.index(site)]
+        if !pat_view_is_borrow_read(u.how) { return .None }
+        let pre = pat_view_collect_chain(g.places.rows, u.place)?
+        let ns: Vec<stelc.cfg.Step> = pre.steps
+        let nt: Vec<stelc.TyId> = pre.step_tys
+        ns.append_move(move steps)
+        nt.append_move(move step_tys)
+        steps = move ns
+        step_tys = move nt
+        cur_root = pre.root
+    }
+    .None
+}
+
+priv fn pat_view_bind_cand(env: Env, g: stelc.cfg.Cfg, types: stelc.Types, sc: PatViewScan, root_cand: Vec<Option<RootCand>>, li: u64) -> Option<Vec<BindDef>> {
+    if sc.local_bad[li] || sc.local_defs[li].len() == 0 { return .None }
+    if !(g.locals.rows[li].role is stelc.LocalRole.User) { return .None }
+    let want_ty = stelc.Ordinal.index(g.locals.rows[li].ty)
+    let defs: Vec<BindDef> = Vec.with_capacity(sc.local_defs[li].len())
+    for def_oi in sc.local_defs[li] {
+        let (is_bind, read_oi, src_temp, site): (bool, u32, stelc.cfg.TempId, stelc.cfg.UseId) = match g.ops.rows[def_oi.to_u64()] {
+            stelc.cfg.Op.Bind { site, .. } => if sc.op_block[def_oi.to_u64()] != std.u32.MAX { (true, def_oi, stelc.Ordinal.of(0), site) } else { return .None }
+            stelc.cfg.Op.Fill { src, .. } => {
+                let si = stelc.Ordinal.index(src)
+                let .Some(roi) = sc.temp_def[si] else { return .None }
+                if sc.temp_uses[si] != 1u32 || !pat_view_no_intervening_write(g, sc, roi, def_oi, true) { return .None }
+                let stelc.cfg.Op.Read { site, .. } = g.ops.rows[roi.to_u64()] else { return .None }
+                (false, roi, src, site)
+            }
+            _ => return .None
+        }
+        if sc.site_uses[stelc.Ordinal.index(site)] != 1u32 { return .None }
+        let u = g.uses.rows[stelc.Ordinal.index(site)]
+        if !pat_view_is_borrow_read(u.how) { return .None }
+        if stelc.Ordinal.index(g.places.rows[stelc.Ordinal.index(u.place)].ty) != want_ty { return .None }
+        let (root, steps, step_tys) = pat_view_unwind(g, sc, u.place)?
+        let stelc.cfg.Root.Local { local: pr_id } = root else { return .None }
+        let pr = stelc.Ordinal.index(pr_id)
+        if pr == li || sc.local_defs[pr].len() != 1 || sc.local_partial_or_mut[pr] { return .None }
+        if !(g.locals.rows[pr].role is stelc.LocalRole.PatternRoot { exit: stelc.PatternExit.Whole }) { return .None }
+        let (pr_is_view, base_k): (bool, u64) = match pat_view_elem_is_thin(env, types, g.locals.rows[pr].ty) {
+            .Some(elem) => if steps.len() > 0 && steps[0] is stelc.cfg.Step.Deref && stelc.Ordinal.index(step_tys[0]) == stelc.Ordinal.index(elem) { (true, 1u64) } else { return .None }
+            .None => if root_cand[pr] is .Some { (false, 0u64) } else { return .None }
+        }
+        for k in 0..steps.len() {
+            let st = steps[k]
+            if !(st is stelc.cfg.Step.Field | stelc.cfg.Step.VariantField | stelc.cfg.Step.Deref) { return .None }
+            if st is stelc.cfg.Step.Deref && k > 0 && pat_view_elem_is_thin(env, types, step_tys[k - 1]) is .None { return .None }
+            if st is stelc.cfg.Step.VariantField {
+                let parent_ty = if k == 0 { g.locals.rows[pr].ty } else { step_tys[k - 1] }
+                let tracked = if k == base_k && pr_is_view {
+                    (sc.local_switch_count[pr] > 0u32 && !sc.local_switch_view_bad[pr]) || pat_view_ty_tracked(env, types, parent_ty)
+                } else if k == base_k {
+                    (pat_view_is_enum(env, types, parent_ty) && sc.local_switch_count[pr] > 0u32 && !sc.local_switch_bad[pr]) || pat_view_ty_tracked(env, types, parent_ty)
+                } else {
+                    pat_view_ty_tracked(env, types, parent_ty)
+                }
+                if !tracked { return .None }
+            }
+        }
+        defs.push(BindDef { is_bind, read_oi, def_oi, src_temp, site, pat_root: pr.to_u32(), direct_root: false, steps, step_tys })
+    }
+    .Some(defs)
+}
+
+priv fn pat_view_remap(mut g: stelc.cfg.Cfg, mut ix: stelc.cfg.PlaceIndex, old: Vec<stelc.cfg.Place>, orig_ty: Vec<stelc.TyId>, view_ty: Vec<stelc.TyId>, promote: Vec<bool>, switch_view_ty: Vec<Option<stelc.TyId>>, mut memo: Vec<Option<stelc.cfg.PlaceId>>, pid: stelc.cfg.PlaceId) -> stelc.cfg.PlaceId {
+    let pi = stelc.Ordinal.index(pid)
+    if memo[pi] is .Some(hit) { return hit }
+    let .Some(ch) = pat_view_collect_chain(old, pid) else { return pid }
+    let cur = match ch.root {
+        stelc.cfg.Root.Local { local } if promote[stelc.Ordinal.index(local)] => {
+            let li = stelc.Ordinal.index(local)
+            let r = ix.root(mut g, ch.root, view_ty[li])
+            ix.step(mut g, r, stelc.cfg.Step.Deref, orig_ty[li])
+        }
+        stelc.cfg.Root.Temp { temp } if stelc.Ordinal.index(temp) < switch_view_ty.len() && switch_view_ty[stelc.Ordinal.index(temp)] is .Some => {
+            let .Some(vt) = switch_view_ty[stelc.Ordinal.index(temp)] else { return pid }
+            let r = ix.root(mut g, ch.root, vt)
+            ix.step(mut g, r, stelc.cfg.Step.Deref, ch.root_ty)
+        }
+        _ => ix.root(mut g, ch.root, ch.root_ty)
+    }
+    for k in 0..ch.steps.len() { cur = ix.step(mut g, cur, ch.steps[k], ch.step_tys[k]) }
+    memo[pi] = .Some(cur)
+    cur
+}
+
+/// True when a pure-`Field` binding over a `RootCand` can lend `rc.src_place + d.steps` directly
+/// instead of staging a whole-root `Lend(rc.src_place)`, keeping disjoint sibling struct/tuple
+/// fields mutable while the binding view is live.
+priv fn pat_view_can_direct_lend(g: stelc.cfg.Cfg, sc: PatViewScan, rc: RootCand, d: BindDef) -> bool {
+    if rc.src_has_elem || d.steps.len() == 0 { return false }
+    for st in d.steps { if !(st is stelc.cfg.Step.Field) { return false } }
+    let rb = sc.op_block[rc.read_oi.to_u64()]
+    if rb == std.u32.MAX || rb != sc.op_block[d.read_oi.to_u64()] { return false }
+    let rp = sc.op_pos[rc.read_oi.to_u64()].to_u64()
+    let dp = sc.op_pos[d.read_oi.to_u64()].to_u64()
+    if dp <= rp { return false }
+    let sl = rc.src_loc.to_u64()
+    let ops = g.blocks.rows[rb.to_u64()].ops
+    for k in (rp + 1)..dp {
+        match g.ops.rows[stelc.Ordinal.index(ops[k])] {
+            stelc.cfg.Op.Pure { args, .. } => {
+                for a in args {
+                    if a is stelc.cfg.Arg.Site { site } && !pat_view_is_read(g.uses.rows[stelc.Ordinal.index(site)].how) { return false }
+                }
+            }
+            stelc.cfg.Op.Read { site, .. } | stelc.cfg.Op.Bind { site, .. } => {
+                if !pat_view_is_read(g.uses.rows[stelc.Ordinal.index(site)].how) { return false }
+            }
+            stelc.cfg.Op.Intrinsic { row: stelc.intrinsics.IntrinsicId.Lend, args, .. } => {
+                for a in args {
+                    if a is stelc.cfg.Arg.Site { site } && !pat_view_is_read(g.uses.rows[stelc.Ordinal.index(site)].how) { return false }
+                }
+            }
+            stelc.cfg.Op.Fill { dst, .. } => {
+                let pl = g.places.rows[stelc.Ordinal.index(dst)]
+                if pl.steps.len() != 0 { return false }
+                let stelc.cfg.Root.Local { local } = pl.root else { return false }
+                let fl = stelc.Ordinal.index(local)
+                if fl == sl || sc.local_partial_or_mut[fl] || sc.local_defs[fl].len() != 1 { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn cfg_lower_pat_view_body(env: Env, mut g: stelc.cfg.Cfg, mut types: stelc.Types, root_param_count: u64, protected: Vec<bool>) -> Option<Vec<u64>> {
+    if g.capture_facts.len() != 0 { return .None }
+    if !pat_view_body_has_lend(g) { return .None }
+    let sc = pat_view_scan(env, g, types, protected)
+    if !sc.local_lent.any({ x => x }) { return .None }
+    let nl = g.locals.rows.len()
+    let query = stelc.own.TypeQuery.new()
+    let root_cand: Vec<Option<RootCand>> = Vec.with_capacity(nl)
+    for i in 0..nl {
+        root_cand.push(pat_view_root_cand(env, types, g, sc, root_param_count, i, mut query))
+    }
+    let bind_cand: Vec<Option<Vec<BindDef>>> = [pat_view_bind_cand(env, g, types, sc, root_cand, i) for i in 0..nl]
+    for i in 0..nl {
+        if bind_cand[i] is .Some(defs) {
+            let updated: Vec<BindDef> = Vec.with_capacity(defs.len())
+            for d in defs {
+                let pr = d.pat_root.to_u64()
+                let direct = match root_cand[pr] {
+                    .Some(rc) => {
+                        let sl = rc.src_loc.to_u64()
+                        bind_cand[sl] is .None && root_cand[sl] is .None && pat_view_can_direct_lend(g, sc, rc, d)
+                    }
+                    .None => false
+                }
+                updated.push(BindDef { is_bind: d.is_bind, read_oi: d.read_oi, def_oi: d.def_oi, src_temp: d.src_temp, site: d.site, pat_root: d.pat_root, direct_root: direct, steps: d.steps.clone(), step_tys: d.step_tys.clone() })
+            }
+            bind_cand[i] = .Some(move updated)
+        }
+    }
+    let promote = Vec.filled(nl, false)
+    let any = false
+    for i in 0..nl {
+        if sc.local_lent[i] && bind_cand[i] is .Some { promote[i] = true; any = true }
+    }
+    if !any { return .None }
+    let ch = true
+    while ch {
+        ch = false
+        for i in 0..nl {
+            if !promote[i] { continue }
+            if bind_cand[i] is .Some(defs) {
+                for d in defs {
+                    if d.direct_root { continue }
+                    let pr = d.pat_root.to_u64()
+                    if !promote[pr] && root_cand[pr] is .Some { promote[pr] = true; ch = true }
+                }
+            }
+            if root_cand[i] is .Some(rc) {
+                let sl = rc.src_loc.to_u64()
+                if !promote[sl] && (bind_cand[sl] is .Some || root_cand[sl] is .Some) { promote[sl] = true; ch = true }
+            }
+        }
+    }
+    for pi in 0..g.places.rows.len() {
+        if pat_view_collect_chain(g.places.rows, stelc.Ordinal.of(pi)) is .None { return .None }
+    }
+    pat_view_apply(env, mut g, mut types, sc, root_cand, bind_cand, promote)
+}
+
+priv fn pat_view_apply(env: Env, mut g: stelc.cfg.Cfg, mut types: stelc.Types, sc: PatViewScan, root_cand: Vec<Option<RootCand>>, bind_cand: Vec<Option<Vec<BindDef>>>, promote: Vec<bool>) -> Option<Vec<u64>> {
+    let nl = g.locals.rows.len()
+    let no = g.ops.rows.len()
+    let orig_ty: Vec<stelc.TyId> = [l.ty for l in g.locals.rows]
+    let view_ty: Vec<stelc.TyId> = Vec.with_capacity(nl)
+    let promoted: Vec<u64> = []
+    for i in 0..nl {
+        if promote[i] {
+            let vt = pat_view_ensure_ty(mut types, orig_ty[i])
+            view_ty.push(vt)
+            promoted.push(i)
+            stelc.cfg.cfg_set_row(mut g.locals, stelc.Ordinal.of(i), stelc.cfg.CfgLocal { ty: vt, binder: stelc.Binder.View, ..g.locals.rows[i] })
+        } else {
+            view_ty.push(orig_ty[i])
+        }
+    }
+    let old_places = stelc.Column.take_rows(mut g.places)
+    let _ = stelc.Column.take_rows(mut g.paths)
+    let ix = stelc.cfg.PlaceIndex {}
+    let memo: Vec<Option<stelc.cfg.PlaceId>> = Vec.filled(old_places.len(), Option<stelc.cfg.PlaceId>.None)
+    let site_done = Vec.filled(g.uses.rows.len(), false)
+    let fill_done = Vec.filled(no, false)
+    let insert_before: Vec<Option<stelc.cfg.OpId>> = Vec.filled(no, Option<stelc.cfg.OpId>.None)
+    let has_proj_bind = Vec.filled(nl, false)
+    for i in 0..nl {
+        if promote[i] && bind_cand[i] is .Some(defs) {
+            for d in defs {
+                if !d.direct_root && d.steps.len() > 0 { has_proj_bind[d.pat_root.to_u64()] = true }
+            }
+        }
+    }
+    let switch_view_ty: Vec<Option<stelc.TyId>> = Vec.filled(g.temps.rows.len(), Option<stelc.TyId>.None)
+    // Switch directly on `view E` for promoted enum locals that have a projected binding
+    // (guaranteeing `pr.*` is interned for unpromoted sibling arms) when the read lies in the
+    // switching block (matching `flow_switch_subject`), so `OwnPathTree` tracks even `Bits` enums.
+    // `pat_groups` emits explicit `Arm`s for every tested variant, so `default` stays wildcard-only.
+    for bi in 0..g.blocks.rows.len() {
+        let stelc.cfg.Term.Switch { on, .. } = g.blocks.rows[bi].term else { continue }
+        let ti = stelc.Ordinal.index(on)
+        if sc.temp_val_uses[ti] != 0u32 || switch_view_ty[ti] is .Some { continue }
+        let .Some(def_oi) = sc.temp_def[ti] else { continue }
+        let oi = def_oi.to_u64()
+        if oi >= no || sc.op_block[oi] != bi.to_u32() { continue }
+        let stelc.cfg.Op.Read { dst, site } = g.ops.rows[oi] else { continue }
+        if dst != on { continue }
+        let ui = stelc.Ordinal.index(site)
+        if site_done[ui] || sc.site_uses[ui] != 1u32 { continue }
+        let pl = old_places[stelc.Ordinal.index(g.uses.rows[ui].place)]
+        let stelc.cfg.Root.Local { local } = pl.root else { continue }
+        let li = stelc.Ordinal.index(local)
+        if !promote[li] || !has_proj_bind[li] || pl.steps.len() != 0 { continue }
+        if stelc.Ordinal.index(g.temp_ty(on)) != stelc.Ordinal.index(orig_ty[li]) { continue }
+        if !pat_view_is_enum(env, types, orig_ty[li]) { continue }
+        let op_id: stelc.cfg.OpId = stelc.Ordinal.of(oi)
+        stelc.cfg.cfg_set_row(mut g.temps, on, view_ty[li])
+        let wp = ix.root(mut g, stelc.cfg.Root.Local { local }, view_ty[li])
+        stelc.cfg.cfg_set_row(mut g.uses, site, stelc.cfg.UseSite { place: wp, how: stelc.cfg.Use.Value, op: op_id })
+        switch_view_ty[ti] = .Some(view_ty[li])
+        site_done[ui] = true
+    }
+    for i in 0..nl {
+        if !promote[i] { continue }
+        let lid: stelc.LocalId = stelc.Ordinal.of(i)
+        if root_cand[i] is .Some(rc) {
+            let sl = rc.src_loc.to_u64()
+            let read_id: stelc.cfg.OpId = stelc.Ordinal.of(rc.read_oi.to_u64())
+            stelc.cfg.cfg_set_row(mut g.temps, rc.src_temp, view_ty[i])
+            if promote[sl] && rc.src_whole && stelc.Ordinal.index(view_ty[sl]) == stelc.Ordinal.index(view_ty[i]) {
+                let np = ix.root(mut g, stelc.cfg.Root.Local { local: stelc.Ordinal.of(sl) }, view_ty[sl])
+                stelc.cfg.cfg_set_row(mut g.ops, read_id, stelc.cfg.Op.Read { dst: rc.src_temp, site: rc.site })
+                stelc.cfg.cfg_set_row(mut g.uses, rc.site, stelc.cfg.UseSite { place: np, how: stelc.cfg.Use.Value, op: read_id })
+            } else {
+                let np = pat_view_remap(mut g, mut ix, old_places, orig_ty, view_ty, promote, switch_view_ty, mut memo, g.uses.rows[stelc.Ordinal.index(rc.site)].place)
+                stelc.cfg.cfg_set_row(mut g.ops, read_id, stelc.cfg.Op.Intrinsic { dst: rc.src_temp, row: stelc.intrinsics.IntrinsicId.Lend, args: [stelc.cfg.Arg.Site { site: rc.site }], type_args: [] })
+                stelc.cfg.cfg_set_row(mut g.uses, rc.site, stelc.cfg.UseSite { place: np, how: stelc.cfg.Use.View, op: read_id })
+            }
+            site_done[stelc.Ordinal.index(rc.site)] = true
+            let dst = ix.root(mut g, stelc.cfg.Root.Local { local: lid }, view_ty[i])
+            stelc.cfg.cfg_set_row(mut g.ops, stelc.Ordinal.of(rc.fill_oi.to_u64()), stelc.cfg.Op.Fill { dst, src: rc.src_temp })
+            fill_done[rc.fill_oi.to_u64()] = true
+        } else if bind_cand[i] is .Some(defs) {
+            for d in defs {
+                if site_done[stelc.Ordinal.index(d.site)] { continue }
+                let pr = d.pat_root.to_u64()
+                let pr_id: stelc.LocalId = stelc.Ordinal.of(pr)
+                let (np, make_read): (stelc.cfg.PlaceId, bool) = if d.direct_root {
+                    let .Some(rc) = root_cand[pr] else { continue }
+                    let cur = pat_view_remap(mut g, mut ix, old_places, orig_ty, view_ty, promote, switch_view_ty, mut memo, rc.src_place)
+                    for k in 0..d.steps.len() { cur = ix.step(mut g, cur, d.steps[k], d.step_tys[k]) }
+                    (cur, false)
+                } else if d.steps.len() == 0 && promote[pr] && stelc.Ordinal.index(view_ty[pr]) == stelc.Ordinal.index(view_ty[i]) {
+                    (ix.root(mut g, stelc.cfg.Root.Local { local: pr_id }, view_ty[pr]), true)
+                } else {
+                    let cur = ix.root(mut g, stelc.cfg.Root.Local { local: pr_id }, if promote[pr] { view_ty[pr] } else { orig_ty[pr] })
+                    if promote[pr] { cur = ix.step(mut g, cur, stelc.cfg.Step.Deref, orig_ty[pr]) }
+                    for k in 0..d.steps.len() { cur = ix.step(mut g, cur, d.steps[k], d.step_tys[k]) }
+                    (cur, false)
+                }
+                let how = if make_read { stelc.cfg.Use.Value } else { stelc.cfg.Use.View }
+                let def_id: stelc.cfg.OpId = stelc.Ordinal.of(d.def_oi.to_u64())
+                let dst = ix.root(mut g, stelc.cfg.Root.Local { local: lid }, view_ty[i])
+                if d.is_bind {
+                    let tv: stelc.cfg.TempId = stelc.push_id(mut g.temps, view_ty[i])
+                    let span: Option<u32> = if d.def_oi.to_u64() < g.spans.rows.len() { g.spans.rows[d.def_oi.to_u64()] } else { Option.None }
+                    let new_op = if make_read { stelc.cfg.Op.Read { dst: tv, site: d.site } }
+                        else { stelc.cfg.Op.Intrinsic { dst: tv, row: stelc.intrinsics.IntrinsicId.Lend, args: [stelc.cfg.Arg.Site { site: d.site }], type_args: [] } }
+                    let new_oi = stelc.cfg.cfg_append_op(mut g, move new_op, span)
+                    stelc.cfg.cfg_set_row(mut g.uses, d.site, stelc.cfg.UseSite { place: np, how, op: new_oi })
+                    stelc.cfg.cfg_set_row(mut g.ops, def_id, stelc.cfg.Op.Fill { dst, src: tv })
+                    insert_before[d.def_oi.to_u64()] = .Some(new_oi)
+                } else {
+                    let read_id: stelc.cfg.OpId = stelc.Ordinal.of(d.read_oi.to_u64())
+                    stelc.cfg.cfg_set_row(mut g.temps, d.src_temp, view_ty[i])
+                    let new_op = if make_read { stelc.cfg.Op.Read { dst: d.src_temp, site: d.site } }
+                        else { stelc.cfg.Op.Intrinsic { dst: d.src_temp, row: stelc.intrinsics.IntrinsicId.Lend, args: [stelc.cfg.Arg.Site { site: d.site }], type_args: [] } }
+                    stelc.cfg.cfg_set_row(mut g.ops, read_id, move new_op)
+                    stelc.cfg.cfg_set_row(mut g.uses, d.site, stelc.cfg.UseSite { place: np, how, op: read_id })
+                    stelc.cfg.cfg_set_row(mut g.ops, def_id, stelc.cfg.Op.Fill { dst, src: d.src_temp })
+                }
+                site_done[stelc.Ordinal.index(d.site)] = true
+                fill_done[d.def_oi.to_u64()] = true
+            }
+        }
+    }
+    for oi in 0..no {
+        let stelc.cfg.Op.Intrinsic { dst, row: stelc.intrinsics.IntrinsicId.Lend, args, .. } = g.ops.rows[oi] else { continue }
+        if args.len() != 1 { continue }
+        let stelc.cfg.Arg.Site { site } = args[0] else { continue }
+        let ui = stelc.Ordinal.index(site)
+        if site_done[ui] { continue }
+        let pl = old_places[stelc.Ordinal.index(g.uses.rows[ui].place)]
+        let stelc.cfg.Root.Local { local } = pl.root else { continue }
+        let li = stelc.Ordinal.index(local)
+        if sc.site_uses[ui] == 1u32 && promote[li] && pl.steps.len() == 0 && pat_view_ty_is_view_of(types, g.temp_ty(dst), orig_ty[li]) {
+            let op_id: stelc.cfg.OpId = stelc.Ordinal.of(oi)
+            let wp = ix.root(mut g, stelc.cfg.Root.Local { local }, view_ty[li])
+            stelc.cfg.cfg_set_row(mut g.ops, op_id, stelc.cfg.Op.Read { dst, site })
+            stelc.cfg.cfg_set_row(mut g.uses, site, stelc.cfg.UseSite { place: wp, how: stelc.cfg.Use.Value, op: op_id })
+            site_done[ui] = true
+        }
+    }
+    for ui in 0..g.uses.rows.len() {
+        if site_done[ui] { continue }
+        let u = g.uses.rows[ui]
+        let np = pat_view_remap(mut g, mut ix, old_places, orig_ty, view_ty, promote, switch_view_ty, mut memo, u.place)
+        stelc.cfg.cfg_set_row(mut g.uses, stelc.Ordinal.of(ui), stelc.cfg.UseSite { place: np, ..u })
+    }
+    for oi in 0..no {
+        if fill_done[oi] { continue }
+        let stelc.cfg.Op.Fill { dst, src } = g.ops.rows[oi] else { continue }
+        let np = pat_view_remap(mut g, mut ix, old_places, orig_ty, view_ty, promote, switch_view_ty, mut memo, dst)
+        stelc.cfg.cfg_set_row(mut g.ops, stelc.Ordinal.of(oi), stelc.cfg.Op.Fill { dst: np, src })
+    }
+    if g.spliced_calls.len() != 0 {
+        for sci in 0..g.spliced_calls.len() {
+            for ai in 0..g.spliced_calls[sci].args.len() {
+                if g.spliced_calls[sci].args[ai].place is .Some(p) {
+                    let np = pat_view_remap(mut g, mut ix, old_places, orig_ty, view_ty, promote, switch_view_ty, mut memo, p)
+                    g.spliced_calls[sci].args[ai].place = .Some(np)
+                }
+            }
+            for ci in 0..g.spliced_calls[sci].captures.len() {
+                let np = pat_view_remap(mut g, mut ix, old_places, orig_ty, view_ty, promote, switch_view_ty, mut memo, g.spliced_calls[sci].captures[ci].place)
+                g.spliced_calls[sci].captures[ci].place = np
+            }
+        }
+    }
+    let blocks = stelc.Column.take_rows(mut g.blocks)
+    for bi in 0..blocks.len() {
+        if blocks[bi].term is .Switch { on, .. } {
+            let on_ty = g.temp_ty(on)
+            let _ = ix.root(mut g, .Temp { temp: on }, on_ty)
+        }
+        let needs = for op_id in blocks[bi].ops {
+            let oi = stelc.Ordinal.index(op_id)
+            if oi < no && insert_before[oi] is .Some { break true }
+        } else { false }
+        if !needs { continue }
+        let next: Vec<stelc.cfg.OpId> = Vec.with_capacity(blocks[bi].ops.len() + 2)
+        for op_id in blocks[bi].ops {
+            let oi = stelc.Ordinal.index(op_id)
+            if oi < no && insert_before[oi] is .Some(pre) { next.push(pre) }
+            next.push(op_id)
+        }
+        blocks[bi].ops = move next
+    }
+    g.blocks = stelc.Column.from_rows(move blocks)
+    if g.places.rows.any(|p| p.root is stelc.cfg.Root.Local && p.steps.len() != 0) {
+        if types.nodes.len() > g.types.nodes.len() { g.types = types.clone() }
+        g.intern_siblings(mut ix, env.sigs)
+        if g.types.nodes.len() > types.nodes.len() { types = g.types.clone() }
+    }
+    .Some(promoted)
+}
+
+/// Mirror promoted local rows into every closure in `g` (and `g` itself) so `cfg_share_closure_tables`
+/// cannot revert a closure-local promotion back to its un-viewed type during compaction/expansion.
+priv fn pat_view_sync_locals(mut g: stelc.cfg.Cfg, root_nl: u64, types: stelc.Types, updates: Vec<(u64, stelc.cfg.CfgLocal)>) {
+    if g.locals.rows.len() == root_nl {
+        if g.types.nodes.len() < types.nodes.len() { g.types = types.clone() }
+        for u in updates { stelc.cfg.cfg_set_row(mut g.locals, stelc.Ordinal.of(u.0), u.1) }
+        stelc.cfg.cfg_sync_local_places(mut g)
+    }
+    if g.closures.rows.len() != 0 {
+        let cls = stelc.Column.take_rows(mut g.closures)
+        for cl in mut cls { self(mut cl.body, root_nl, types, updates) }
+        g.closures = stelc.Column.from_rows(move cls)
+    }
+}
+
+priv fn cfg_lower_pat_view_tree(env: Env, mut g: stelc.cfg.Cfg, mut types: stelc.Types, root_param_count: u64, protected: Vec<bool>, mut updates: Vec<(u64, stelc.cfg.CfgLocal)>) {
+    if g.capture_facts.len() != 0 { return }
+    if cfg_lower_pat_view_body(env, mut g, mut types, root_param_count, protected) is .Some(promoted) {
+        for i in promoted { updates.push((i, g.locals.rows[i])) }
+    }
+    if g.closures.rows.len() != 0 {
+        let nl = g.locals.rows.len()
+        let cls = stelc.Column.take_rows(mut g.closures)
+        let child_has_lend: Vec<bool> = [
+            pat_view_has_site_lend(cls[i].body)
+                && cls[i].body.locals.rows.len() == nl
+            for i in 0..cls.len()
+        ]
+        if child_has_lend.any(|x| x) {
+            let base_prot = Vec.filled(nl, false)
+            for k in 0..protected.len() { if protected[k] { pat_view_mark(mut base_prot, k) } }
+            for p in 0..root_param_count { pat_view_mark(mut base_prot, p) }
+            pat_view_mark_body_locals(g, mut base_prot)
+            let sib_count = Vec.filled(nl, 0u32)
+            let child_marks: Vec<Vec<bool>> = Vec.with_capacity(cls.len())
+            for i in 0..cls.len() {
+                let m = Vec.filled(nl, false)
+                pat_view_mark_closure_subtree(cls[i], mut m)
+                for k in 0..nl { if m[k] { sib_count[k] += 1u32 } }
+                child_marks.push(move m)
+            }
+            for i in 0..cls.len() {
+                if !child_has_lend[i] { continue }
+                let cprot = base_prot.clone()
+                for k in 0..nl {
+                    let other = sib_count[k] - if child_marks[i][k] { 1u32 } else { 0u32 }
+                    if other > 0u32 { cprot[k] = true }
+                }
+                for u in updates { pat_view_mark(mut cprot, u.0) }
+                for l in cls[i].captures { pat_view_mark(mut cprot, stelc.Ordinal.index(l)) }
+                for l in cls[i].params { pat_view_mark(mut cprot, stelc.Ordinal.index(l)) }
+                self(env, mut cls[i].body, mut types, root_param_count, cprot, mut updates)
+            }
+        }
+        g.closures = stelc.Column.from_rows(move cls)
+    }
+}
+
+/// Promote read-only pattern bindings that are lent via `IntrinsicId.Lend` to `view T` locals
+/// pointing directly at the scrutinee's place. Runs right after `lower_int_min_max_cfg`.
+priv fn lower_pat_view_binds_cfg(env: Env, mut g: stelc.cfg.Cfg) fails { stelc.Unsupported } {
+    if !pat_view_has_site_lend(g) { return }
+    let types = g.types.clone()
+    let prot = Vec.filled(g.locals.rows.len(), false)
+    let updates: Vec<(u64, stelc.cfg.CfgLocal)> = []
+    cfg_lower_pat_view_tree(env, mut g, mut types, g.header.param_count.to_u64(), prot, mut updates)
+    if updates.len() == 0 { return }
+    pat_view_sync_locals(mut g, g.locals.rows.len(), types, updates)
+    g.validate_shape()?
+    if !stelc.cfg.planned_graph(g) { fail missing(stelc.Site.Whole, stelc.Construct.Malformed) }
+}

@@ -1,0 +1,7 @@
+namespace spec_k_field
+pub struct Place { pub root: u32, pub steps: Vec<u32> }
+pub struct Arg { pub place: Place }
+pub fn hold(move p: Place) -> u64 {
+    let a = Arg { place: move p }
+    a.place.steps.len()
+}

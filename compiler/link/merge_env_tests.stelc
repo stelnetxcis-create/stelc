@@ -1,0 +1,25 @@
+namespace stelc.link;
+
+/// A definition hash these merge tests key on; only `a` carries information.
+pub fn merge_env_hash(n: u64) -> stelc.Hash { stelc.Hash { a: n, b: 0, c: 0, d: 0 } }
+
+/// A signature whose only meaningful part is the hash the merge compares.
+pub fn merge_env_sig(h: stelc.Hash) -> stelc.Sig {
+    stelc.Sig { hash: h, generics: [], types: stelc.Types { nodes: [] }, node: stelc.SigNode.Test { params: [] } }
+}
+
+test "one table keeps the checked slot prefix when reopening a nominal argument" {
+    let a = merge_env_hash(61)
+    let b = merge_env_hash(62)
+    let env = stelc.Sigs { lineages: [stelc.DefSubject.Instance { id: h } for h in [a, b]], slot: [1], defs: [a, b], sigs: [merge_env_sig(a), merge_env_sig(b)], edges: [[], []] }
+    let k = key_blank(stelc.DefSubject.Instance { id: b }, Option.None)
+    k.defs = [stelc.DefSubject.Instance { id: a }]
+    k.sigs = [a]
+    k.types.nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] })
+    k.args.push(stelc.Ordinal.of(0))
+    let shared = instance_env_merged(k, move env)?
+    assert shared.env.slot == [1u32, 0]
+    assert shared.inst.types.nodes[0].eq(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] })
+    k.sigs = [b]
+    assert try { instance_env_merged(k, move shared.env)?; false } catch { stelc.Unsupported { feature } => feature is .Link(.BadInstance) }
+}

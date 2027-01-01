@@ -1,0 +1,695 @@
+/// External, intrinsic, and function-header boundary checks for signature nodes.
+/// Interns fields and ops, validates binders and exports, and checks signal-safe bodies.
+namespace stelc.check;
+
+/// A default `T(literal)` for a field of type `T` must prove the same rule as a bare
+/// literal. Sign and check its argument so a trapping constructor cannot hide a bad default.
+priv fn field_default_expr(d: stelc.Def, deps: stelc.Sigs, types: stelc.Types, ty: stelc.TyId, e: std.meta.Expr) -> std.meta.Expr fails { stelc.Unsupported } {
+    if e.id >= d.exprs.len() { fail sig_gap(stelc.Construct.Malformed) }
+    let std.meta.ExprNode.Call { callee, has_member: false, type_args, args, .. } = d.exprs[e.id] else { return e }
+    if type_args.len() != 0 || args.len() != 1 || !(args[0].convention is std.meta.Convention.Read) { return e }
+    let arg = args[0].value
+    if arg.id >= d.exprs.len() || !(d.exprs[arg.id] is std.meta.ExprNode.Lit) { return e }
+    let stelc.TyNode.Named { slot, args: params } = types.nodes[stelc.Ordinal.index(ty)] else { return e }
+    let .Some(row) = stelc.row_at(deps, slot) else { return e }
+    if params.len() != 0 || !(deps.sig_view(row.to_u64()).node is stelc.SigNode.Refined) { return e }
+    if !sv_is_open_ref(d, callee) && slot == sig_type_path(d, deps, callee)? { arg } else { e }
+}
+
+priv fn sn_fields_ix(d: stelc.Def, deps: stelc.Sigs, fields: Vec<stelc.DefField>, mut types: stelc.Types, mut ix: TypeInterner, mut values: Vec<stelc.SigValue>, mut wants: Vec<stelc.SlotPath>) -> Vec<stelc.SigField> fails { stelc.Rejected, stelc.Unsupported } {
+    let out: Vec<stelc.SigField> = []
+    for f in fields {
+        if f.born is Option.Some { fail stelc.check.sig_gap(stelc.Construct.FieldBorn) }
+        let fty = stelc.check.resolve_type_with(d, deps, f.ty, mut types, mut ix)?
+        let default = match f.default {
+            .Some(value) => {
+                let e = field_default_expr(d, deps, types, fty, value)?
+                sv_value(d, deps, e, .Some(fty), mut types, mut ix, mut values, 0, mut wants)?
+            }
+            .None => Option<u32>.None
+        }
+        out.push(stelc.SigField { name: f.name.clone(), ty: fty, has_default: f.default is Option.Some, private: f.private, align: f.align, attrs: stelc.check.sn_attrs(d, f.attrs)?, default })
+    }
+    out
+}
+
+priv fn sn_ops_ix(d: stelc.Def, deps: stelc.Sigs, ops: Vec<stelc.DefOpSig>, foreign: bool, mut types: stelc.Types, mut ix: TypeInterner, mut values: Vec<stelc.SigValue>, mut wants: Vec<stelc.SlotPath>) -> Vec<stelc.SigOp> fails { stelc.Rejected, stelc.Unsupported } {
+    let out: Vec<stelc.SigOp> = []
+    for op in ops {
+        if (op.symbol is Option.Some) != foreign { fail stelc.check.sig_gap(stelc.Construct.ForeignOpMix) }
+        sn_no_ceilings(d, op.params)?
+        let params = sn_params_ix(d, deps, op.params, mut types, mut ix)?
+        stelc.check.sn_caller_none(d, deps, op.params, params, types)?
+        if foreign { sn_no_extern_param_defaults(op.params)? }
+        let defaults = sn_param_defaults_ix(d, deps, op.params, params, !foreign && op.variadic_from is Option.None && op.generics.len() == 0, false, true, mut types, mut ix, mut values, mut wants)?
+        if !foreign {
+            for p in params {
+                let ti = stelc.Ordinal.index(p.ty)
+                if ti < types.nodes.len() && types.nodes[ti] is stelc.TyNode.Closure { forwards_fails: true, .. } {
+                    fail stelc.Unsupported { site: stelc.Site.Whole, feature: stelc.Feature.Closure }
+                }
+            }
+        }
+        let ret: stelc.TyId = stelc.check.resolve_type_with(d, deps, op.ret, mut types, mut ix)?
+        let written: Vec<stelc.SigFromRow> = stelc.check.sn_from(op.from_clause)
+        let written_clause = op.from_clause.rows.len() != 0
+        // Unwritten `from` defaults on bodiless ops are resolved in `stelc.own.effective_op_from`
+        // during access, where full nominal reference facts (`SHELL_HOLDS_REF`) are available.
+        let from: Vec<stelc.SigFromRow> = written
+        // A *written* `from {}` on a view or slice is refused (a static-backed view genuinely
+        // borrows nothing). An elided one states the same empty row on its own terms: it names no
+        // lender because it has none, and `body_verify_impl_ops` proves an impl or layer against
+        // that empty set instead of refusing the declaration for a clause nobody wrote.
+        if written_clause && stelc.Ordinal.index(ret) < types.nodes.len() && (types.nodes[stelc.Ordinal.index(ret)] is stelc.TyNode.Slice || types.nodes[stelc.Ordinal.index(ret)] is stelc.TyNode.View) {
+            for row in from {
+                if row.root is stelc.SigEscaping.Result && row.origins.len() == 0 {
+                    fail stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.UnsupportedType, args: [stelc.DiagArg.Word { text: "the operation ${op.name}'s result is a view or slice, and `from {}` on one is not yet supported (a static-backed view genuinely borrows nothing): name what it borrows (`from { <parameter> }`), or return an owned value" }] }] }
+                }
+            }
+        }
+        out.push(stelc.SigOp { name: op.name.clone(), params, ret, fails: stelc.check.sn_fails(d, deps, op.errors)?, symbol: op.symbol.clone(), private: op.private, variadic_from: op.variadic_from , from, target_mask: op.target_mask, ptr_params: op.ptr_params, defaults })
+    }
+    out
+}
+
+/// C borrows a temporary C string, or the elements of a slice, for one call. Neither
+/// representation transfers ownership. An owned buffer, unlike a slice, crosses by move.
+/// Lower still checks the physical prototype; a Stelc service has no C boundary here.
+pub fn sn_extern_binders(ops: Vec<stelc.SigOp>, types: stelc.Types) fails { stelc.Rejected } {
+    for op in ops {
+        for i in 0..op.params.len() {
+            let p = op.params[i]
+            let node = types.nodes[stelc.Ordinal.index(p.ty)]
+            if node is stelc.TyNode.View {
+                fail stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.ExternSignature, args: [stelc.DiagArg.Word { text: "${op.name} parameter ${i + 1}: ${stelc.check.C_ABI_STR_GUIDANCE}" }] }] }
+            }
+            let invalid = match node {
+                stelc.TyNode.Str => !(p.binder is stelc.Binder.View)
+                stelc.TyNode.Slice => p.binder is stelc.Binder.Move
+                stelc.TyNode.Buf => !(p.binder is stelc.Binder.Move)
+                _ => false
+            }
+            if invalid { fail stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.ExternSignature, args: [stelc.DiagArg.Word { text: op.name.clone() }] }] } }
+        }
+        let rnode = types.nodes[stelc.Ordinal.index(op.ret)]
+        if rnode is stelc.TyNode.Str || rnode is stelc.TyNode.View {
+            fail stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.ExternSignature, args: [stelc.DiagArg.Word { text: "${op.name} return type: ${C_ABI_RET_STR_GUIDANCE}" }] }] }
+        }
+    }
+}
+
+/// An intrinsic binding republishes its row's convention: the row is the operation, so a param
+/// the row passes Mut is written by the primitive and the binding must declare it Mut. A
+/// no-mut receiver lends its callers a read while the row lends the write through them
+/// (b3620 head 3). A row's View and Move slots surface their own conflicts at access; an
+/// unknown id stays access's IntrinsicBody refusal.
+pub fn sn_intrinsic_binders(intrinsic: Option<str>, params: Vec<stelc.SigParam>, body: std.meta.Expr) fails { stelc.Rejected } {
+    if intrinsic is Option.Some(op) {
+        for i in 0..params.len() {
+            if stelc.intrinsics.binder_of(op, i) is stelc.Binder.Mut && !(params[i].binder is stelc.Binder.Mut) {
+                fail stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Expr { id: body.id.to_u32() }, code: stelc.Code.InvalidIntrinsicSignature, args: [stelc.DiagArg.Word { text: op.clone() }] }] }
+            }
+        }
+    }
+}
+
+/// The words a refusal names `want` with.
+pub fn sn_want_text(want: stelc.intrinsics.Want) -> str {
+    match want {
+        stelc.intrinsics.Want.Unit => "`()`"
+        stelc.intrinsics.Want.Bool => "`bool`"
+        stelc.intrinsics.Want.Index => "`u64`"
+        stelc.intrinsics.Want.Word { bits } => "`u${bits}`"
+        stelc.intrinsics.Want.IWord { bits } => "`i${bits}`"
+        stelc.intrinsics.Want.Float { bits } => "`f${bits}`"
+        stelc.intrinsics.Want.Num => "an integer or float"
+        stelc.intrinsics.Want.Int => "one integer type `T`"
+        .Uint => "one unsigned integer type `u8`, `u16`, `u32`, or `u64`"
+        stelc.intrinsics.Want.Cell => "an atomic cell: an integer, `bool` or `T`, or a one-field struct of one"
+        stelc.intrinsics.Want.Atom => "the cell's element `T`"
+        stelc.intrinsics.Want.AtomFlag => "`(T, bool)` of the cell's element"
+        stelc.intrinsics.Want.Lent => "`view T` of its operand, or `[u8]` of a `str`"
+        stelc.intrinsics.Want.Lanes => "an integer or a vector `simd<T, N>` of one"
+        stelc.intrinsics.Want.Scalar => "one integer, float or `bool` type `T`"
+        stelc.intrinsics.Want.Sized => "a number of one bit width"
+        stelc.intrinsics.Want.Array => "an array `[T; N]` of the vector's lanes"
+        stelc.intrinsics.Want.Simd => "a vector `simd<T, N>`"
+        stelc.intrinsics.Want.SimdMask => "a mask vector `simd<bool, N>`"
+        stelc.intrinsics.Want.MaskBits => "`u32` (for width <= 32) or `u64` (for width 64)"
+        stelc.intrinsics.Want.Parts => "`(u64, u64, u64)`"
+        stelc.intrinsics.Want.Wrapper => "a struct, moved whole"
+        stelc.intrinsics.Want.WrapperOrText => "a struct or `str`"
+        stelc.intrinsics.Want.Inner => "the type of its operand's first field"
+        stelc.intrinsics.Want.Order => "`std.sync.Ordering`"
+        stelc.intrinsics.Want.TargetOsEnum => "`std.os.Os`"
+        stelc.intrinsics.Want.Placed => "a value type, never a borrow, fn or closure"
+        stelc.intrinsics.Want.CellValue => "a value type or a `view` of one"
+        stelc.intrinsics.Want.Nanos => "`i64` or a struct of one `i64` field"
+        stelc.intrinsics.Want.Coordinator => "a closure `() -> ()`"
+        stelc.intrinsics.Want.Text => "`str`"
+        stelc.intrinsics.Want.Bytes => "`[u8]` or `buf<u8>`"
+        stelc.intrinsics.Want.ByteText => "`[u8]` or `str`"
+        stelc.intrinsics.Want.ByteSlice => "`[u8]`"
+        stelc.intrinsics.Want.SliceText => "`[T]` of its element, or `str` into a `u8` element"
+        stelc.intrinsics.Want.ByteBuf => "`buf<u8>`"
+        stelc.intrinsics.Want.Buf => "a `buf<T>`"
+        stelc.intrinsics.Want.Slice => "a slice `[T]`"
+        stelc.intrinsics.Want.PlacedSlice => "a slice `[T]` of a value type that is never linear, a borrow, fn or closure"
+        stelc.intrinsics.Want.PlainSlice => "a plain-bytes slice `[T]` (scalar, `simd`, or fixed array thereof — never `bool`, `str`, pointers, or structs)"
+        stelc.intrinsics.Want.SlicePair => "`([T], [T])` of the slice's element"
+        stelc.intrinsics.Want.Elem => "its element `T`"
+        stelc.intrinsics.Want.SimdAny => "a numeric vector `simd<T, N>`"
+        stelc.intrinsics.Want.ResultUnitT => "`std.Result<(), T>` of its element"
+    }
+}
+
+pub fn sn_intrinsic_refusal(body: std.meta.Expr, move text: str) -> stelc.Rejected {
+    stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Expr { id: body.id.to_u32() }, code: stelc.Code.InvalidIntrinsicSignature, args: [stelc.DiagArg.Word { text }] }] }
+}
+
+/// Whether `ty` is a valid element type for `@intrinsic("volatile_zero_slice")`. Concrete
+/// nominals are rejected here so the sealed `std.mem.Zeroable` contract cannot be bypassed;
+/// delegates to `sn_plain_elem_ok`'s `Zeroable` policy.
+priv fn sn_zeroable_slice_elem(deps: stelc.Sigs, types: stelc.Types, generics: Vec<stelc.SigGeneric>, ty: stelc.TyId, depth: u64) -> bool {
+    sn_plain_elem_ok(deps, types, generics, ty, depth, ElemPolicy.Zeroable)
+}
+
+/// An intrinsic binding's types answer to its row: the operand count the row accepts, and each
+/// operand and the result the type its lowering reads (the row's `types` and `ret`), so `buf_set` on a
+/// `str` or `buf_get` returning a `str` from a `buf<u8>` is refused here, not miscompiled.
+/// An unknown id stays access's IntrinsicBody refusal.
+pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<stelc.SigParam>, ret: stelc.TyId, body: std.meta.Expr, types: stelc.Types, deps: stelc.Sigs, generics: Vec<stelc.SigGeneric>) fails { stelc.Rejected } {
+    if intrinsic is Option.Some(op) && stelc.intrinsics.id_of(op) is Option.Some(id) {
+        if id is .ForkOpen | .ForkSeal
+            | .ForkReadToken | .ForkPublish | .ForkDropBox {
+            let msg = "@intrinsic(\"${op}\") is compiler-synthesized for fork outcome cleanup"
+            fail sn_intrinsic_refusal(body, "${msg} and cannot be declared")
+        }
+        if id is .BufDropFromDiscard {
+            let msg = "@intrinsic(\"${op}\") is compiler-synthesized for consuming loop cleanup"
+            fail sn_intrinsic_refusal(body, "${msg} and cannot be declared")
+        }
+        if !stelc.intrinsics.accepts(op, params.len()) {
+            fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") takes ${stelc.intrinsics.row_at(id).args.len()} parameters, not ${params.len()}")
+        }
+        let row = stelc.intrinsics.row_at(id)
+        let elem: Option<stelc.TyId> = if params.len() > 0 && row.types[0] is stelc.intrinsics.Want.Cell { sn_cell_of(deps, types, params[0].ty) } else { Option.None }
+        let lanes: Option<u32> = Option.None
+        if id is .OffsetOf {
+            let ok = generics.len() == 1
+                && params.len() == 1
+                && params[0].binder is .View
+                && sn_want_holds(.Text, deps, types, params[0].ty, mut elem, mut lanes)
+                && sn_want_holds(.Index, deps, types, ret, mut elem, mut lanes)
+            if !ok {
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"offset_of\") requires `<T>(field: str) -> u64` with a borrowed `field` parameter")
+            }
+            return
+        }
+        // Seed `lanes` from the return mask before checking `Want.MaskBits` on parameter 0.
+        if id is .SimdFromBitmask {
+            if !sn_want_holds(row.ret, deps, types, ret, mut elem, mut lanes) {
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") returns ${sn_want_text(row.ret)}; declare that result type")
+            }
+            let ok = lanes is .Some(w) && stelc.intrinsics.simd_from_bitmask_width_ok(w.to_u64())
+            if !ok {
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_from_bitmask\") requires `simd<bool, 2|4|8|16|32|64>`")
+            }
+        }
+        for i in 0..params.len() {
+            let want = row.types[stelc.intrinsics.operand_at(row, params.len(), i)]
+            if !sn_want_holds(want, deps, types, params[i].ty, mut elem, mut lanes) {
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") reads parameter ${i} as ${sn_want_text(want)}; declare it with that type")
+            }
+        }
+        if !sn_want_holds(row.ret, deps, types, ret, mut elem, mut lanes) || (row.ret is stelc.intrinsics.Want.Inner && !(params.len() == 1 && sn_inner_holds(deps, types, params[0].ty, ret))) {
+            fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") returns ${sn_want_text(row.ret)}; declare that result type")
+        }
+        if id is .CompressBits | .ExpandBits {
+            let ok = elem is .Some(et) && types.nodes[stelc.Ordinal.index(et)] is .Int { signed: false, bits: 32 | 64 }
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires `u32` or `u64`") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.AtomicAddr && params.len() == 1 && types.nodes[stelc.Ordinal.index(params[0].ty)] is stelc.TyNode.Str && !(params[0].binder is stelc.Binder.Mut) {
+            fail sn_intrinsic_refusal(body, "@intrinsic(\"atomic_addr\") on `str` requires a `mut` parameter")
+        }
+        if (id is stelc.intrinsics.IntrinsicId.AtomicFetchAdd || id is stelc.intrinsics.IntrinsicId.AtomicFetchAddAt || id is stelc.intrinsics.IntrinsicId.AtomicFetchSub || id is stelc.intrinsics.IntrinsicId.AtomicFetchSubAt) && elem is Option.Some(et) && types.nodes[stelc.Ordinal.index(et)] is stelc.TyNode.Bool {
+            fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires an integer atom, not `bool`")
+        }
+        if row.ret is stelc.intrinsics.Want.PlacedSlice && elem is Option.Some(et) && sn_has_linear_param(types, et, generics, 0) {
+            fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") lends its slice `mut` in place; its element may not be linear")
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdSwizzle {
+            let ok = elem is Option.Some(et) && sn_is_u8(types, et) && lanes is Option.Some(w) && (w == 16 || w == 32 || w == 64)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_swizzle\") requires `simd<u8, 16|32|64>`") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdAlignr {
+            let ok = elem is Option.Some(et) && sn_is_u8(types, et) && lanes is Option.Some(w) && sig_simd_width_ok(w)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_alignr\") requires `simd<u8, N>` with 1 <= N <= 64") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdFma {
+            let ok = elem is Option.Some(et) && types.nodes[stelc.Ordinal.index(et)] is stelc.TyNode.Float
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_fma\") requires a float vector `simd<f16|f32|f64, N>`") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdSatAdd || id is stelc.intrinsics.IntrinsicId.SimdSatSub || id is stelc.intrinsics.IntrinsicId.SimdPopcount {
+            let ok = elem is Option.Some(et) && types.nodes[stelc.Ordinal.index(et)] is stelc.TyNode.Int
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires an integer vector") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdReduceAdd {
+            let ok = elem is Option.Some(et) && (types.nodes[stelc.Ordinal.index(et)] is stelc.TyNode.Int || types.nodes[stelc.Ordinal.index(et)] is stelc.TyNode.Float)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_reduce_add\") requires a numeric vector") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.CryptoSha256Blocks {
+            let ok = elem is Option.Some(et) && types.nodes[stelc.Ordinal.index(et)].eq(stelc.TyNode.Int { signed: false, bits: 32 })
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"crypto_sha256_blocks\") requires `mut [u32]` state") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.TryCryptoSha512Blocks {
+            let ok = elem is Option.Some(et) && types.nodes[stelc.Ordinal.index(et)].eq(stelc.TyNode.Int { signed: false, bits: 64 })
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"try_crypto_sha512_blocks\") requires `mut [u64]` state") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.TryCryptoSha1Blocks {
+            let ok = elem is Option.Some(et) && types.nodes[stelc.Ordinal.index(et)].eq(stelc.TyNode.Int { signed: false, bits: 32 })
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"try_crypto_sha1_blocks\") requires `mut [u32]` state") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdUdot {
+            let ok = params.len() == 3 && sn_simd_exact(types, params[0].ty, false, 32, 4)
+                && sn_simd_exact(types, params[1].ty, false, 8, 16) && sn_simd_exact(types, params[2].ty, false, 8, 16)
+                && sn_simd_exact(types, ret, false, 32, 4)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_udot\") requires `(simd<u32, 4>, simd<u8, 16>, simd<u8, 16>) -> simd<u32, 4>`") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdSdot {
+            let ok = params.len() == 3 && sn_simd_exact(types, params[0].ty, true, 32, 4)
+                && sn_simd_exact(types, params[1].ty, true, 8, 16) && sn_simd_exact(types, params[2].ty, true, 8, 16)
+                && sn_simd_exact(types, ret, true, 32, 4)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_sdot\") requires `(simd<i32, 4>, simd<i8, 16>, simd<i8, 16>) -> simd<i32, 4>`") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdUsdot {
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 32, w)) if w == 4 || w == 8 || w == 16 =>
+                    params.len() == 3 && sn_simd_exact(types, params[0].ty, true, 32, w)
+                        && sn_simd_exact(types, params[1].ty, false, 8, w * 4)
+                        && sn_simd_exact(types, params[2].ty, true, 8, w * 4)
+                _ => false
+            }
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_usdot\") requires `(simd<i32, N/4>, simd<u8, N>, simd<i8, N>) -> simd<i32, N/4>` for N in 16|32|64") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdCompress {
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((false, bits, w)) => stelc.intrinsics.simd_compress_shape_ok(bits.to_u64(), w.to_u64())
+                _ => false
+            }
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_compress\") requires `(simd<T, N>, simd<bool, N>) -> simd<T, N>` for u8 (16|32|64), u32 (4|8|16), or u64 (2|4|8)") }
+        }
+        if id is .SimdMulQ15 | .SimdWrappingMulQ15 | .SimdMulQ15Add | .SimdMulQ15Sub {
+            let ternary = id is .SimdMulQ15Add | .SimdMulQ15Sub
+            let want_n: u64 = if ternary { 3u64 } else { 2u64 }
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 16, w)) if w == 8u32 || w == 16u32 =>
+                    params.len() == want_n
+                        && sn_simd_exact(types, params[0].ty, true, 16, w)
+                        && sn_simd_exact(types, params[1].ty, true, 16, w)
+                        && (!ternary || sn_simd_exact(types, params[2].ty, true, 16, w))
+                _ => false
+            }
+            if !ok {
+                let shape = if ternary { "(simd<i16, N>, simd<i16, N>, simd<i16, N>) -> simd<i16, N>" } else { "(simd<i16, N>, simd<i16, N>) -> simd<i16, N>" }
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires `${shape}` for N in 8|16")
+            }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdMadd {
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 32, w)) if w == 4 || w == 8 =>
+                    params.len() == 2 && sn_simd_exact(types, params[0].ty, true, 16, w * 2) && sn_simd_exact(types, params[1].ty, true, 16, w * 2)
+                _ => false
+            }
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_madd\") requires `(simd<i16, 8|16>, simd<i16, 8|16>) -> simd<i32, 4|8>`") }
+        }
+        if id is .SimdSatUsmadd {
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 16, w)) if w == 8u32 || w == 16u32 =>
+                    params.len() == 2
+                        && sn_simd_exact(types, params[0].ty, false, 8, w * 2)
+                        && sn_simd_exact(types, params[1].ty, true, 8, w * 2)
+                _ => false
+            }
+            if !ok {
+                let shape = "(simd<u8, N>, simd<i8, N>) -> simd<i16, N/2>"
+                let msg = "@intrinsic(\"simd_sat_usmadd\") requires `${shape}` for N in 16|32"
+                fail sn_intrinsic_refusal(body, msg)
+            }
+        }
+        if id is stelc.intrinsics.IntrinsicId.SimdWidenU8 || id is stelc.intrinsics.IntrinsicId.SimdWidenI8 {
+            let signed = id is stelc.intrinsics.IntrinsicId.SimdWidenI8
+            let ok = match sn_simd_shape(types, ret) {
+                Option.Some((true, 16, w)) => params.len() == 1 && sn_simd_exact(types, params[0].ty, signed, 8, w)
+                _ => false
+            }
+            let lane = if signed { "i8" } else { "u8" }
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") requires `simd<${lane}, N> -> simd<i16, N>`") }
+        }
+        if id is .SimdBitcast {
+            let ok = params.len() == 1
+                && match (sn_simd_num_shape(types, params[0].ty), sn_simd_num_shape(types, ret)) {
+                    (.Some((sb, sw)), .Some((db, dw))) =>
+                        stelc.intrinsics.simd_bitcast_shape_ok(sb.to_u64(), sw.to_u64(), db.to_u64(), dw.to_u64())
+                    _ => false
+                }
+            if !ok {
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_bitcast\") requires equal-width numeric `simd<S, M> -> simd<D, N>` with power-of-two lane counts in 1..=64")
+            }
+        }
+        if id is stelc.intrinsics.IntrinsicId.RtBindBorrow {
+            let ok = params.len() == 2
+                && params[0].binder is stelc.Binder.View
+                && params[1].binder is stelc.Binder.View
+                && params[1].ty == ret
+                && stelc.own.rt_bind_value_ok(deps, types, generics.view_of(), generics.len(), ret)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"rt_bind_borrow\") requires a viewed owner and a matching viewed copyable, non-owning, non-linear, non-`@interior_mut` borrow value") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.BufPushWithinCap {
+            let ok = params.len() == 2
+                && params[0].binder is stelc.Binder.Mut
+                && params[1].binder is stelc.Binder.Move
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"buf_push_within_cap\") requires a `mut buf<T>` and a moved `T` parameter") }
+        }
+        if id is stelc.intrinsics.IntrinsicId.VolatileZeroSlice {
+            let ok = elem is Option.Some(et) && sn_zeroable_slice_elem(deps, types, generics, et, 0u64)
+            if !ok { fail sn_intrinsic_refusal(body, "@intrinsic(\"volatile_zero_slice\") requires `mut [T]` where `T: std.mem.Zeroable + std.Copy + std.Storable` (or a zeroable scalar/array element)") }
+        }
+        if id is .VolatileLoadAt | .VolatileStoreAt {
+            for i in 0..params.len() {
+                if !(params[i].binder is .View) {
+                    fail sn_intrinsic_refusal(body, "@intrinsic(\"${op}\") reads parameter ${i} by view")
+                }
+            }
+        }
+    }
+}
+
+/// Project the same header for a function or a layer member. The owner of the body
+/// checks whether its intrinsic is permitted before asking for this projection.
+pub fn sn_fn_header(d: stelc.Def, deps: stelc.Sigs, func: stelc.DefFn, move intrinsic: Option<str>, mut types: stelc.Types, mut generics: Vec<stelc.SigGeneric>) -> stelc.SigNode fails { stelc.Rejected, stelc.Unsupported } {
+    let ix = type_interner_new()
+    let unused_values: Vec<stelc.SigValue> = []
+    let unused_wants: Vec<stelc.SlotPath> = []
+    sn_fn_header_ix(d, deps, func, move intrinsic, false, mut types, mut ix, mut generics, mut unused_values, mut unused_wants)?
+}
+
+/// The C type of an `@export` constant: `bool`, or a fixed-width integer.
+@derive(Copy)
+pub enum ExportConstTy { Bool, Int { signed: bool, bits: u32 } }
+
+/// One validated `@export("NAME")` constant: its folded literal sign and magnitude.
+pub struct ExportConst {
+    pub c_name: str
+    pub ty: ExportConstTy
+    pub negative: bool = false
+    pub magnitude: u64
+}
+
+/// Why an `@export` constant fails its C-header constant contract.
+@derive(Copy)
+pub enum ExportConstFaultKind { BadName, ReservedRuntime, BadShape, OutOfRange }
+
+/// Failure reported when validating an `@export` constant declaration.
+pub struct ExportConstFault { pub c_name: str, pub kind: ExportConstFaultKind }
+
+priv fn export_const_fail(c_name: str, kind: ExportConstFaultKind) -> ExportConstFault {
+    ExportConstFault { c_name: c_name.clone(), kind }
+}
+
+/// The diagnostic wording shared by signature checks and C header emission.
+pub fn export_const_reason(kind: ExportConstFaultKind) -> str {
+    match kind {
+        .BadName => {
+            "invalid C symbol name (`main`, `environ`, `memory` and `__stelc_` are reserved)"
+        }
+        .ReservedRuntime => "collides with a reserved C runtime symbol; choose another name"
+        .BadShape => {
+            let msg = "@export const must be declared bool or a fixed-width integer "
+            msg.push("and initialized with one literal of that type")
+            msg
+        }
+        .OutOfRange => "@export const value does not fit its declared type"
+    }
+}
+
+/// Validate a definition carrying `@export("NAME")` on a `const`, returning `.None` for any
+/// other definition. Reads the written initializer without evaluating it: one `bool`, integer,
+/// or `char` literal (optional leading `-`) matching `bool` or a fixed-width integer type.
+pub fn export_const(d: stelc.Def) -> Option<ExportConst> fails { ExportConstFault } {
+    let .Const { ty, value, export_name: .Some(c_name), .. } = d.kind else { return .None }
+    if !stelc.export_name_ok(c_name) { fail export_const_fail(c_name, .BadName) }
+    // Unlike functions (which may carry trusted `@c_fn` hooks via `sn_export_check`), a `const`
+    // can never be `@c_fn`, so reject internal runtime hooks alongside reserved C runtime symbols.
+    if stelc.is_internal_export_hook(c_name) || stelc.is_reserved_runtime_export(c_name) {
+        fail export_const_fail(c_name, .ReservedRuntime)
+    }
+    if ty.id >= d.types.len() { fail export_const_fail(c_name, .BadShape) }
+    let (ty_node, out_ty) = match d.types[ty.id] {
+        .Bool => (stelc.TyNode.Bool, ExportConstTy.Bool)
+        .Scalar { kind } if kind is .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 => {
+            let node = sig_type_scalar(kind)
+            let .Int { signed, bits } = node else { fail export_const_fail(c_name, .BadShape) }
+            (node, ExportConstTy.Int { signed, bits: bits.to_u32() })
+        }
+        _ => fail export_const_fail(c_name, .BadShape)
+    }
+    let folded = match fold_const_lit(d, ty_node, value) {
+        .Ok(v) => v
+        .Err(kind) => fail export_const_fail(c_name, kind)
+    }
+    .Some(ExportConst {
+        c_name: c_name.clone(),
+        ty: out_ty,
+        negative: folded.negative,
+        magnitude: folded.magnitude,
+    })
+}
+
+/// Validate that an `@export("c_name")` constant matches the C-header scalar/literal contract.
+priv fn check_export_const(d: stelc.Def) fails { stelc.Rejected } {
+    try {
+        let _ = export_const(d)?
+    } catch {
+        ExportConstFault { c_name, kind } => {
+            fail sn_export_reject("@export(\"$c_name\"): ${export_const_reason(kind)}")
+        }
+    }
+}
+
+priv fn sn_export_reject(msg: str) -> stelc.Rejected {
+    stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.ExternSignature, args: [stelc.DiagArg.Word { text: msg.clone() }] }] }
+}
+
+/// Validate that an `@export("c_name")` function has a C-callable ABI: non-generic,
+/// non-intrinsic, non-failing, at most foreign `extern service` needs, and symmetric C-ABI
+/// parameters and return validated by `stelc.check.export_signature`.
+pub fn sn_export_check(deps: stelc.Sigs, func: stelc.DefFn, intrinsic: Option<str>, params: Vec<stelc.SigParam>, ret: stelc.TyId, needs: Vec<stelc.SlotPath>, fails: Vec<stelc.SlotPath>, types: stelc.Types) fails { stelc.Rejected } {
+    let Option.Some(c_name) = func.export_name else { return }
+    if !stelc.export_name_ok(c_name) {
+        fail sn_export_reject("@export(\"$c_name\"): ${export_const_reason(.BadName)}")
+    }
+    if stelc.is_reserved_runtime_export(c_name) {
+        fail sn_export_reject("@export(\"$c_name\"): ${export_const_reason(.ReservedRuntime)}")
+    }
+    if func.type_params.len() != 0 {
+        fail sn_export_reject("@export(\"$c_name\"): exported functions cannot be generic")
+    }
+    if intrinsic is Option.Some {
+        fail sn_export_reject("@export(\"$c_name\"): cannot export an @intrinsic function")
+    }
+    if fails.len() != 0 {
+        fail sn_export_reject("@export(\"$c_name\"): exported functions cannot declare a `fails` row")
+    }
+    for need in needs {
+        let row_opt = stelc.row_at(deps, need)
+        let foreign_ok = match row_opt {
+            Option.Some(row) => { let sig = deps.sig_view(row.to_u64()); sig.node is stelc.SigNode.Service { foreign, .. } && foreign }
+            Option.None => false
+        }
+        if !foreign_ok {
+            fail sn_export_reject("@export(\"$c_name\"): exported functions may only need `extern service` host services")
+        }
+        if row_opt is Option.Some(row) && provide_indirect_sig(deps.sig_view(row.to_u64())) {
+            fail sn_export_reject("@export(\"$c_name\"): exported functions cannot need an `@indirect` `extern service`")
+        }
+    }
+    try {
+        let _ = stelc.check.export_signature(deps, types, params, ret)?
+    } catch {
+        r => fail sn_export_reject(stelc.check.export_refusal_text(c_name, params, r))
+    }
+}
+
+/// A `signal_safe` `@c_fn` runs inside a signal handler through a bare C entry. Its signature is
+/// held to the `@export` rules above (C ABI only, so nothing it takes or returns owns heap memory:
+/// `mut Bytes` and `StringPool` sinks cross only into an `extern`), and its body opens no
+/// `provide` (no arena, no layer), no `scope`/`fork`/`all`/`race` and no `@budget`: each sets
+/// up thread state a signal may have interrupted half-built. What its body and callees do is the
+/// author's to keep async-signal-safe, as with any C signal handler.
+pub fn sn_signal_safe_body(d: stelc.Def, func: stelc.DefFn) fails { stelc.Rejected } {
+    if !func.signal_safe { return }
+    let c_name = func.export_name ?? ""
+    if func.budget is Option.Some { fail sn_export_reject("@c_fn(\"$c_name\", signal_safe: true): a signal-safe callback cannot carry a @budget, whose counters are thread-local") }
+    for e in d.exprs {
+        let opens = match e {
+            std.meta.ExprNode.Provide { .. } | std.meta.ExprNode.ProvideItems { .. } | std.meta.ExprNode.Region { .. } | std.meta.ExprNode.Scope { .. } | std.meta.ExprNode.Fork { .. } | std.meta.ExprNode.All { .. } | std.meta.ExprNode.Race { .. } | std.meta.ExprNode.WithTimeout { .. } => true
+            _ => false
+        }
+        if opens { fail sn_export_reject("@c_fn(\"$c_name\", signal_safe: true): a signal-safe callback cannot open a `provide`, arena or task scope") }
+    }
+}
+
+/// Refusal for a misplaced or disallowed parameter default.
+priv fn sn_default_reject(move text: str) -> stelc.Rejected {
+    stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Whole, code: stelc.Code.UnsupportedType, args: [stelc.DiagArg.Word { text }] }] }
+}
+
+priv fn sn_no_param_defaults(params: Vec<stelc.Param>) fails { stelc.Rejected } {
+    for p in params {
+        if p.default is Option.Some {
+            fail sn_default_reject("default parameter values are only allowed on `fn`, `trait`, and `service` declarations")
+        }
+    }
+}
+
+priv fn sn_no_extern_param_defaults(params: Vec<stelc.Param>) fails { stelc.Rejected } {
+    for p in params {
+        if p.default is Option.Some {
+            fail sn_default_reject("an `extern service` operation cannot have default parameter values")
+        }
+    }
+}
+
+@derive(Copy)
+priv enum SigValueTyCheck { HasParam, NamesSelf }
+
+priv fn sv_ty_matches(types: stelc.Types, ty: stelc.TyId, check: SigValueTyCheck) -> bool {
+    match check {
+        SigValueTyCheck.HasParam => sig_ty_has_param(types, ty)
+        SigValueTyCheck.NamesSelf => sig_names_self(types, ty)
+    }
+}
+
+/// Fails closed past depth 64.
+priv fn sv_value_matches_ty(types: stelc.Types, values: Vec<stelc.SigValue>, id: u32, check: SigValueTyCheck, depth: u64) -> bool {
+    if depth > 64u64 { return true }
+    if id.to_u64() >= values.len() { return false }
+    match values[id.to_u64()] {
+        stelc.SigValue.Lit { lit: stelc.SigLit.Typed { ty, .. } } => sv_ty_matches(types, ty, check)
+        stelc.SigValue.BufNew { elem } => sv_ty_matches(types, elem, check)
+        stelc.SigValue.MakeStruct { ty, fields, .. } | stelc.SigValue.MakeEnum { ty, fields, .. } =>
+            sv_ty_matches(types, ty, check) || (for fid in fields { if sv_value_matches_ty(types, values, fid, check, depth + 1u64) { break true } } else { false })
+        stelc.SigValue.List { items } | stelc.SigValue.Call { args: items, .. } =>
+            for iid in items { if sv_value_matches_ty(types, values, iid, check, depth + 1u64) { break true } } else { false }
+        stelc.SigValue.Repeat { item, .. } => sv_value_matches_ty(types, values, item, check, depth + 1u64)
+        .AssertMessage { call, .. } => sv_value_matches_ty(types, values, call, check, depth + 1)
+        _ => false
+    }
+}
+
+priv fn sv_value_names_self(types: stelc.Types, values: Vec<stelc.SigValue>, id: u32, depth: u64) -> bool {
+    sv_value_matches_ty(types, values, id, SigValueTyCheck.NamesSelf, depth)
+}
+
+priv fn sn_trailing_default_msg(allow_trailing_caller: bool) -> str {
+    if allow_trailing_caller {
+        "default parameters must be trailing (only a final closure or `@caller` parameter may follow a parameter with a default)"
+    } else {
+        "default parameters must be trailing"
+    }
+}
+
+priv fn sn_param_defaults_ix(d: stelc.Def, deps: stelc.Sigs, raw_params: Vec<stelc.Param>, sig_params: Vec<stelc.SigParam>, allow_defaults: bool, allow_trailing_caller: bool, reject_self: bool, mut types: stelc.Types, mut ix: TypeInterner, mut values: Vec<stelc.SigValue>, mut wants: Vec<stelc.SlotPath>) -> Vec<Option<u32>> fails { stelc.Rejected, stelc.Unsupported } {
+    let n = raw_params.len()
+    let any = false
+    let saw_default = false
+    let saw_closure = false
+    for i in 0..n {
+        let p = raw_params[i]
+        if p.default is Option.Some {
+            if !allow_defaults {
+                fail sn_default_reject("default parameter values are only allowed on `fn`, `trait`, and `service` declarations")
+            }
+            if p.binder is std.meta.Binder.Mut {
+                fail sn_default_reject("a `mut` parameter cannot have a default value")
+            }
+            if p.attrs.len() != 0 {
+                fail sn_default_reject("a parameter with a default value cannot carry attributes")
+            }
+            if saw_closure {
+                fail sn_default_reject(sn_trailing_default_msg(allow_trailing_caller))
+            }
+            if reject_self && sig_names_self(types, sig_params[i].ty) {
+                fail sn_default_reject("a trait operation parameter with a default value cannot reference `Self`")
+            }
+            any = true
+            saw_default = true
+        } else if saw_default {
+            let is_last_caller = allow_trailing_caller && i + 1 == n && stelc.check.sn_param_is_caller(d, deps, types, p, sig_params[i].ty)
+            let at_closure_pos = allow_trailing_caller && (i + 1 == n || i + 2 == n)
+            let ti = stelc.Ordinal.index(sig_params[i].ty)
+            let is_closure = !saw_closure && sig_params[i].binder is stelc.Binder.View && p.attrs.len() == 0 && at_closure_pos && ti < types.nodes.len() && types.nodes[ti] is stelc.TyNode.Closure
+            if is_closure {
+                saw_closure = true
+            } else if !is_last_caller {
+                fail sn_default_reject(sn_trailing_default_msg(allow_trailing_caller))
+            }
+        }
+    }
+    if !any { return [] }
+    let out: Vec<Option<u32>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let signed: Option<u32> = match raw_params[i].default {
+            Option.Some(value) => stelc.check.sv_value(d, deps, value, Option<stelc.TyId>.Some(sig_params[i].ty), mut types, mut ix, mut values, 0, mut wants)?
+            Option.None => Option.None
+        }
+        if reject_self && signed is Option.Some(vid) && sv_value_names_self(types, values, vid, 0u64) {
+            fail sn_default_reject("a trait operation parameter with a default value cannot reference `Self`")
+        }
+        out.push(signed)
+    }
+    out
+}
+
+priv fn sn_fn_header_ix(d: stelc.Def, deps: stelc.Sigs, func: stelc.DefFn, move intrinsic: Option<str>, allow_defaults: bool, mut types: stelc.Types, mut ix: TypeInterner, mut generics: Vec<stelc.SigGeneric>, mut values: Vec<stelc.SigValue>, mut wants: Vec<stelc.SlotPath>) -> stelc.SigNode fails { stelc.Rejected, stelc.Unsupported } {
+    if func.todo is Option.Some { fail stelc.check.sig_gap(stelc.Construct.Todo) }
+    sn_generics_ix(d, deps, func.type_params, mut types, mut ix, mut generics)?
+    let params = sn_params_ix(d, deps, func.params, mut types, mut ix)?
+    stelc.check.sn_intrinsic_binders(intrinsic, params, func.body)?
+    stelc.check.sn_caller_params(d, deps, func.params, params, types)?
+    if intrinsic is Option.Some {
+        for p in func.params {
+            if p.default is Option.Some {
+                fail stelc.Rejected { diags: [stelc.Diag { site: stelc.Site.Expr { id: func.body.id.to_u32() }, code: stelc.Code.InvalidIntrinsicSignature, args: [stelc.DiagArg.Word { text: "an @intrinsic function cannot have default parameter values" }] }] }
+            }
+        }
+    }
+    let defaults = sn_param_defaults_ix(d, deps, func.params, params, allow_defaults && intrinsic is Option.None, true, false, mut types, mut ix, mut values, mut wants)?
+    let ret = stelc.check.resolve_type_with(d, deps, func.ret, mut types, mut ix)?
+    stelc.check.sn_intrinsic_types(intrinsic, params, ret, func.body, types, deps, generics)?
+    let needs = stelc.check.sn_needs(d, deps, func.services)?
+    let fails = stelc.check.sn_fails(d, deps, func.errors)?
+    stelc.check.sn_export_check(deps, func, intrinsic, params, ret, needs, fails, types)?
+    stelc.check.sn_signal_safe_body(d, func)?
+    let param_base = match d.kind {
+        stelc.DefKind.Layer { params: lp, steps, .. } => lp.len() + stelc.layer_lets(steps).len()
+        _ => 0u64
+    }
+    let (inline, inline_uses): (bool, Vec<stelc.InlineBlockUse>) = match sn_inline_uses_at(d, func, param_base)? {
+        .Some(uses) => (true, uses)
+        .None => (false, [])
+    }
+    let forwards_fails = stelc.fn_params_forward(types, params)
+    let from = stelc.check.sn_from(func.from_clause)
+    sn_ceilings(d, func.params, mut from)?
+    stelc.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline, budget: stelc.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults }
+}
+
+/// Whether a service is a foreign (`extern`) one: its ops are C symbols. The signature gives a
+/// foreign service the platform's capabilities, and a program root cannot wire it as a Stelc need
+/// (`entry_needs.stelc`), so both read this one rule.
+pub fn def_service_foreign(ops: [stelc.DefOpSig]) -> bool {
+    for op in ops { return op.symbol is Option.Some }
+    false
+}

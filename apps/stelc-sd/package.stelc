@@ -1,0 +1,8 @@
+/// `stelc-sd`: tiny find-and-replace CLI (`sd` ergonomics) over `std.bytes.find` SIMD search,
+/// `pkg/regex` (`find_all_bytes` + Unicode `\b`/`\B`), and atomic temp-rename (`std.sys.Fs.write`).
+Package {
+    name: "stelc-sd"
+    src: "."
+    entry: "stelc_sd.main"
+    deps: [Dep { name: "regex" }]
+}

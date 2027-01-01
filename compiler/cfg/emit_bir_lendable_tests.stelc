@@ -1,0 +1,345 @@
+namespace stelc.cfg;
+
+priv fn tl_hash(a: u64) -> stelc.Hash { stelc.Hash { a, b: 0, c: 0, d: 0 } }
+
+priv fn tl_sig(move types: Vec<stelc.TyNode>, move node: stelc.SigNode) -> stelc.Sig {
+    stelc.Sig { hash: tl_hash(0), generics: [], types: stelc.Types { nodes: types }, node }
+}
+
+priv fn tl_field(name: str, ti: u64) -> stelc.SigField {
+    stelc.SigField { name: name.clone(), ty: stelc.Ordinal.of(ti), has_default: false, private: false }
+}
+
+priv fn tl_wrap(a: u64, b: u64, tn: stelc.TyNode) -> stelc.Sig {
+    tl_sig([tn.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a, b }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine })
+}
+
+priv fn tl_ok(env: stelc.Sigs, types: stelc.Types, i: u64) -> bool {
+    let g = Cfg { entry: stelc.Ordinal.of(0), types: types.clone() }
+    let _ = g.ops.append(Op.Intrinsic { dst: stelc.Ordinal.of(0), row: stelc.intrinsics.IntrinsicId.RtSliceMutAt, args: [], type_args: [stelc.Ordinal.of(i)] })
+    type_arg_facts(g, env).lendable.contains(i)
+}
+
+priv fn tl_all_facts(env: stelc.Sigs, types: stelc.Types, indices: Vec<u64>) -> Set<u64> {
+    let g = Cfg { entry: stelc.Ordinal.of(0), types: types.clone() }
+    for idx in indices {
+        let _ = g.ops.append(Op.Intrinsic { dst: stelc.Ordinal.of(0), row: stelc.intrinsics.IntrinsicId.RtSliceMutAt, args: [], type_args: [stelc.Ordinal.of(idx)] })
+    }
+    type_arg_facts(g, env).lendable
+}
+
+/// `type_lendable` (via `type_arg_facts`) recurses into `Struct` fields, `Enum` variant payloads,
+/// and `Refined` bases, rejecting non-linear wrappers around linear or non-placed types, generic
+/// arity mismatches, out-of-bounds parameter indices, and root `TyNode.Param`.
+test "type_lendable: struct fields, enum payloads, refined bases, and root Param" {
+    let i32t = stelc.TyNode.Int { signed: true, bits: 32 }
+    let n0 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }
+    let law = stelc.SigLaw { clauses: [] }
+    let lin = tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 1 }, fields: [], ownership: stelc.DeclOwnership.Linear })
+    let aff = tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 2 }, fields: [], ownership: stelc.DeclOwnership.Affine })
+    let w_lin = tl_sig([n0.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 3 }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine })
+    let w_view = tl_sig([i32t.clone(), stelc.TyNode.View { elem: stelc.Ordinal.of(0) }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 4 }, fields: [tl_field("x", 1)], ownership: stelc.DeclOwnership.Affine })
+    let w_mut = tl_sig([i32t.clone(), stelc.TyNode.Mut { elem: stelc.Ordinal.of(0) }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 5 }, fields: [tl_field("x", 1)], ownership: stelc.DeclOwnership.Affine })
+    let w_fn = tl_sig([i32t.clone(), stelc.TyNode.Fn { params: [], ret: stelc.Ordinal.of(0) }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 6 }, fields: [tl_field("x", 1)], ownership: stelc.DeclOwnership.Affine })
+    let w_clos = tl_sig([i32t.clone(), stelc.TyNode.Closure { params: [], ret: stelc.Ordinal.of(0), forwards_fails: false }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 7 }, fields: [tl_field("x", 1)], ownership: stelc.DeclOwnership.Affine })
+    let w_never = tl_sig([stelc.TyNode.Never], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 8 }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine })
+    let w_ok = tl_sig([i32t.clone(), n0.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 9 }, fields: [tl_field("a", 0), tl_field("b", 1)], ownership: stelc.DeclOwnership.Affine })
+    let e_lin = tl_sig([n0.clone()], stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 70, b: 10 }, variants: [stelc.SigVariant { name: "A", fields: [] }, stelc.SigVariant { name: "B", fields: [tl_field("v", 0)] }], ownership: stelc.DeclOwnership.Affine })
+    let e_view = tl_sig([i32t.clone(), stelc.TyNode.View { elem: stelc.Ordinal.of(0) }], stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 70, b: 11 }, variants: [stelc.SigVariant { name: "A", fields: [] }, stelc.SigVariant { name: "B", fields: [tl_field("v", 1)] }], ownership: stelc.DeclOwnership.Affine })
+    let e_clos = tl_sig([i32t.clone(), stelc.TyNode.Closure { params: [], ret: stelc.Ordinal.of(0), forwards_fails: false }], stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 70, b: 12 }, variants: [stelc.SigVariant { name: "A", fields: [tl_field("v", 1)] }], ownership: stelc.DeclOwnership.Affine })
+    let e_ok = tl_sig([i32t.clone(), n0.clone()], stelc.SigNode.Enum { origin: stelc.NominalOrigin { a: 70, b: 13 }, variants: [stelc.SigVariant { name: "A", fields: [] }, stelc.SigVariant { name: "B", fields: [tl_field("n", 0), tl_field("a", 1)] }], ownership: stelc.DeclOwnership.Affine })
+    let r_i32 = tl_sig([i32t.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 70, b: 14 }, base: stelc.Ordinal.of(0), law: law.clone() })
+    let r_stack = tl_sig([n0.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 70, b: 15 }, base: stelc.Ordinal.of(0), law: law.clone() })
+    let r_lin = tl_sig([n0.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 70, b: 16 }, base: stelc.Ordinal.of(0), law: law.clone() })
+    let r_view = tl_sig([i32t.clone(), stelc.TyNode.View { elem: stelc.Ordinal.of(0) }], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 70, b: 17 }, base: stelc.Ordinal.of(1), law: law.clone() })
+    let r_wlin = tl_sig([n0.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 70, b: 18 }, base: stelc.Ordinal.of(0), law: law.clone() })
+    let gen_box = stelc.Sig {
+        hash: tl_hash(0),
+        generics: [stelc.SigGeneric { bounds: [] }],
+        types: stelc.Types { nodes: [stelc.TyNode.Param { index: 0 }] },
+        node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 19 }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine },
+    }
+    let bad_param = tl_sig([stelc.TyNode.Param { index: 0 }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 70, b: 20 }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine })
+    let gen_ref = stelc.Sig {
+        hash: tl_hash(0),
+        generics: [stelc.SigGeneric { bounds: [] }],
+        types: stelc.Types { nodes: [stelc.TyNode.Param { index: 0 }] },
+        node: stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 70, b: 21 }, base: stelc.Ordinal.of(0), law },
+    }
+    let const_sig = tl_sig([i32t.clone()], stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 70, b: 22 }, ty: stelc.Ordinal.of(0), value: stelc.SigConstValue.Unread })
+    let env = stelc.Sigs.empty()
+    let rows: Vec<stelc.Sig> = [lin, aff, w_lin, w_view, w_mut, w_fn, w_clos, w_never, w_ok, e_lin, e_view, e_clos, e_ok, r_i32, r_stack, r_lin, r_view, r_wlin, gen_box, bad_param, gen_ref, const_sig]
+    let edges: Vec<Vec<Option<u32>>> = [
+        [], [], [Option.Some(0u32)], [], [], [], [], [], [Option.Some(1u32)],
+        [Option.Some(0u32)], [], [], [Option.Some(1u32)],
+        [], [Option.Some(13u32)], [Option.Some(0u32)], [], [Option.Some(2u32)],
+        [], [], [], [],
+    ]
+    for i in 0..rows.len() {
+        let _ = stelc.Sigs.push_instance(mut env, tl_hash(700 + i), rows[i].clone(), edges[i].clone())
+        env.slot.push(i.to_u32())
+    }
+    let nodes: Vec<stelc.TyNode> = [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [i.to_u16()] }, args: [] } for i in 0..rows.len()]
+    let i32_id = nodes.len(); nodes.push(i32t)
+    let param_id = nodes.len(); nodes.push(stelc.TyNode.Param { index: 0 })
+    let box_ok_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [18u16] }, args: [stelc.Ordinal.of(i32_id)] })
+    let box_lin_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [18u16] }, args: [stelc.Ordinal.of(0u64)] })
+    let box_param_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [18u16] }, args: [stelc.Ordinal.of(param_id)] })
+    let slice_param_id = nodes.len(); nodes.push(stelc.TyNode.Slice { elem: stelc.Ordinal.of(param_id) })
+    let tup_param_id = nodes.len(); nodes.push(stelc.TyNode.Tuple { items: [stelc.Ordinal.of(param_id), stelc.Ordinal.of(i32_id)] })
+    let extra_arg_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1u16] }, args: [stelc.Ordinal.of(i32_id)] })
+    let missing_row_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [99u16] }, args: [] })
+    let ref_gen_ok_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [20u16] }, args: [stelc.Ordinal.of(i32_id)] })
+    let ref_gen_lin_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [20u16] }, args: [stelc.Ordinal.of(0u64)] })
+    let ref_gen_param_id = nodes.len(); nodes.push(stelc.TyNode.Named { slot: stelc.SlotPath { slots: [20u16] }, args: [stelc.Ordinal.of(param_id)] })
+    let arr_wlin_id = nodes.len(); nodes.push(stelc.TyNode.Array { len: 2u32, elem: stelc.Ordinal.of(2u64) })
+    let types = stelc.Types { nodes }
+    let bads: Vec<u64> = [0u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 9u64, 10u64, 11u64, 15u64, 16u64, 17u64, 18u64, 19u64, 20u64, 21u64, param_id, box_lin_id, box_param_id, slice_param_id, tup_param_id, extra_arg_id, missing_row_id, ref_gen_lin_id, ref_gen_param_id, arr_wlin_id]
+    let oks: Vec<u64> = [1u64, 8u64, 12u64, 13u64, 14u64, i32_id, box_ok_id, ref_gen_ok_id]
+    let all: Vec<u64> = []
+    for b in bads { assert !tl_ok(env, types, b); all.push(b) }
+    for o in oks { assert tl_ok(env, types, o); all.push(o) }
+    // A single CFG with many `RtSliceMutAt` ops keeps each type's verdict independent.
+    let facts = tl_all_facts(env, types, all)
+    for b in bads { assert !facts.contains(b) }
+    for o in oks { assert facts.contains(o) }
+}
+
+/// Nested `Named` slots resolve against each nominal's own edge table (not root `slot`), even with
+/// distinct slot indices, and chains of single-node structs walk cleanly past `nodes.len()`.
+test "type_lendable: resolves nested slots row-relatively across distinct indices" {
+    let i32t = stelc.TyNode.Int { signed: true, bits: 32 }
+    let n0 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }
+    let n1 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] }
+    let plain = tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 71, b: 0 }, fields: [], ownership: stelc.DeclOwnership.Affine })
+    let lin = tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 71, b: 1 }, fields: [], ownership: stelc.DeclOwnership.Linear })
+    let env = stelc.Sigs.empty()
+    let r_plain = stelc.Sigs.push_instance(mut env, tl_hash(750), plain, [])
+    let r_lin = stelc.Sigs.push_instance(mut env, tl_hash(751), lin, [])
+    // Outer references Inner at edge slot 1 (edge 0 is Plain); Inner references Linear at edge slot 0.
+    let r_inner_bad = stelc.Sigs.push_instance(mut env, tl_hash(752), tl_wrap(71, 2, n0), [Option.Some(r_lin)])
+    let r_outer_bad = stelc.Sigs.push_instance(mut env, tl_hash(753), tl_wrap(71, 3, n1), [Option.Some(r_plain), Option.Some(r_inner_bad)])
+    // Deep chain of 5 single-node structs terminating at `i32`.
+    let r_s4 = stelc.Sigs.push_instance(mut env, tl_hash(754), tl_wrap(71, 4, i32t), [])
+    let r_s3 = stelc.Sigs.push_instance(mut env, tl_hash(755), tl_wrap(71, 5, n0), [Option.Some(r_s4)])
+    let r_s2 = stelc.Sigs.push_instance(mut env, tl_hash(756), tl_wrap(71, 6, n0), [Option.Some(r_s3)])
+    let r_s1 = stelc.Sigs.push_instance(mut env, tl_hash(757), tl_wrap(71, 7, n0), [Option.Some(r_s2)])
+    let r_s0 = stelc.Sigs.push_instance(mut env, tl_hash(758), tl_wrap(71, 8, n0), [Option.Some(r_s1)])
+    let root_types = stelc.Types { nodes: [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [2] }, args: [] }] }
+    // Root slots 0 and 1 are both `Plain`, so resolving nested slots via root would falsely accept.
+    env.slot = [r_plain, r_plain, r_outer_bad]
+    assert !tl_ok(env, root_types, 0)
+    // Reverse: root slots 0 and 1 are both `Linear`, while `S0`'s edge 0 walks to `i32`.
+    env.slot = [r_lin, r_lin, r_s0]
+    assert tl_ok(env, root_types, 0)
+}
+
+/// `type_lendable` accepts struct-guarded recursive nominals, rejects bad cycles and unguarded
+/// `Refined` / `TyNode` cycles, rejects depth overflow, and re-checks args on reused generics.
+test "type_lendable: recursive nominals, cycles, generic reuse, and depth limit" {
+    let i32t = stelc.TyNode.Int { signed: true, bits: 32 }
+    let self_n = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [] }, args: [] }
+    let n0 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }
+    let n1 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] }
+    let law = stelc.SigLaw { clauses: [] }
+    let gen1: Vec<stelc.SigGeneric> = [stelc.SigGeneric { bounds: [] }]
+    let env = stelc.Sigs.empty()
+    let r_lin = stelc.Sigs.push_instance(mut env, tl_hash(800), tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 0 }, fields: [], ownership: stelc.DeclOwnership.Linear }), [])
+    let r_vec = stelc.Sigs.push_instance(mut env, tl_hash(801), stelc.Sig {
+        hash: tl_hash(0), generics: gen1.clone(),
+        types: stelc.Types { nodes: [stelc.TyNode.Param { index: 0 }, stelc.TyNode.Buf { elem: stelc.Ordinal.of(0) }] },
+        node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 1 }, fields: [tl_field("data", 1)], ownership: stelc.DeclOwnership.Affine },
+    }, [])
+    // `struct Node { val: i32, next: Vec<Node> }`
+    let r_node = stelc.Sigs.push_instance(mut env, tl_hash(802), tl_sig([
+        i32t.clone(), self_n.clone(),
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(1)] },
+    ], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 2 }, fields: [tl_field("val", 0), tl_field("next", 2)], ownership: stelc.DeclOwnership.Affine }), [Option.Some(r_vec)])
+    // Mutual recursion: `A { b: B }`, `B { a: A, bad: Linear }`.
+    let r_ma = stelc.Sigs.push_instance(mut env, tl_hash(803), tl_sig([n0.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 3 }, fields: [tl_field("b", 0)], ownership: stelc.DeclOwnership.Affine }), [])
+    let r_mb = stelc.Sigs.push_instance(mut env, tl_hash(804), tl_sig([n0.clone(), n1.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 4 }, fields: [tl_field("a", 0), tl_field("bad", 1)], ownership: stelc.DeclOwnership.Affine }), [Option.Some(r_ma), Option.Some(r_lin)])
+    env.edges[r_ma.to_u64()] = [Option.Some(r_mb)]
+    // Sibling-after-cycle: `C { d: D, bad: Linear }`, `D { c: C }`.
+    let r_mc = stelc.Sigs.push_instance(mut env, tl_hash(805), tl_sig([n0.clone(), n1.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 5 }, fields: [tl_field("d", 0), tl_field("bad", 1)], ownership: stelc.DeclOwnership.Affine }), [])
+    let r_md = stelc.Sigs.push_instance(mut env, tl_hash(806), tl_sig([n0.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 6 }, fields: [tl_field("c", 0)], ownership: stelc.DeclOwnership.Affine }), [Option.Some(r_mc)])
+    env.edges[r_mc.to_u64()] = [Option.Some(r_md), Option.Some(r_lin)]
+    // Non-uniform mutual recursion: `NA<T> { b: NB<T> }`, `NB<U> { a: NA<Linear> }`.
+    let r_na = stelc.Sigs.push_instance(mut env, tl_hash(807), stelc.Sig {
+        hash: tl_hash(0), generics: gen1.clone(),
+        types: stelc.Types { nodes: [stelc.TyNode.Param { index: 0 }, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(0)] }] },
+        node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 7 }, fields: [tl_field("b", 1)], ownership: stelc.DeclOwnership.Affine },
+    }, [])
+    let r_nb = stelc.Sigs.push_instance(mut env, tl_hash(808), stelc.Sig {
+        hash: tl_hash(0), generics: gen1,
+        types: stelc.Types { nodes: [n1.clone(), stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(0)] }] },
+        node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 8 }, fields: [tl_field("a", 1)], ownership: stelc.DeclOwnership.Affine },
+    }, [Option.Some(r_na), Option.Some(r_lin)])
+    env.edges[r_na.to_u64()] = [Option.Some(r_nb)]
+    // Guarded refined cycle: `RecRef = GNode`, `GNode { next: buf<RecRef> }`.
+    let r_rref = stelc.Sigs.push_instance(mut env, tl_hash(809), tl_sig([n0.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 72, b: 9 }, base: stelc.Ordinal.of(0), law: law.clone() }), [])
+    let r_gn = stelc.Sigs.push_instance(mut env, tl_hash(810), tl_sig([n0.clone(), stelc.TyNode.Buf { elem: stelc.Ordinal.of(0) }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 10 }, fields: [tl_field("next", 1)], ownership: stelc.DeclOwnership.Affine }), [Option.Some(r_rref)])
+    env.edges[r_rref.to_u64()] = [Option.Some(r_gn)]
+    // Unguarded self-cycle: `CycR = CycR`.
+    let r_cycr = stelc.Sigs.push_instance(mut env, tl_hash(811), tl_sig([self_n], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 72, b: 11 }, base: stelc.Ordinal.of(0), law: law.clone() }), [])
+    // Unguarded 2-cycle: `RefA = RefB`, `RefB = RefA`.
+    let r_ra = stelc.Sigs.push_instance(mut env, tl_hash(812), tl_sig([n0.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 72, b: 12 }, base: stelc.Ordinal.of(0), law: law.clone() }), [])
+    let r_rb = stelc.Sigs.push_instance(mut env, tl_hash(813), tl_sig([n0.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 72, b: 13 }, base: stelc.Ordinal.of(0), law: law.clone() }), [Option.Some(r_ra)])
+    env.edges[r_ra.to_u64()] = [Option.Some(r_rb)]
+    // Mixed guarded + unguarded refined cycle: `M1 = (MNode, M2)`, `MNode { r: M2 }`, `M2 = M1`.
+    let r_m1 = stelc.Sigs.push_instance(mut env, tl_hash(814), tl_sig([n0.clone(), n1, stelc.TyNode.Tuple { items: [stelc.Ordinal.of(0), stelc.Ordinal.of(1)] }], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 72, b: 14 }, base: stelc.Ordinal.of(2), law: law.clone() }), [])
+    let r_mn = stelc.Sigs.push_instance(mut env, tl_hash(815), tl_sig([n0.clone()], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 72, b: 15 }, fields: [tl_field("r", 0)], ownership: stelc.DeclOwnership.Affine }), [])
+    let r_m2 = stelc.Sigs.push_instance(mut env, tl_hash(816), tl_sig([n0], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 72, b: 16 }, base: stelc.Ordinal.of(0), law }), [Option.Some(r_m1)])
+    env.edges[r_m1.to_u64()] = [Option.Some(r_mn), Option.Some(r_m2)]
+    env.edges[r_mn.to_u64()] = [Option.Some(r_m2)]
+    env.slot = [r_lin, r_vec, r_node, r_ma, r_mc, r_na, r_rref, r_cycr, r_ra, r_m1]
+    let nodes: Vec<stelc.TyNode> = [
+        i32t,                                                                                     // 0: i32
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] },                     // 1: Linear
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [stelc.Ordinal.of(0)] },  // 2: Vec<i32>
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [stelc.Ordinal.of(1)] },  // 3: Vec<Linear>
+        stelc.TyNode.Tuple { items: [stelc.Ordinal.of(2), stelc.Ordinal.of(3)] },                 // 4: (Vec<i32>, Vec<Linear>)
+        stelc.TyNode.Tuple { items: [stelc.Ordinal.of(2), stelc.Ordinal.of(2)] },                 // 5: (Vec<i32>, Vec<i32>)
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [2] }, args: [] },                     // 6: Node
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [3] }, args: [] },                     // 7: MA
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [4] }, args: [] },                     // 8: MC
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [5] }, args: [stelc.Ordinal.of(0)] },  // 9: NA<i32>
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [6] }, args: [] },                     // 10: RecRef
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [7] }, args: [] },                     // 11: CycR
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [8] }, args: [] },                     // 12: RefA <-> RefB
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [9] }, args: [] },                     // 13: M1
+        stelc.TyNode.Tuple { items: [stelc.Ordinal.of(14), stelc.Ordinal.of(14)] },               // 14: cyclic tuple
+    ]
+    // Chain of 70 slices around `i32`: exceeds the 64-step depth cap.
+    let base_idx = nodes.len()
+    for i in 0..70 {
+        nodes.push(stelc.TyNode.Slice { elem: stelc.Ordinal.of(if i == 0 { 0u64 } else { base_idx + i - 1 }) })
+    }
+    let deep_id = nodes.len() - 1
+    let types = stelc.Types { nodes }
+    for ok in [2u64, 5u64, 6u64, 10u64] {
+        assert tl_ok(env, types, ok)
+    }
+    for bad in [3u64, 4u64, 7u64, 8u64, 9u64, 11u64, 12u64, 13u64, 14u64, deep_id] {
+        assert !tl_ok(env, types, bad)
+    }
+}
+
+/// `write_intrinsic` for `RtSliceMutAt` emits `CellLoad` when `type_arg_facts` marks a `Refined`
+/// element lendable, and fails `WriteGap.Shape` for a wrapper holding a linear field or root `Param`.
+test "type_lendable: RtSliceMutAt lowering allows refined i32 and rejects linear wrapper" {
+    let i32t = stelc.TyNode.Int { signed: true, bits: 32 }
+    let n0 = stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }
+    let law = stelc.SigLaw { clauses: [] }
+    let env = stelc.Sigs.empty()
+    let r_lin = stelc.Sigs.push_instance(mut env, tl_hash(900), tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 73, b: 0 }, fields: [], ownership: stelc.DeclOwnership.Linear }), [])
+    let r_wrap = stelc.Sigs.push_instance(mut env, tl_hash(901), tl_wrap(73, 1, n0), [Option.Some(r_lin)])
+    let r_pos = stelc.Sigs.push_instance(mut env, tl_hash(902), tl_sig([i32t], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 73, b: 2 }, base: stelc.Ordinal.of(0), law }), [])
+    env.slot = [r_wrap, r_pos]
+    let types = stelc.Types { nodes: [
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }, // 0: Wrap<Linear>
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] }, // 1: Pos (refined i32)
+        stelc.TyNode.Param { index: 0 },                                      // 2: root Param
+    ] }
+    let g = Cfg { entry: stelc.Ordinal.of(0), types }
+    for idx in [0u64, 1u64, 2u64] {
+        let _ = g.ops.append(Op.Intrinsic { dst: stelc.Ordinal.of(1), row: stelc.intrinsics.IntrinsicId.RtSliceMutAt, args: [Arg.Temp { temp: stelc.Ordinal.of(0) }], type_args: [stelc.Ordinal.of(idx)] })
+    }
+    let module = compiler.empty_module()
+    module.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 },
+        compiler.BirTypeNode.Slice { elem: 1u32 },
+    ]
+    let header = compiler.BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 2u32, slots: [], reg_types: [], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let wenv = WriteEnv { module, header, types: [0u32, 1u32, 0u32], type_facts: type_arg_facts(g.clone(), env) }
+    let plan = Plan { slot_steps: SlotPlan { ops: [], actions: [], drops: [] } }
+    let args: Vec<Arg> = [Arg.Temp { temp: stelc.Ordinal.of(0) }]
+    let regs: Vec<u32> = [0u32, 2u32]
+    let memo = LayoutMemos {}
+    let out_pos: Vec<compiler.BirInst> = []
+    let pos_targs: Vec<stelc.TyId> = [stelc.Ordinal.of(1)]
+    write_intrinsic(IntrinsicCtx { env: wenv, g, plan, oi: stelc.Ordinal.of(1), dst: 1u32, args, type_args: pos_targs, regs, origin: Option<u32>.None }, stelc.intrinsics.IntrinsicId.RtSliceMutAt, mut memo, mut out_pos)?
+    assert out_pos.len() == 1 && out_pos[0].op is compiler.BirOp.CellLoad { dst: 1u32, addr: 0u32 }
+    for bad in [0u64, 2u64] {
+        let out_bad: Vec<compiler.BirInst> = []
+        let bad_targs: Vec<stelc.TyId> = [stelc.Ordinal.of(bad)]
+        assert try {
+            write_intrinsic(IntrinsicCtx { env: wenv, g, plan, oi: stelc.Ordinal.of(bad), dst: 1u32, args, type_args: bad_targs, regs, origin: Option<u32>.None }, stelc.intrinsics.IntrinsicId.RtSliceMutAt, mut memo, mut out_bad)?
+            false
+        } catch { WriteGap.Shape => true, _ => ? }
+    }
+}
+
+/// `type_lendable` matches `stelc.own.is_unique_placed` on all non-`Param` types and rejects
+/// every `TyNode.Param` reachable in the root type table (including `Buf`/`Array`, nested
+/// combinations, and deep diamond DAGs without exponential blowup).
+test "type_lendable: parity with is_unique_placed and root Param rejection" {
+    let i32t = stelc.TyNode.Int { signed: true, bits: 32 }
+    let law = stelc.SigLaw { clauses: [] }
+    let env = stelc.Sigs.empty()
+    let r_lin = stelc.Sigs.push_instance(mut env, tl_hash(950), tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 74, b: 0 }, fields: [], ownership: stelc.DeclOwnership.Linear }), [])
+    let r_aff = stelc.Sigs.push_instance(mut env, tl_hash(951), tl_sig([], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 74, b: 1 }, fields: [], ownership: stelc.DeclOwnership.Affine }), [])
+    let r_box = stelc.Sigs.push_instance(mut env, tl_hash(952), stelc.Sig {
+        hash: tl_hash(0), generics: [stelc.SigGeneric { bounds: [] }],
+        types: stelc.Types { nodes: [stelc.TyNode.Param { index: 0 }] },
+        node: stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 74, b: 2 }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine },
+    }, [])
+    let r_badp = stelc.Sigs.push_instance(mut env, tl_hash(953), tl_sig([stelc.TyNode.Param { index: 0 }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 74, b: 3 }, fields: [tl_field("x", 0)], ownership: stelc.DeclOwnership.Affine }), [])
+    let r_pos = stelc.Sigs.push_instance(mut env, tl_hash(954), tl_sig([i32t.clone()], stelc.SigNode.Refined { origin: stelc.NominalOrigin { a: 74, b: 4 }, base: stelc.Ordinal.of(0), law }), [])
+    env.slot = [r_lin, r_aff, r_box, r_badp, r_pos]
+    let nodes: Vec<stelc.TyNode> = [
+        i32t,                                                                                     // 0: i32
+        stelc.TyNode.Param { index: 0 },                                                          // 1: Param
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] },                     // 2: Linear
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] },                     // 3: Affine
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [2] }, args: [stelc.Ordinal.of(0)] },  // 4: Box<i32>
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [2] }, args: [stelc.Ordinal.of(2)] },  // 5: Box<Linear>
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [3] }, args: [] },                     // 6: BadParam
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [4] }, args: [] },                     // 7: Pos
+        stelc.TyNode.View { elem: stelc.Ordinal.of(0) },                                          // 8: view i32
+        stelc.TyNode.Mut { elem: stelc.Ordinal.of(0) },                                           // 9: mut i32
+        stelc.TyNode.Simd { lane: stelc.Ordinal.of(0), width: 4 },                                // 10: Simd<i32, 4>
+        stelc.TyNode.Simd { lane: stelc.Ordinal.of(1), width: 4 },                                // 11: Simd<Param, 4> (leaf)
+        stelc.TyNode.Tuple { items: [stelc.Ordinal.of(12), stelc.Ordinal.of(12)] },               // 12: cyclic tuple
+        stelc.TyNode.Buf { elem: stelc.Ordinal.of(1) },                                           // 13: buf<Param>
+        stelc.TyNode.Array { len: 4, elem: stelc.Ordinal.of(1) },                                 // 14: [Param; 4]
+        stelc.TyNode.Tuple { items: [stelc.Ordinal.of(0), stelc.Ordinal.of(13)] },                // 15: (i32, buf<Param>)
+        stelc.TyNode.Array { len: 2, elem: stelc.Ordinal.of(15) },                                // 16: [(i32, buf<Param>); 2]
+        stelc.TyNode.Named { slot: stelc.SlotPath { slots: [2] }, args: [stelc.Ordinal.of(16)] }, // 17: Box<[(i32, buf<Param>); 2]>
+        stelc.TyNode.Slice { elem: stelc.Ordinal.of(17) },                                        // 18: [Box<[(i32, buf<Param>); 2]>]
+    ]
+    // 63- and 64-step Slice chains around `i32` (0) and `Param` (1).
+    let s_i32 = 0u64
+    let s_param = 1u64
+    let s_i32_63 = 0u64
+    let s_param_63 = 1u64
+    for step in 0..64 {
+        let ni = nodes.len(); nodes.push(stelc.TyNode.Slice { elem: stelc.Ordinal.of(s_i32) }); s_i32 = ni
+        let np = nodes.len(); nodes.push(stelc.TyNode.Slice { elem: stelc.Ordinal.of(s_param) }); s_param = np
+        if step == 62 { s_i32_63 = s_i32; s_param_63 = s_param }
+    }
+    // 50-deep diamond Tuple DAGs ending in `i32` vs `Param`.
+    let d_i32 = 0u64
+    let d_param = 1u64
+    for _ in 0..50 {
+        let ni = nodes.len(); nodes.push(stelc.TyNode.Tuple { items: [stelc.Ordinal.of(d_i32), stelc.Ordinal.of(d_i32)] }); d_i32 = ni
+        let np = nodes.len(); nodes.push(stelc.TyNode.Tuple { items: [stelc.Ordinal.of(d_param), stelc.Ordinal.of(d_param)] }); d_param = np
+    }
+    let types = stelc.Types { nodes }
+    // Parity cases (no root Param in walked containers, or beyond depth 64 / out of range).
+    let same_true: Vec<u64> = [0, 3, 4, 7, 10, 11, s_i32_63, d_i32]
+    let same_false: Vec<u64> = [2, 5, 6, 8, 9, 12, s_i32, s_param, 9999]
+    let root_param_only: Vec<u64> = [1, 13, 14, 15, 16, 17, 18, s_param_63, d_param]
+    for idx in same_true {
+        let id: stelc.TyId = stelc.Ordinal.of(idx)
+        assert stelc.own.is_unique_placed(env, types, id) && type_lendable(env, types, id)
+    }
+    for idx in same_false {
+        let id: stelc.TyId = stelc.Ordinal.of(idx)
+        assert !stelc.own.is_unique_placed(env, types, id) && !type_lendable(env, types, id)
+    }
+    for idx in root_param_only {
+        let id: stelc.TyId = stelc.Ordinal.of(idx)
+        assert stelc.own.is_unique_placed(env, types, id) && !type_lendable(env, types, id)
+    }
+}

@@ -1,0 +1,73 @@
+/// `quic`: interoperable QUIC v1 transport (RFC 9000, RFC 9001, RFC 9002, RFC 9221) in Stelc
+/// (`namespace quic`) backed by `libngtcp2`, `libngtcp2_crypto_ossl`, and OpenSSL via narrow
+/// trusted bindings (`quic_shim.c` + `quic.Native`), with zero bespoke cryptography and zero
+/// `std.Unsafe` in Stelc code.
+///
+/// Exposes pure RFC 9000 varint and packet-header codecs, a capability-free sans-I/O
+/// `Connection` (bidirectional and unidirectional streams, flow control, `RESET_STREAM`,
+/// `STOP_SENDING`, `CONNECTION_CLOSE`, key updates, and RFC 9221 unreliable datagrams) designed
+/// for direct HTTP/3 layering, and live UDP `Client` / `Server` endpoints over `std.sys.Net`.
+///
+/// Trust boundary: `ffi` compiles `quic_shim.c` and links native `ngtcp2`, `ngtcp2_crypto_ossl`,
+/// `ssl`, and `crypto`, which execute as trusted native code with host process privileges.
+/// Consumers must explicitly opt in with `Dep { name: "quic", allow_ffi: true, caps: [.Net, .Clock, .Fs] }`
+/// and wire `provide { quic.Native }` at a root.
+Package {
+    name: "quic"
+    src: "."
+    caps: [.Net, .Clock, .Fs]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "tls", caps: [.Fs] }]
+    ffi: Ffi {
+        symbols: [
+            "stelc_quic_tls_client_new",
+            "stelc_quic_tls_server_new",
+            "stelc_quic_tls_free",
+            "stelc_quic_conn_client_new",
+            "stelc_quic_conn_server_new",
+            "stelc_quic_conn_free",
+            "stelc_quic_conn_read_pkt",
+            "stelc_quic_conn_write_pkt",
+            "stelc_quic_conn_write_batch",
+            "stelc_quic_conn_expiry",
+            "stelc_quic_conn_handle_expiry",
+            "stelc_quic_conn_close",
+            "stelc_quic_conn_status",
+            "stelc_quic_conn_alpn",
+            "stelc_quic_conn_close_reason",
+            "stelc_quic_conn_stats",
+            "stelc_quic_conn_remote_params",
+            "stelc_quic_conn_remote_addr",
+            "stelc_quic_conn_key_update",
+            "stelc_quic_conn_scids",
+            "stelc_quic_stream_open",
+            "stelc_quic_stream_write",
+            "stelc_quic_stream_readable",
+            "stelc_quic_stream_read",
+            "stelc_quic_stream_reset",
+            "stelc_quic_stream_stop_sending",
+            "stelc_quic_stream_state",
+            "stelc_quic_conn_stream_count",
+            "stelc_quic_conn_next_event",
+            "stelc_quic_dgram_send",
+            "stelc_quic_dgram_recv",
+            "stelc_quic_write_version_neg",
+            "stelc_quic_tune_udp_fd",
+            "stelc_quic_udp_send_batch",
+            "stelc_quic_udp_recv_batch",
+            "stelc_quic_conn_recv_udp_batch",
+        ]
+        macos: Link {
+            c_sources: ["quic_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        linux: Link {
+            c_sources: ["quic_shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/include"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto"]
+            ld_flags: ["-L/usr/local/lib"]
+        }
+    }
+}

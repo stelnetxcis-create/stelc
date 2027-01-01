@@ -1,0 +1,24 @@
+/// Regression tests for `prof_k2_prove_targets` on operands ending in `.stelc`.
+namespace stelc.drive
+
+test "prof_k2_prove_targets resolves unmatched .stelc operands as symbols" {
+    let obs = Map.new<str, stelc_core.ContentDigest>()
+    let digest = stelc.query.as_digest(stelc.ingest.source_digest(""))
+    obs.insert("src/lib.stelc", digest)
+    obs.insert("present.stelc", digest)
+    let prog = stelc.drive_core.PkgProgram { root: .None, files: [], pkgs: [] }
+    let sym = V2Decl { path: "src/lib.stelc", ..qv2_held("app", "stelc") }
+    let in_file = V2Decl { path: "present.stelc", ..qv2_held("other", "from_file") }
+    let shadowed = V2Decl { path: "src/lib.stelc", ..qv2_held("present", "stelc") }
+    let decls: Vec<V2Decl> = [sym.clone(), in_file.clone(), shadowed]
+    assert prof_k2_prove_targets(".", obs, prog, decls.view_of(), ["app.stelc"])
+        == .Ok([sym.name.clone()])
+    assert prof_k2_prove_targets(".", obs, prog, decls.view_of(), ["r#app.stelc"])
+        == .Ok([sym.name])
+    assert prof_k2_prove_targets(".", obs, prog, decls.view_of(), ["present.stelc"])
+        == .Ok([in_file.name])
+    assert prof_k2_prove_targets(".", obs, prog, decls.view_of(), ["missing.stelc"])
+        == .Err("missing.stelc")
+    assert prof_k2_prove_targets(".", obs, prog, decls.view_of(), ["src/missing.stelc"])
+        == .Err("src/missing.stelc")
+}

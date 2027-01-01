@@ -1,0 +1,221 @@
+namespace stelc.check;
+
+/// The finished graph: each defer copied to the exits that run it, value joins lowered to slots,
+/// code nothing reaches dropped (and a settle-later gap whose fill stayed one straight run folded
+/// back), the closures nothing makes dropped, every body sharing this graph's tables, siblings of
+/// projections interned and trap bits read from the settled types. Then judged: validate and
+/// planned_graph (a detached body's Nonlocal exits are checked where its parent names their stubs).
+pub fn CfgBuilder.finish(move b: CfgBuilder, env: stelc.Sigs) -> stelc.cfg.Cfg fails { stelc.Unsupported } { b.finish_marked(env)?.0 }
+
+/// The finished graph, with the ops `mark_since` marked as they are numbered in it.
+pub fn CfgBuilder.finish_marked(move b: CfgBuilder, env: stelc.Sigs) -> (stelc.cfg.Cfg, Vec<stelc.cfg.OpId>) fails { stelc.Unsupported } {
+    b.expand_defers(env)?
+    b.lower_joins()?
+    b.sync_local_places()?
+    let folds: Vec<stelc.cfg.BlockId> = if b.gaps.len() == 0 { [] } else { Vec.with_capacity(b.gaps.len() * 2) }
+    for g in b.gaps { folds.push(g.0); folds.push(g.1) }
+    let table = b.g.closures
+    b.g.closures = stelc.Column.new<stelc.ClosureId, stelc.cfg.CfgClosure>()
+    let moved = stelc.cfg.compact(mut b.g, mut b.blocks, mut b.uses, Set.new<stelc.cfg.OpId>(), folds, mut table)?
+    b.op_index_valid = false
+    let marked: Vec<stelc.cfg.OpId> = if b.marked.len() == 0 { [] } else { Vec.with_capacity(b.marked.len()) }
+    for id in b.marked { if moved[stelc.Ordinal.index(id)] is Option.Some(value) { marked.push(value) } }
+    b.g.closures = table
+    for block in b.blocks { if block.term is stelc.cfg.Term.Open { fail emit_malformed() } }
+    if b.unrouted != 0 { fail emit_malformed() }
+    let blocks = std.mem.take(mut b.blocks)
+    let uses = std.mem.take(mut b.uses)
+    stelc.cfg.seal(mut b.g, move blocks, move uses)
+    b.g.prune_closures()?
+    if b.g.places.rows.any(|p| p.root is stelc.cfg.Root.Local && p.steps.len() != 0) {
+        b.ix = stelc.cfg.PlaceIndex.of(b.g)
+        b.g.intern_siblings(mut b.ix, env)
+    }
+    b.g.settle_traps()
+    if b.g.header.overflow is std.meta.OverflowMode.Wrap {
+        for id in marked { b.g.settle_op_trap(id, std.meta.OverflowMode.Trap) }
+    }
+    let nonlocal = b.g.blocks.rows.any(|block| block.term is stelc.cfg.Term.Nonlocal)
+    if nonlocal && !b.nested { fail emit_malformed() }
+    if nonlocal {
+        let saved = emit_mask_nonlocals(mut b.g)
+        b.g.validate_shape()?
+        if !stelc.cfg.planned_graph(b.g) { fail emit_malformed() }
+        emit_restore_nonlocals(mut b.g, saved)
+    } else {
+        b.g.validate_shape()?
+        if !stelc.cfg.planned_graph(b.g) { fail emit_malformed() }
+    }
+    (b.g, marked)
+}
+/// Temporarily masks each `Term.Nonlocal` in `g` as `Unreachable` in place so `validate_shape` and
+/// `planned_graph` judge a detached body before its parent supplies the stubs, returning the masked
+/// terminators for `emit_restore_nonlocals`.
+priv fn emit_mask_nonlocals(mut g: stelc.cfg.Cfg) -> Vec<(u64, stelc.cfg.NonlocalKind, Option<stelc.cfg.TempId>)> {
+    let saved: Vec<(u64, stelc.cfg.NonlocalKind, Option<stelc.cfg.TempId>)> = []
+    let rows = stelc.Column.take_rows(mut g.blocks)
+    for i in 0..rows.len() {
+        if rows[i].term is stelc.cfg.Term.Nonlocal { kind, value } {
+            saved.push((i, kind, value))
+            rows[i].term = stelc.cfg.Term.Unreachable
+        }
+    }
+    g.blocks = stelc.Column.from_rows(move rows)
+    saved
+}
+priv fn emit_restore_nonlocals(mut g: stelc.cfg.Cfg, saved: Vec<(u64, stelc.cfg.NonlocalKind, Option<stelc.cfg.TempId>)>) {
+    let rows = stelc.Column.take_rows(mut g.blocks)
+    for (i, kind, value) in saved {
+        rows[i].term = stelc.cfg.Term.Nonlocal { kind, value }
+    }
+    g.blocks = stelc.Column.from_rows(move rows)
+}
+/// Local `local` holds a loop's source, read again each turn.
+pub fn CfgBuilder.mark_loop_source(mut b: CfgBuilder, local: stelc.LocalId) fails { stelc.Unsupported } {
+    if stelc.Ordinal.index(local) >= b.g.locals.rows.len() { fail emit_malformed() }
+    let row = b.g.locals.rows[stelc.Ordinal.index(local)]
+    row.role = stelc.LocalRole.LoopSource
+    b.epoch += 1
+    stelc.put(mut b.g.locals, local, move row) ?? fail emit_malformed()
+}
+/// Every local's root place takes its local's type, so a local retyped after it was interned
+/// (start and add_local intern before the checker zonks) never leaves a stale place type.
+pub fn CfgBuilder.sync_local_places(mut b: CfgBuilder) fails { stelc.Unsupported } {
+    b.epoch += 1
+    stelc.cfg.cfg_sync_local_places(mut b.g)
+}
+
+
+/// Fill `row` from `args` in block `at`, ahead of its closing restore (Cfg.restore_at), so no value
+/// is read out of a restored arena.
+pub fn CfgBuilder.fill_join(mut b: CfgBuilder, at: stelc.cfg.BlockId, row: Vec<stelc.cfg.PlaceId>, args: Vec<stelc.cfg.TempId>) fails { stelc.Unsupported } {
+    let span = b.blocks[stelc.Ordinal.index(at)].term_span
+    for k in 0..row.len() { let _ = b.op_before_restore(at, span, stelc.cfg.Op.Fill { dst: row[k], src: args[k] })? }
+}
+
+pub fn CfgBuilder.op_before_restore(mut b: CfgBuilder, bb: stelc.cfg.BlockId, span: Option<u32>, move op: stelc.cfg.Op) -> stelc.cfg.OpId fails { stelc.Unsupported } {
+    let bi = stelc.Ordinal.index(bb)
+    if bi >= b.blocks.len() { fail emit_malformed() }
+    b.epoch += 1
+    emit_note_read(mut b, op)
+    let id = b.g.op_before_restore(mut b.blocks, bb, span, move op)
+    emit_note_op_block(mut b, bi, stelc.Ordinal.index(id))
+    id
+}
+
+/// Splits every out-edge of branching block `bi` that needs it into a trampoline: an edge with
+/// args, and, when `bi` closes with a restore, every edge, the restore moving into each so the
+/// edge's Fills read their args before it (left in `bi` it ran ahead of them). The first
+/// trampoline takes the restore's own ops; the others take copies.
+pub fn CfgBuilder.split_edges(mut b: CfgBuilder, bi: u64, edges: Vec<stelc.cfg.EdgeArgs>, slots: Vec<Vec<stelc.cfg.PlaceId>>) fails { stelc.Unsupported } {
+    let targets = stelc.cfg.term_targets(b.blocks[bi].term)
+    let n_ops = b.blocks[bi].ops.len()
+    let keep = b.g.restore_at(b.blocks[bi].ops)
+    let restore: Vec<stelc.cfg.OpId> = if keep < n_ops {
+        let r: Vec<stelc.cfg.OpId> = [b.blocks[bi].ops[i] for i in keep..n_ops]
+        b.blocks[bi].ops.truncate(keep)
+        b.op_index_valid = false
+        r
+    } else { [] }
+    b.epoch += 1
+    let span = b.blocks[bi].term_span
+    let moved = false
+    let by_target: Vec<Vec<u64>> = if targets.len() == 0 || edges.len() == 0 { [] } else { Vec.filled(targets.len(), Vec.new<u64>()) }
+    for j in 0..edges.len() {
+        let e = edges[j].edge.to_u64()
+        if e < by_target.len() { by_target[e].push(j) }
+    }
+    for ei in 0..targets.len() {
+        let mine: Vec<u64> = if ei < by_target.len() { std.mem.replace<Vec<u64>>(mut by_target[ei], []) } else { [] }
+        if mine.len() == 0 && restore.len() == 0 { continue }
+        let at = b.new_block()
+        let ti = stelc.Ordinal.index(at)
+        b.blocks[ti].term = stelc.cfg.Term.Goto { to: targets[ei] }
+        b.blocks[ti].term_span = span
+        let next_term = stelc.cfg.term_retarget(b.blocks[bi].term, ei, at) ?? fail emit_malformed()
+        b.blocks[bi].term = next_term
+        let to = stelc.Ordinal.index(targets[ei])
+        for j in mine {
+            if slots[to].len() != edges[j].args.len() { fail emit_malformed() }
+            for k in 0..slots[to].len() { b.op_at(at, span, stelc.cfg.Op.Fill { dst: slots[to][k], src: edges[j].args[k] })? }
+        }
+        for i in 0..restore.len() {
+            let rop: stelc.cfg.OpId = restore[i]
+            if moved { let _ = b.op_at(at, b.g.op_span(rop), b.g.op(rop))? } else { b.blocks[ti].ops.push(rop); b.op_index_valid = false }
+        }
+        moved = true
+    }
+}
+
+/// Lowers value joins to slots, the one join form below the builder: each block param gets a
+/// Temp-rooted join slot, every edge into the block Fills it, and the block's entry Reads (moves)
+/// the param out. An edge out of a block that branches more than one way gets a trampoline block
+/// of its own (a critical edge, split_edges), so its Fills run on that edge alone. A value leaves
+/// before the block's closing region Leaves restore their arenas, so its Fills go ahead of the
+/// first of them, so no join reads a value out of a restored arena.
+pub fn CfgBuilder.lower_joins(mut b: CfgBuilder) fails { stelc.Unsupported } {
+    let count = b.blocks.len()
+    let slots: Vec<Vec<stelc.cfg.PlaceId>> = Vec.with_capacity(count)
+    for bi in 0..count {
+        let np = b.blocks[bi].params.len()
+        let row: Vec<stelc.cfg.PlaceId> = if np == 0 { [] } else { Vec.with_capacity(np) }
+        for k in 0..np {
+            let ty = b.g.temp_ty(b.blocks[bi].params[k].temp)
+            let slot = b.temp(ty)
+            row.push(b.root(stelc.cfg.Root.Temp { temp: slot }, ty))
+        }
+        slots.push(row)
+    }
+    for bi in 0..count {
+        if b.blocks[bi].edge_args.len() == 0 { continue }
+        let edges = std.mem.take(mut b.blocks[bi].edge_args)
+        let targets = stelc.cfg.term_targets(b.blocks[bi].term)
+        for e in edges { if e.edge.to_u64() >= targets.len() { fail emit_malformed() } }
+        if targets.len() > 1 { b.split_edges(bi, edges, slots)? } else {
+            let ti = stelc.Ordinal.index(targets[0])
+            for e in edges {
+                if slots[ti].len() != e.args.len() { fail emit_malformed() }
+                b.fill_join(stelc.Ordinal.of(bi), slots[ti], e.args)?
+            }
+        }
+    }
+    for bi in 0..count {
+        if b.blocks[bi].params.len() == 0 { continue }
+        let params = std.mem.take(mut b.blocks[bi].params)
+        let body = std.mem.take(mut b.blocks[bi].ops)
+        b.op_index_valid = false
+        b.at = Option.Some(stelc.Ordinal.of(bi))
+        for k in 0..params.len() {
+            let site = b.next_use(slots[bi][k], stelc.cfg.Use.Move)
+            let span = if body.len() != 0 { b.g.op_span(body[0]) } else { b.blocks[bi].term_span }
+            let op = b.op_at(stelc.Ordinal.of(bi), span, stelc.cfg.Op.Read { dst: params[k].temp, site })?
+            b.uses[stelc.Ordinal.index(site)].op = op
+        }
+        b.at = Option<stelc.cfg.BlockId>.None
+        b.blocks[bi].ops.append_copy(body)
+    }
+}
+
+/// A whole root as a place of type `ty`, interned once per graph with its path.
+pub fn CfgBuilder.root(mut b: CfgBuilder, root: stelc.cfg.Root, ty: stelc.TyId) -> stelc.cfg.PlaceId {
+    let before = b.g.places.rows.len()
+    let place = b.ix.root(mut b.g, root, ty)
+    if b.g.places.rows.len() != before { b.epoch += 1 }
+    place
+}
+
+/// Place `up` extended by `step`, of type `ty`, interned once per graph with its path.
+pub fn CfgBuilder.step(mut b: CfgBuilder, up: stelc.cfg.PlaceId, step: stelc.cfg.Step, ty: stelc.TyId) -> stelc.cfg.PlaceId {
+    let before = b.g.places.rows.len()
+    let place = b.ix.step(mut b.g, up, step, ty)
+    if b.g.places.rows.len() != before { b.epoch += 1 }
+    place
+}
+
+pub fn CfgBuilder.call(mut b: CfgBuilder, ty: stelc.TyId, move callee: stelc.Callee, move args: Vec<stelc.cfg.Arg>, move conventions: Vec<stelc.Binder>, move type_args: Vec<stelc.TyId>, move evidence: Vec<stelc.EvidenceId>) -> stelc.cfg.TempId fails { stelc.Unsupported } {
+    if args.len() != conventions.len() { fail emit_malformed() }
+    let sites = [site for arg in args if arg is stelc.cfg.Arg.Site { site }]
+    let dst = b.temp(ty)
+    let _ = b.activate(stelc.cfg.Op.Call { dst, callee, args, conventions, type_args, evidence }, sites)?
+    dst
+}

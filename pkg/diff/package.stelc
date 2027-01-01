@@ -1,0 +1,7 @@
+Package {
+    name: "diff"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify" }]
+    ffi: Ffi { symbols: ["stelc_diff_*", "stelc_differ_*", "stelc_edit_*"] }
+}

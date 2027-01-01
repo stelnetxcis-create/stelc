@@ -1,0 +1,82 @@
+namespace stelc.drive;
+
+test "s2 cutover: real function-derived Tokens word scan reads exact bounded spellings" {
+    let bytes: Vec<u8> = [120u8, 102u8, 110u8, 121u8]
+    {
+        let token = stelc.token_word_kind(bytes.view_of(), 1, 2)
+        assert token is stelc.Tok.Keyword { k: stelc.Keyword.Fn }
+        assert stelc.token_word_kind(bytes.view_of(), 0, 4) is stelc.Tok.Word
+        assert stelc.token_word_kind(bytes.view_of(), 1, 3) is stelc.Tok.Word
+        assert stelc.token_word_kind(bytes.view_of(), 1, 1) is stelc.Tok.Word
+    }
+    assert stelc.Tokens.spelling(stelc.Keyword.Fn) == "fn"
+}
+
+test "s2 cutover: real function-derived Canon split and build roundtrip a boolean payload" {
+    let parts: stelc.codec.Parts = stelc.codec.Canon_for_attr_value_split(std.meta.AttrValue.Bool { value: true })
+    assert parts.tag == 0
+    assert parts.values.len() == 1
+    assert parts.values[0] is stelc.codec.Value.Bool { x: true }
+    let rebuilt = stelc.codec.Canon_for_attr_value_build(parts.tag, parts.values)?
+    assert rebuilt is std.meta.AttrValue.Bool { value: true }
+    let other: stelc.codec.Parts = stelc.codec.Canon_for_attr_value_split(std.meta.AttrValue.Bool { value: false })
+    let rebuilt_other = stelc.codec.Canon_for_attr_value_build(other.tag, other.values)?
+    assert rebuilt_other is std.meta.AttrValue.Bool { value: false }
+}
+
+test "s2 cutover: a lower refusal with no position names the body's own expression" {
+    let zero = stelc.zero_hash()
+    // One literal written at expression 9: the graph's last op with a source span.
+    let g = stelc.cfg.Cfg {
+        header: stelc.cfg.FnHeader { hash: zero, ret: stelc.Ordinal.of(0), overflow: std.meta.OverflowMode.Default },
+        types: stelc.Types { nodes: [stelc.TyNode.Int { signed: false, bits: 8 }] },
+        entry: stelc.Ordinal.of(0),
+    }
+    let dst: stelc.cfg.TempId = stelc.push_id(mut g.temps, stelc.Ordinal.of<stelc.TyId>(0))
+    let _: stelc.cfg.OpId = stelc.push_id(mut g.ops, stelc.cfg.Op.Pure { dst, scalar: stelc.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false })
+    stelc.Column.append(mut g.spans, Option<u32>.Some(9u32))
+    assert stelc.query.body_root_site(g) is stelc.Site.Expr { id } && id == 9u32
+    assert stelc.query.body_or_site(g, stelc.Site.Whole) is stelc.Site.Expr { id } && id == 9u32
+    assert stelc.query.body_or_site(g, stelc.Site.Text { lo: 2u32, hi: 3u32 }) is stelc.Site.Text { lo: 2u32, hi: 3u32 }
+    // A planning refusal with no position is named by the root expression the driver took while
+    // the graph was at hand; one with a position keeps it.
+    let fault = stelc.query.body_lower_gap(stelc.query.body_root_site(g), stelc.Unsupported { feature: stelc.Feature.Other, site: stelc.Site.Whole })
+    assert fault is stelc.query.ConductFault.Unsupported { gap, .. } && gap.site is stelc.Site.Expr { id } && id == 9u32
+    let kept = stelc.query.body_lower_gap(stelc.query.body_root_site(g), stelc.Unsupported { feature: stelc.Feature.Other, site: stelc.Site.Expr { id: 4u32 } })
+    assert kept is stelc.query.ConductFault.Unsupported { gap, .. } && gap.site is stelc.Site.Expr { id } && id == 4u32
+}
+
+/// Every stratum the conductor can name maps to the driver stage the old tag bytes meant, and
+/// survives the `bind.Pack` round trip a sealed `Outcome` takes.
+test "s2 cutover: conductor fault stages map to driver stages and survive packing" {
+    assert stelc.query.inst_fault_stage(stelc.query.FaultStage.Sig) is stelc.drive_core.Stage.Sig
+    assert stelc.query.inst_fault_stage(stelc.query.FaultStage.Check) is stelc.drive_core.Stage.Check
+    assert stelc.query.inst_fault_stage(stelc.query.FaultStage.Access) is stelc.drive_core.Stage.Access
+    assert stelc.query.inst_fault_stage(stelc.query.FaultStage.Lower) is stelc.drive_core.Stage.Access
+    assert stelc.query.inst_fault_stage(stelc.query.FaultStage.Inst) is stelc.drive_core.Stage.Access
+    assert stelc.query.inst_fault_gap_stage(stelc.query.FaultStage.Sig) is stelc.drive_core.Stage.Sig
+    assert stelc.query.inst_fault_gap_stage(stelc.query.FaultStage.Check) is stelc.drive_core.Stage.Check
+    assert stelc.query.inst_fault_gap_stage(stelc.query.FaultStage.Access) is stelc.drive_core.Stage.Access
+    assert stelc.query.inst_fault_gap_stage(stelc.query.FaultStage.Lower) is stelc.drive_core.Stage.Lower
+    assert stelc.query.inst_fault_gap_stage(stelc.query.FaultStage.Inst) is stelc.drive_core.Stage.Solve
+    assert stelc.query.inst_fault_malformed_stage(stelc.query.FaultStage.Sig) is stelc.drive_core.Stage.Sig
+    assert stelc.query.inst_fault_malformed_stage(stelc.query.FaultStage.Check) is stelc.drive_core.Stage.Lower
+    assert stelc.query.inst_fault_malformed_stage(stelc.query.FaultStage.Access) is stelc.drive_core.Stage.Lower
+    assert stelc.query.inst_fault_malformed_stage(stelc.query.FaultStage.Lower) is stelc.drive_core.Stage.Lower
+    assert stelc.query.inst_fault_malformed_stage(stelc.query.FaultStage.Inst) is stelc.drive_core.Stage.Lower
+    let sig_raw = stelc.codec.pack(stelc.query.ConductFault.Malformed { stage: stelc.query.FaultStage.Sig, at: 7 })
+    let sig_back: stelc.query.ConductFault = stelc.codec.unpack_bytes<stelc.query.ConductFault>(sig_raw.view_of())?
+    let sig_fault = stelc.query.inst_conduct_fault("stage", sig_back)
+    assert sig_fault.stage is stelc.drive_core.Stage.Sig
+    let check_raw = stelc.codec.pack(stelc.query.ConductFault.Malformed { stage: stelc.query.FaultStage.Check, at: 7 })
+    let check_back: stelc.query.ConductFault = stelc.codec.unpack_bytes<stelc.query.ConductFault>(check_raw.view_of())?
+    assert stelc.query.inst_conduct_fault("stage", check_back).stage is stelc.drive_core.Stage.Lower
+    let inst_raw = stelc.codec.pack(stelc.query.ConductFault.Unsupported { stage: stelc.query.FaultStage.Inst, gap: stelc.Unsupported { feature: stelc.Feature.Other, site: stelc.Site.Whole } })
+    let inst_back: stelc.query.ConductFault = stelc.codec.unpack_bytes<stelc.query.ConductFault>(inst_raw.view_of())?
+    assert stelc.query.inst_conduct_fault("stage", inst_back).stage is stelc.drive_core.Stage.Solve
+    let miss_raw = stelc.codec.pack(stelc.query.ConductFault.Missing { stage: stelc.query.FaultStage.Access, what: "sig absent" })
+    let miss_back: stelc.query.ConductFault = stelc.codec.unpack_bytes<stelc.query.ConductFault>(miss_raw.view_of())?
+    let miss_fault = stelc.query.inst_conduct_fault("stage", miss_back)
+    assert miss_fault.stage is stelc.drive_core.Stage.Load
+    assert miss_fault.item == "stage"
+}

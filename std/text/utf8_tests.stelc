@@ -1,0 +1,704 @@
+/// The bytes a decoder walks are unvalidated in a `str` built from raw memory, so the rule that
+/// keeps `std.text.Char`'s scalar invariant lives in one place: `scalar_char` answers the scalar
+/// a lead byte's bits spell, or U+FFFD when those bytes spell none.
+namespace std.text_utf8_tests;
+
+test "scalar_char answers U+FFFD for a UTF-16 surrogate" {
+    assert std.text.scalar_char(3, 3, 55296, true) == std.text.Char(65533)
+    assert std.text.scalar_char(3, 3, 57343, true) == std.text.Char(65533)
+}
+
+test "scalar_char answers U+FFFD for an overlong two, three and four byte sequence" {
+    assert std.text.scalar_char(2, 2, 47, true) == std.text.Char(65533)
+    assert std.text.scalar_char(3, 3, 47, true) == std.text.Char(65533)
+    assert std.text.scalar_char(4, 4, 47, true) == std.text.Char(65533)
+}
+
+test "scalar_char answers U+FFFD for a bad continuation and a code point past U+10FFFF" {
+    assert std.text.scalar_char(3, 3, 8364, false) == std.text.Char(65533)
+    assert std.text.scalar_char(4, 4, 2097151, true) == std.text.Char(65533)
+}
+
+test "scalar_char answers a whole scalar and U+FFFD for a truncated one" {
+    assert std.text.scalar_char(2, 2, 233, true) == std.text.Char(233)
+    assert std.text.scalar_char(3, 3, 8364, true) == std.text.Char(8364)
+    assert std.text.scalar_char(4, 4, 128512, true) == std.text.Char(128512)
+    assert std.text.scalar_char(3, 2, 130, true) == std.text.Char(65533)
+    assert std.text.scalar_char(2, 1, 2, true) == std.text.Char(65533)
+    assert std.text.scalar_char(3, 2, 32, true) == std.text.Char(65533)
+    assert std.text.scalar_char(4, 1, 0, true) == std.text.Char(65533)
+    assert std.text.scalar_char(4, 3, 1024, true) == std.text.Char(65533)
+    assert std.text.scalar_char(1, 0, 0, true) == std.text.Char(65533)
+    assert std.text.scalar_char(2, 3, 233, true) == std.text.Char(65533)
+    // Exact scalar, overlong, surrogate, and upper-bound edges.
+    assert std.text.scalar_char(1, 1, 0, true) == std.text.Char(0)
+    assert std.text.scalar_char(1, 1, 127, true) == std.text.Char(127)
+    assert std.text.scalar_char(2, 2, 127, true) == std.text.Char(65533)
+    assert std.text.scalar_char(2, 2, 128, true) == std.text.Char(128)
+    assert std.text.scalar_char(3, 3, 2047, true) == std.text.Char(65533)
+    assert std.text.scalar_char(3, 3, 2048, true) == std.text.Char(2048)
+    assert std.text.scalar_char(3, 3, 55295, true) == std.text.Char(55295)
+    assert std.text.scalar_char(3, 3, 57344, true) == std.text.Char(57344)
+    assert std.text.scalar_char(4, 4, 65535, true) == std.text.Char(65533)
+    assert std.text.scalar_char(4, 4, 65536, true) == std.text.Char(65536)
+    assert std.text.scalar_char(4, 4, 1114111, true) == std.text.Char(1114111)
+    assert std.text.scalar_char(4, 4, 1114112, true) == std.text.Char(65533)
+}
+
+/// The decoder still answers a whole scalar as itself, so the rule above trims only what is no
+/// scalar.
+test "decode_char answers a whole two, three and four byte scalar" {
+    assert std.text.decode_char("é", 0).c == std.text.Char(233)
+    assert std.text.decode_char("€", 0).c == std.text.Char(8364) && std.text.decode_char("€", 0).len == 3
+    assert std.text.decode_char("😀", 0).c == std.text.Char(128512) && std.text.decode_char("😀", 0).len == 4
+}
+priv fn raw_utf8(bytes: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
+
+test "decode_char rejects invalid RFC 3629 lead bytes 0xC0..0xC1 and 0xF5..0xFF" {
+    // Runs on the native lane: str_from_utf8_unchecked intentionally constructs raw non-UTF-8 bytes
+    // which the BIR VM rejects at construction time (same idiom as std/unicode_tests.stelc).
+    let _ = std.text.with_capacity(0u64)
+    // Previously b0 & 7 aliased 0xF8..0xFC onto 0xF0..0xF4, decoding U+10000..U+100000.
+    for lead in [0xf8u8, 0xf9u8, 0xfau8, 0xfbu8, 0xfcu8, 0xfdu8, 0xfeu8, 0xffu8] {
+        let d = std.text.decode_char(raw_from_vec([lead, 0x90u8, 0x80u8, 0x80u8]), 0u64)
+        std.test.assert_msg(d.c == std.text.Char(65533) && d.len == 4u64, "lead=${lead}")
+    }
+    let df = std.text.decode_char(raw_from_vec([0xffu8, 0x80u8]), 0u64)
+    assert df.c == std.text.Char(65533) && df.len == 2u64
+    assert std.text.decode_char(raw_from_vec([0xc0u8, 0x80u8]), 0u64).c == std.text.Char(65533)
+    assert std.text.decode_char(raw_from_vec([0xc1u8]), 0u64).c == std.text.Char(65533)
+    assert std.text.decode_char(raw_from_vec([0xf5u8, 0x80u8]), 0u64).c == std.text.Char(65533)
+    assert std.text.scalar_char(1u64, 1u64, 65u32, true) == std.text.Char(65)
+    assert std.text.scalar_char(0u64, 0u64, 65u32, true) == std.text.Char(65533)
+    assert std.text.scalar_char(5u64, 5u64, 100000u32, true) == std.text.Char(65533)
+}
+
+priv fn raw_from_vec(bs: Vec<u8>) -> str {
+    raw_utf8(bs.view_of())
+}
+
+priv fn collect_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+test "decode_char stops at non-continuation bytes without desyncing Chars or lower/upper" {
+    // Runs on the native lane: str_from_utf8_unchecked intentionally constructs raw non-UTF-8 bytes
+    // which the BIR VM rejects at construction time (same idiom as std/unicode_tests.stelc).
+    let _ = std.text.with_capacity(0u64)
+    // Truncated 3-byte euro followed immediately by valid 2-byte 'é' (0xC3 0xA9).
+    let euro_e: str = raw_from_vec([0xe2u8, 0x82u8, 0xc3u8, 0xa9u8])
+    let d0: std.text.Decoded = std.text.decode_char(euro_e, 0u64)
+    assert d0.c == std.text.Char(65533) && d0.len == 2u64
+    let d1: std.text.Decoded = std.text.decode_char(euro_e, 2u64)
+    assert d1.c == std.text.Char(233) && d1.len == 2u64
+    assert collect_chars(euro_e) == [65533u32, 233u32]
+    assert euro_e.upper() == "\u{fffd}É"
+    assert euro_e.lower() == "\u{fffd}é"
+
+    // Truncated leads followed by ASCII bytes must not swallow the trailing ASCII.
+    assert collect_chars(raw_from_vec([0xe2u8, 0x41u8, 0x42u8])) == [65533u32, 65u32, 66u32]
+    assert collect_chars(raw_from_vec([0xc2u8, 0xc3u8, 0xa9u8])) == [65533u32, 233u32]
+    assert collect_chars(raw_from_vec([0xf0u8, 0x9fu8, 0x98u8, 0x41u8])) == [65533u32, 65u32]
+    let df = std.text.decode_char(raw_from_vec([0xffu8, 0x41u8]), 0u64)
+    assert df.c == std.text.Char(65533) && df.len == 1u64
+}
+
+test "decode_char rejects truncated impossible second bytes (overlong, surrogate, >U+10FFFF)" {
+    // Runs on the native lane: str_from_utf8_unchecked intentionally constructs raw non-UTF-8 bytes
+    // which the BIR VM rejects at construction time (same idiom as std/unicode_tests.stelc).
+    let _ = std.text.with_capacity(0u64)
+    let bad: Vec<Vec<u8>> = [
+        [0xe0u8, 0x80u8],
+        [0xe0u8, 0x9fu8],
+        [0xedu8, 0xa0u8],
+        [0xedu8, 0xbfu8],
+        [0xf0u8, 0x80u8],
+        [0xf0u8, 0x8fu8],
+        [0xf0u8, 0x80u8, 0x80u8],
+        [0xf4u8, 0x90u8],
+        [0xf4u8, 0xbfu8],
+        [0xf4u8, 0x90u8, 0x80u8],
+        [0xe0u8, 0x80u8, 0xafu8],
+        [0xedu8, 0xa0u8, 0x80u8],
+        [0xedu8, 0xbfu8, 0xbfu8],
+        [0xf0u8, 0x80u8, 0x80u8, 0xafu8],
+        [0xf4u8, 0x90u8, 0x80u8, 0x80u8],
+    ]
+    for seq in bad {
+        let s: str = raw_from_vec(seq)
+        let d: std.text.Decoded = std.text.decode_char(s, 0u64)
+        assert d.c == std.text.Char(65533) && d.len == s.len
+    }
+    // Valid boundary scalars across every width remain exact.
+    assert std.text.decode_char(raw_from_vec([0xc2u8, 0x80u8]), 0u64).c == std.text.Char(0x80)
+    assert std.text.decode_char(raw_from_vec([0xdfu8, 0xbfu8]), 0u64).c == std.text.Char(0x7ff)
+    assert std.text.decode_char(raw_from_vec([0xe0u8, 0xa0u8, 0x80u8]), 0u64).c == std.text.Char(0x800)
+    assert std.text.decode_char(raw_from_vec([0xedu8, 0x9fu8, 0xbfu8]), 0u64).c == std.text.Char(0xd7ff)
+    assert std.text.decode_char(raw_from_vec([0xeeu8, 0x80u8, 0x80u8]), 0u64).c == std.text.Char(0xe000)
+    assert std.text.decode_char(raw_from_vec([0xefu8, 0xbfu8, 0xbfu8]), 0u64).c == std.text.Char(0xffff)
+    assert std.text.decode_char(raw_from_vec([0xf0u8, 0x90u8, 0x80u8, 0x80u8]), 0u64).c == std.text.Char(0x10000)
+    assert std.text.decode_char(raw_from_vec([0xf4u8, 0x8fu8, 0xbfu8, 0xbfu8]), 0u64).c == std.text.Char(0x10ffff)
+}
+
+test "decode_char returns U+FFFD and exact prefix length for EOF-truncated sequences" {
+    // Runs on the native lane: str_from_utf8_unchecked intentionally constructs raw non-UTF-8 bytes
+    // which the BIR VM rejects at construction time (same idiom as std/unicode_tests.stelc).
+    let _ = std.text.with_capacity(0u64)
+    let trunc: Vec<Vec<u8>> = [
+        [0xc2u8],
+        [0xe0u8, 0xa0u8],
+        [0xe2u8, 0x82u8],
+        [0xf0u8],
+        [0xf0u8, 0x90u8, 0x80u8],
+    ]
+    for seq in trunc {
+        let s: str = raw_from_vec(seq)
+        let d: std.text.Decoded = std.text.decode_char(s, 0u64)
+        assert d.c == std.text.Char(65533) && d.len == s.len
+        assert collect_chars(s) == [65533u32]
+    }
+    let db: std.text.Decoded = std.text.decode_char_bounded("€", 0u64, 2u64)
+    assert db.c == std.text.Char(65533) && db.len == 2u64
+    let db4: std.text.Decoded = std.text.decode_char_bounded("😀", 0u64, 3u64)
+    assert db4.c == std.text.Char(65533) && db4.len == 3u64
+}
+
+test "Chars.next, lower, and upper replace stray continuation bytes without trapping" {
+    // Runs on the native lane: str_from_utf8_unchecked intentionally constructs raw non-UTF-8 bytes
+    // which the BIR VM rejects at construction time (same idiom as std/unicode_tests.stelc).
+    let _ = std.text.with_capacity(0u64)
+    let lead_cont: str = raw_from_vec([0x80u8, 0xbfu8, 0x61u8, 0x80u8])
+    assert lead_cont.upper() == "\u{fffd}\u{fffd}A\u{fffd}"
+    assert lead_cont.lower() == "\u{fffd}\u{fffd}a\u{fffd}"
+
+    // `chars` takes `view str` (matching `words_views` / `lines_views` / `split_views`), whose
+    // `str -> view str` coercion checks that byte 0 is a UTF-8 boundary, so a forged leading `0x80`
+    // traps at coercion. Stray continuation bytes inside a boundary-aligned string still decode
+    // lossily to `U+FFFD` inside `Chars.next`.
+    let after_valid: str = raw_from_vec([0xc3u8, 0xa9u8, 0x80u8, 0x42u8])
+    assert collect_chars(after_valid) == [233u32, 65533u32, 66u32]
+    let ci_offs: Vec<u64> = []
+    let ci_cps: Vec<u32> = []
+    for (i, c) in after_valid.char_indices() { let cp: u32 = c; ci_offs.push(i); ci_cps.push(cp) }
+    assert ci_offs.len() == 3u64 && ci_offs[0] == 0u64 && ci_offs[1] == 2u64 && ci_offs[2] == 3u64
+    assert ci_cps.len() == 3u64 && ci_cps[0] == 233u32 && ci_cps[1] == 65533u32 && ci_cps[2] == 66u32
+    assert after_valid.upper() == "É\u{fffd}B"
+    assert after_valid.lower() == "é\u{fffd}b"
+    assert std.text.is_char_boundary(after_valid, 0u64)
+    assert !std.text.is_char_boundary(after_valid, 1u64)
+    assert !std.text.is_char_boundary(after_valid, 2u64)
+    assert std.text.is_char_boundary(after_valid, 3u64)
+    assert std.text.is_char_boundary(after_valid, 4u64)
+    assert std.text.floor_char_boundary(after_valid, 2u64) == 0u64
+    assert std.text.floor_char_boundary(after_valid, 99u64) == 4u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn utf8_zero_alloc_check(long_utf8: str) -> bool {
+    let lens_ok: bool = std.text.scalar_len(0x41u8) == 1u64
+        && std.text.scalar_len(0xc3u8) == 2u64
+        && std.text.scalar_len(0xe2u8) == 3u64
+        && std.text.scalar_len(0xf0u8) == 4u64
+    let scalars_ok: bool = std.text.scalar_char(1u64, 1u64, 65u32, true) == std.text.Char(65u32)
+        && std.text.scalar_char(2u64, 2u64, 233u32, true) == std.text.Char(233u32)
+        && std.text.scalar_char(3u64, 3u64, 8364u32, true) == std.text.Char(8364u32)
+        && std.text.scalar_char(4u64, 4u64, 128512u32, true) == std.text.Char(128512u32)
+        && std.text.scalar_char(3u64, 3u64, 55296u32, true) == std.text.Char(65533u32)
+        && std.text.scalar_char(2u64, 2u64, 47u32, true) == std.text.Char(65533u32)
+        && std.text.scalar_char(4u64, 4u64, 1114112u32, true) == std.text.Char(65533u32)
+        && std.text.scalar_char(3u64, 3u64, 8364u32, false) == std.text.Char(65533u32)
+        && std.text.scalar_char(3u64, 2u64, 130u32, true) == std.text.Char(65533u32)
+    let short: str = "aé€😀"
+    let d1: std.text.Decoded = std.text.decode_char(short, 0u64)
+    let d2: std.text.Decoded = std.text.decode_char(short, 1u64)
+    let d3: std.text.Decoded = std.text.decode_char(short, 3u64)
+    let d4: std.text.Decoded = std.text.decode_char(short, 6u64)
+    let db: std.text.Decoded = std.text.decode_char_bounded(short, 3u64, 5u64)
+    let short_ok: bool = std.text.char_count(short) == 4u64
+        && std.text.is_char_boundary(short, 0u64)
+        && !std.text.is_char_boundary(short, 2u64)
+        && std.text.is_char_boundary(short, 6u64)
+        && std.text.floor_char_boundary(short, 8u64) == 6u64
+        && d1.c == std.text.Char(97u32) && d1.len == 1u64
+        && d2.c == std.text.Char(233u32) && d2.len == 2u64
+        && d3.c == std.text.Char(8364u32) && d3.len == 3u64
+        && d4.c == std.text.Char(128512u32) && d4.len == 4u64
+        && db.c == std.text.Char(65533u32) && db.len == 2u64
+    // Zero-alloc chars(s) on long owned strings is covered separately below.
+    let dl: std.text.Decoded = std.text.decode_char(long_utf8, 1u64)
+    let long_ok: bool = std.text.char_count(long_utf8) == 16u64
+        && !std.text.is_char_boundary(long_utf8, 2u64)
+        && std.text.floor_char_boundary(long_utf8, 5u64) == 3u64
+        && dl.c == std.text.Char(233u32) && dl.len == 2u64
+    lens_ok && scalars_ok && short_ok && long_ok
+}
+
+priv const SAMPLE_SCALARS: [(u64, u32); 4] = [(0, 97), (1, 233), (3, 8364), (6, 128512)]
+
+priv fn matches_sample_chars(s: view str, want_count: u64) -> bool {
+    let count = 0u64
+    let ok = true
+    for c: u32 in s.chars() {
+        if c != SAMPLE_SCALARS[count % 4].1 { ok = false }
+        count += 1
+    }
+    ok && count == want_count
+}
+
+priv fn matches_sample_char_indices(s: view str, want_count: u64) -> bool {
+    let count = 0u64
+    let ok = true
+    for (i, c) in s.char_indices() {
+        let cp: u32 = c
+        let (off, want_cp) = SAMPLE_SCALARS[count % 4]
+        if i != (count / 4) * 10 + off || cp != want_cp { ok = false }
+        count += 1
+    }
+    ok && count == want_count
+}
+
+test "UTF-8 validation, decoding, and counting perform zero heap allocations" {
+    let long_utf8: str = std.text.repeat("aé€😀", 4)
+    assert long_utf8.len == 40u64
+    assert utf8_zero_alloc_check(long_utf8)
+}
+
+test "chars borrows a long heap string, view slice, and literal with zero heap allocations" {
+    let chunk: str = "aé€😀"
+    let s: str = std.text.repeat(chunk, 8)
+    assert s.len() == 80u64
+    let allocs0: u64 = std.perf.heap_allocs()
+    let bytes0: u64 = std.perf.heap_bytes()
+    let sub: view str = s[0..10]
+    let ok = matches_sample_chars(s, 32)
+        && matches_sample_chars(sub, 4)
+        && matches_sample_chars("aé€😀", 4)
+        && matches_sample_chars("", 0)
+    let allocs1: u64 = std.perf.heap_allocs()
+    let bytes1: u64 = std.perf.heap_bytes()
+    assert allocs1 == allocs0 && bytes1 == bytes0
+    assert ok
+    // `s` is borrowed rather than moved, so it remains readable afterward.
+    assert s.len() == 80u64 && s.starts_with(chunk) && s.ends_with(chunk)
+}
+
+priv const CHAR_COUNT_SWAR_CONST_OK: bool = "abcdefgh".char_count() == 8u64
+    && "aé€😀".char_count() == 4u64
+    && "aé€😀bcdef".char_count() == 9u64
+    && "ééééééé".char_count() == 7u64
+    && "€€€€€".char_count() == 5u64
+    && "hello_world_1234567890_abcdef_ghijkl".starts_with("hello_world_1234567890_abcdef_gh");
+
+test "char_count 8..=15 byte SWAR path and const-eval" {
+    assert CHAR_COUNT_SWAR_CONST_OK
+    assert "01234567".char_count() == 8u64
+    assert "012345678".char_count() == 9u64
+    assert "0123456789abcde".char_count() == 15u64
+    assert "é€a😀".char_count() == 4u64
+    assert "€€€a".char_count() == 4u64
+    assert "éééé".char_count() == 4u64
+}
+
+priv fn view_eq(opt: Option<view str>, want: str) -> bool {
+    if opt is .Some(v) { v == want } else { false }
+}
+
+priv fn sub_get_view(v: view str, from: u64, to: u64) -> Option<view str> {
+    v.get_view(from, to)
+}
+
+priv fn assert_get_view_none(s: str, ranges: [(u64, u64)]) needs { std.test.Asserts } {
+    for (from, to) in ranges {
+        std.test.assert_msg(s.get_view(from, to) is .None, "expected None for ${from}..${to}")
+    }
+}
+
+test "get_view returns borrowed slices on valid UTF-8 boundaries and None otherwise" {
+    // Empty string and endpoints.
+    assert view_eq("".get_view(0u64, 0u64), "")
+    assert_get_view_none("", [(0, 1), (1, 0), (std.u64.MAX, std.u64.MAX)])
+
+    // ASCII.
+    let ascii: str = "abcdef"
+    assert view_eq(ascii.get_view(0u64, 6u64), "abcdef")
+    assert view_eq(ascii.get_view(2u64, 5u64), "cde")
+    assert view_eq(ascii.get_view(6u64, 6u64), "")
+    assert_get_view_none(ascii, [(4, 2), (0, 7), (7, 7), (0, std.u64.MAX)])
+
+    // Multi-byte UTF-8: right single quote (U+2019, 3B at 2..5), ü (U+00FC, 2B at 16..18).
+    let sample: str = "It\u{2019}s fine in Zürich"
+    assert sample.len() == 22u64
+    assert view_eq(sample.get_view(0u64, 2u64), "It")
+    assert view_eq(sample.get_view(2u64, 5u64), "\u{2019}")
+    assert view_eq(sample.get_view(0u64, 6u64), "It\u{2019}s")
+    assert view_eq(sample.get_view(15u64, 22u64), "Zürich")
+    assert view_eq(sample.get_view(16u64, 18u64), "ü")
+    assert view_eq(sample.get_view(22u64, 22u64), "")
+    assert_get_view_none(sample, [(0, 3), (3, 6), (4, 5), (15, 17), (17, 22), (18, 16), (15, 23)])
+
+    // 1-, 2-, 3-, and 4-byte scalars (emoji U+1F600 at 6..10).
+    let mixed: str = "aé€😀"
+    assert view_eq(mixed.get_view(0u64, 1u64), "a")
+    assert view_eq(mixed.get_view(1u64, 3u64), "é")
+    assert view_eq(mixed.get_view(3u64, 6u64), "€")
+    assert view_eq(mixed.get_view(6u64, 10u64), "😀")
+    assert view_eq(mixed.get_view(10u64, 10u64), "")
+    assert_get_view_none(mixed, [(0, 2), (2, 3), (3, 4), (5, 6), (6, 7), (6, 9), (7, 10)])
+
+    // Calling through an existing view str preserves borrow and bounds.
+    let sub: view str = mixed[1..10]
+    assert view_eq(sub_get_view(sub, 0u64, 2u64), "é")
+    assert view_eq(sub_get_view(sub, 5u64, 9u64), "😀")
+    assert sub_get_view(sub, 0u64, 1u64) is .None
+    assert sub_get_view(sub, 5u64, 10u64) is .None
+    assert mixed.len() == 10u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn get_view_zero_alloc_check(long_utf8: str) -> bool {
+    let ok_lit: bool = view_eq("aé€😀".get_view(1u64, 10u64), "é€😀")
+        && ("aé€😀".get_view(1u64, 7u64) is .None)
+    let ok_long: bool = view_eq(long_utf8.get_view(10u64, 40u64), "aé€😀aé€😀aé€😀")
+        && view_eq(long_utf8.get_view(40u64, 40u64), "")
+        && (long_utf8.get_view(12u64, 40u64) is .None)
+        && (long_utf8.get_view(10u64, 39u64) is .None)
+        && (long_utf8.get_view(30u64, 10u64) is .None)
+        && (long_utf8.get_view(0u64, 41u64) is .None)
+    let sub: view str = long_utf8[10..40]
+    let ok_sub: bool = view_eq(sub.get_view(3u64, 10u64), "€😀")
+        && (sub.get_view(4u64, 10u64) is .None)
+    ok_lit && ok_long && ok_sub
+}
+
+test "char_indices yields exact byte offsets and scalars without trapping" {
+    let empty_n: u64 = 0u64
+    for _pair in "".char_indices() { empty_n += 1u64 }
+    assert empty_n == 0u64
+
+    let mixed: str = "aé€😀"
+    let offs: Vec<u64> = []
+    let cps: Vec<u32> = []
+    for (i, c) in mixed.char_indices() {
+        let cp: u32 = c
+        assert mixed.is_char_boundary(i)
+        offs.push(i)
+        cps.push(cp)
+    }
+    assert offs.len() == 4u64 && offs[0] == 0u64 && offs[1] == 1u64 && offs[2] == 3u64 && offs[3] == 6u64
+    assert cps.len() == 4u64 && cps[0] == 97u32 && cps[1] == 233u32 && cps[2] == 8364u32 && cps[3] == 128512u32
+
+    // Manual cursor iteration via next() over multi-byte punctuation and umlaut.
+    let sample: str = "It\u{2019}s Zürich"
+    let it: std.text.CharIndices = sample.char_indices()
+    let seen: Vec<(u64, u32)> = []
+    while it.next() is .Some((i, c)) {
+        let cp: u32 = c
+        seen.push((i, cp))
+    }
+    assert seen.len() == 11u64
+    assert seen[0].0 == 0u64 && seen[0].1 == 73u32
+    assert seen[2].0 == 2u64 && seen[2].1 == 0x2019u32
+    assert seen[3].0 == 5u64 && seen[3].1 == 115u32
+    assert seen[6].0 == 8u64 && seen[6].1 == 0xFCu32
+    assert seen[7].0 == 10u64 && seen[7].1 == 114u32
+    assert it.at == sample.len()
+    assert it.next() is .None
+
+    // Slicing consecutive char_indices offsets with get_view never traps and rebuilds the string.
+    let rebuilt: str = ""
+    let starts: Vec<u64> = []
+    for (i, _c) in sample.char_indices() { starts.push(i) }
+    for k in 0u64..starts.len() {
+        let lo: u64 = starts[k]
+        let hi: u64 = if k + 1u64 < starts.len() { starts[k + 1u64] } else { sample.len() }
+        let assert .Some(v) = sample.get_view(lo, hi)
+        rebuilt.push(v)
+    }
+    assert rebuilt == sample
+}
+
+test "get_view and char_indices perform zero heap allocations on long strings, views, and literals" {
+    let chunk: str = "aé€😀"
+    let s: str = std.text.repeat(chunk, 4)
+    assert s.len() == 40u64
+    assert get_view_zero_alloc_check(s)
+
+    let allocs0: u64 = std.perf.heap_allocs()
+    let bytes0: u64 = std.perf.heap_bytes()
+    let sub: view str = s[10..20]
+    let ok = matches_sample_char_indices(s, 16) && matches_sample_char_indices(sub, 4)
+    let allocs1: u64 = std.perf.heap_allocs()
+    let bytes1: u64 = std.perf.heap_bytes()
+    assert allocs1 == allocs0 && bytes1 == bytes0
+    assert ok
+    assert s.len() == 40u64 && s.starts_with(chunk) && s.ends_with(chunk)
+}
+
+priv fn count_decoded_const(reps: u64, pat: str) -> u64 {
+    let s = std.text.repeat(pat, reps)
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < s.len() {
+        let std.text.Decoded { len: step, .. } = std.text.decode_char_bounded(s, at, s.len())
+        at += step
+        n += 1
+    }
+    n
+}
+
+priv const DECODED_LONG_ASCII: u64 = count_decoded_const(9_000, "a")
+priv const DECODED_LONG_UTF8: u64 = count_decoded_const(1_500, "aé€😀")
+
+test "decode_char_bounded walks long strings in const VM without per-step slice copies" {
+    assert DECODED_LONG_ASCII == 9_000
+    assert DECODED_LONG_UTF8 == 1_500 * 4
+}
+
+test "is_term_hazard and term_hazard_at match C0, DEL, C1, separators, and BiDi controls" {
+    assert std.text.is_term_hazard(0x00u32) && std.text.is_term_hazard(0x1Bu32) && std.text.is_term_hazard(0x1Fu32)
+    assert !std.text.is_term_hazard(0x20u32) && !std.text.is_term_hazard(0x7Eu32)
+    assert std.text.is_term_hazard(0x7Fu32) && std.text.is_term_hazard(0x80u32) && std.text.is_term_hazard(0x9Fu32)
+    assert !std.text.is_term_hazard(0xA0u32) && !std.text.is_term_hazard(0x061Bu32) && std.text.is_term_hazard(0x061Cu32)
+    assert !std.text.is_term_hazard(0x200Du32) && std.text.is_term_hazard(0x200Eu32) && std.text.is_term_hazard(0x200Fu32)
+    assert !std.text.is_term_hazard(0x2010u32) && !std.text.is_term_hazard(0x2027u32)
+    for cp in 0x2028u32..0x202Fu32 { assert std.text.is_term_hazard(cp) }
+    assert !std.text.is_term_hazard(0x202Fu32) && !std.text.is_term_hazard(0x2065u32)
+    for cp in 0x2066u32..0x206Au32 { assert std.text.is_term_hazard(cp) }
+    assert !std.text.is_term_hazard(0x206Au32) && !std.text.is_term_hazard(0x1F600u32)
+
+    assert std.text.term_hazard_at(b"a\x1b\x7f", 0) is .None
+    assert std.text.term_hazard_at(b"a\x1b\x7f", 1) is .Some(d1) && d1.len == 1 && (d1.c == 0x1Bu32)
+    assert std.text.term_hazard_at(b"a\x1b\x7f", 2) is .Some(d2) && d2.len == 1 && (d2.c == 0x7Fu32)
+    assert std.text.term_hazard_at(b"a\x1b\x7f", 3) is .None
+    assert std.text.term_hazard_at(b"\xc2\x9b", 0) is .Some(c1) && c1.len == 2 && (c1.c == 0x9Bu32)
+    assert std.text.term_hazard_at(b"\xc2\xa0", 0) is .None
+    assert std.text.term_hazard_at(b"\xd8\x9c", 0) is .Some(alm) && alm.len == 2 && (alm.c == 0x061Cu32)
+    assert std.text.term_hazard_at(b"\xe2\x80\xae", 0) is .Some(rlo) && rlo.len == 3 && (rlo.c == 0x202Eu32)
+    assert std.text.term_hazard_at(b"\xe2\x81\xa6", 0) is .Some(lri) && lri.len == 3 && (lri.c == 0x2066u32)
+    assert std.text.term_hazard_at(b"\xe2\x80\x94", 0) is .None
+    assert std.text.term_hazard_at(b"\xc2", 0) is .None
+    assert std.text.term_hazard_at(b"\xe2\x80", 0) is .None
+    assert std.text.term_hazard_at(b"\xff", 0) is .None
+}
+
+test "escape_term_hazards replaces C0, DEL, C1, separators, and BiDi scalars with visible escapes" {
+    assert std.text.escape_term_hazards("") == ""
+    assert std.text.escape_term_hazards("plain/dir\\file-caf\u{e9}-\u{00a0}-\u{2014}") == "plain/dir\\file-caf\u{e9}-\u{00a0}-\u{2014}"
+    assert std.text.escape_term_hazards("a\nb\rc\td\0e\x1b[31m\x7f") == "a\\nb\\rc\\td\\0e\\x1b[31m\\x7f"
+    assert std.text.escape_term_hazards("x\u{009b}y\u{2028}\u{2029}\u{061c}\u{200e}\u{202e}\u{2066}z")
+        == "x\\u{009b}y\\u{2028}\\u{2029}\\u{061c}\\u{200e}\\u{202e}\\u{2066}z"
+}
+
+/// Capped helper for contract clauses, which cannot construct `.Some(...)` inline.
+priv fn fits_utf16_8(s: str) -> bool { s.utf16_count(.Some(9)) <= 8 }
+
+priv type ShortUtf16 = str where self.utf16_count() <= 8
+
+priv fn require_short_utf16(s: str) -> u64 requires s.utf16_count() <= 8 && fits_utf16_8(s) {
+    s.utf16_count()
+}
+
+priv fn utf16_const_check() -> bool {
+    let long = std.text.repeat("aé€😀", 60)
+    "".utf16_count() == 0
+        && "😀".utf16_count() == 2
+        && "😀".utf16_count(.Some(1)) == 1
+        && "aé€😀".utf16_count() == 5
+        && "aé€😀bcdef".utf16_count() == 10
+        && "aé€😀aé€😀".utf16_count() == 10
+        && "aé€😀aé€😀aé€😀".utf16_count(.Some(12)) == 12
+        && "aé€😀aé€😀aé€😀aé€😀".utf16_count() == 20
+        && long.utf16_count() == 300
+        && long.utf16_count(.Some(0)) == 0
+        && long.utf16_count(.Some(100)) == 100
+        && long.utf16_count(.Some(256)) == 256
+        && long.utf16_count(.Some(299)) == 299
+        && long.utf16_count(.Some(300)) == 300
+        && long.utf16_count(.Some(301)) == 300
+}
+
+priv const UTF16_COUNT_CONST_OK: bool = utf16_const_check()
+
+priv const UTF16_CAPS: [u64; 22] = [
+    0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64,
+    127, 128, 255, 256, 257, 300, 512, 4032, 8064, std.u64.MAX,
+]
+
+priv fn assert_utf16_caps(s: str, want: u64) needs { std.test.Asserts } {
+    std.test.assert_msg(s.utf16_count() == want, "len=${s.len()} want=${want}")
+    std.test.assert_msg(std.text.utf16_count(s, .None) == want, "none len=${s.len()}")
+    for cap in UTF16_CAPS {
+        let exp = if want < cap { want } else { cap }
+        let got = s.utf16_count(.Some(cap))
+        std.test.assert_msg(got == exp, "len=${s.len()} cap=${cap} got=${got} exp=${exp}")
+    }
+    if want > 0 {
+        std.test.assert_msg(s.utf16_count(.Some(want - 1)) == want - 1, "want-1 len=${s.len()}")
+    }
+    std.test.assert_msg(s.utf16_count(.Some(want)) == want, "want len=${s.len()}")
+    if want < std.u64.MAX {
+        std.test.assert_msg(s.utf16_count(.Some(want + 1)) == want, "want+1 len=${s.len()}")
+    }
+}
+
+priv fn assert_utf16_matches_encoder(s: str) needs { std.test.Asserts } {
+    assert_utf16_caps(s, std.utf16.utf8_to_utf16(s).len())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn utf16_zero_alloc_check(long: str) -> bool {
+    // Odd-offset view slices across all 5 tiers: 5 B, 12 B, 22 B, 90 B, and 600 B.
+    let v5: view str = long[1..6]
+    let v12: view str = long[1..13]
+    let v22: view str = long[1..23]
+    let v90: view str = long[1..91]
+    let v600: view str = long[1..601]
+    "".utf16_count() == 0
+        && v5.utf16_count() == 2
+        && v12.utf16_count() == 6
+        && v22.utf16_count(.Some(7)) == 7
+        && v22.utf16_count() == 11
+        && v90.utf16_count() == 45
+        && v90.utf16_count(.Some(13)) == 13
+        && v600.utf16_count() == 300
+        && v600.utf16_count(.Some(260)) == 260
+        && long.utf16_count() == 4500
+        && long.utf16_count(.Some(0)) == 0
+        && long.utf16_count(.Some(300)) == 300
+        && long.utf16_count(.None) == 4500
+}
+
+@budget(max_steps: 20_000, max_heap_allocs: 0)
+priv fn utf16_early_stop_check(huge: str) -> bool {
+    huge.utf16_count(.Some(0)) == 0
+        && huge.utf16_count(.Some(1)) == 1
+        && huge.utf16_count(.Some(100)) == 100
+        && huge.utf16_count(.Some(256)) == 256
+}
+
+test "utf16_count matches utf8_to_utf16 across scalar edges, call forms, const-eval, and laws" {
+    assert UTF16_COUNT_CONST_OK
+    let short: ShortUtf16 = ShortUtf16("aé€😀x")
+    assert require_short_utf16(short) == 6
+    assert require_short_utf16("😀😀😀😀") == 8
+
+    // Exact UTF-8 width and BMP/astral boundary scalars (U+FFFF leads 0xEF, U+10000 leads 0xF0).
+    let edges: [(str, u64); 12] = [
+        ("", 0), ("\0", 1), ("\u{007F}", 1), ("\u{0080}", 1),
+        ("\u{07FF}", 1), ("\u{0800}", 1), ("\u{D7FF}", 1), ("\u{E000}", 1),
+        ("\u{FFFF}", 1), ("\u{10000}", 2), ("\u{1F600}", 2), ("\u{10FFFF}", 2),
+    ]
+    for (s, want) in edges {
+        assert std.utf16.utf8_to_utf16(s).len() == want
+        assert_utf16_caps(s, want)
+    }
+
+    // Free, dot, function-pointer, and unaligned view-slice call forms.
+    let mixed = "aé€😀\u{FFFF}\u{10000}\u{10FFFF}"
+    let f: fn(str, Option<u64>) -> u64 = std.text.utf16_count
+    assert std.text.utf16_count(mixed) == 10
+    assert std.text.utf16_count(mixed, .Some(4)) == 4
+    assert f(mixed, .Some(6)) == 6
+    assert mixed.utf16_count(.None) == 10
+    let sub: view str = mixed[1..13]
+    assert sub.utf16_count() == 5
+    assert sub.utf16_count(.Some(3)) == 3
+}
+
+test "utf16_count matches utf8_to_utf16 across SIMD tiers, chunk boundaries, and caps" {
+    // Every exact byte length 0..=70 (scalar, SWAR 8..=15, u8x16 16..=31, u8x32 32+ and tails)
+    // plus straddling 2/3/4-byte scalars.
+    let base = std.text.repeat("aé€😀", 8)
+    for end in 0..=70 {
+        let cut = base.floor_char_boundary(end)
+        let padded = "${base[0..cut]}${std.text.repeat("x", end - cut)}"
+        assert padded.len() == end
+        assert_utf16_matches_encoder(padded)
+    }
+
+    // Place a 4-byte lead (0xF0) and 3-byte U+FFFF (0xEF) right across every tier/block boundary,
+    // including caps that split the surrogate pair (lead + 1).
+    for boundary in [7u64, 8, 15, 16, 31, 32, 63, 127, 255, 511, 8063] {
+        for glyph in ["é", "\u{FFFF}", "😀"] {
+            let s = "${std.text.repeat("a", boundary)}${glyph}z"
+            let want = std.utf16.utf8_to_utf16(s).len()
+            assert_utf16_caps(s, want)
+            assert s.utf16_count(.Some(boundary + 1)) == boundary + 1
+        }
+    }
+
+    // 128 B/iter lane-accumulator flush boundaries (63 * 128 = 8064, 64 * 128 = 8192) and
+    // worst-case valid-UTF-8 lane saturation (repeated 4-byte emoji hits 252 in f0 + f1 and c0 + c1).
+    for (pat, reps) in [
+        ("x", 127u64), ("x", 128), ("x", 129), ("x", 511), ("x", 512), ("x", 513),
+        ("x", 641), ("x", 8063), ("x", 8064), ("x", 8065), ("x", 8192), ("x", 8223),
+        ("é", 4100), ("\u{FFFF}", 2800), ("😀", 2016), ("😀", 2048), ("😀", 4100),
+        ("aé€😀", 900),
+    ] {
+        assert_utf16_matches_encoder(std.text.repeat(pat, reps))
+    }
+
+    // 4-byte lead at byte 255 inside the 128 B loop (n = 559 >= 512, iters = 2 reaches 257 units).
+    let split_batch = "${std.text.repeat("a", 255)}😀${std.text.repeat("a", 300)}"
+    assert_utf16_matches_encoder(split_batch)
+
+    // 3-byte CJK exiting the 128 B loop with rem < 256 (1 batch for 256, 4 for 700) into u8x32.
+    let cjk = std.text.repeat("中", 1000)
+    assert cjk.utf16_count(.Some(255)) == 255
+    assert cjk.utf16_count(.Some(256)) == 256
+    assert cjk.utf16_count(.Some(700)) == 700
+    assert cjk.utf16_count(.Some(1000)) == 1000
+    assert cjk.utf16_count(.Some(1001)) == 1000
+
+    // Zero heap allocations / buffer copies and early stop on a 264,000-byte string.
+    let long = std.text.repeat("aé€😀", 900)
+    assert utf16_zero_alloc_check(long)
+    let huge = std.text.repeat("中", 88_000)
+    assert utf16_early_stop_check(huge)
+}
+
+test "utf16_count counts raw bytes as char_count plus bytes >= 0xF0 without lane overflow" {
+    // Runs on the native lane: str_from_utf8_unchecked intentionally constructs raw non-UTF-8 bytes
+    // which the BIR VM rejects at construction time (same idiom as std/unicode_tests.stelc).
+    let _ = std.text.with_capacity(0)
+
+    // WTF-8 lone surrogate (3 bytes, lead 0xED < 0xF0) counts as 1 UTF-16 unit.
+    assert raw_from_vec([0xED, 0xA0, 0x80]).utf16_count() == 1
+
+    // All-continuation (0 units) and all-0xF0 / all-0xFF (2 * len units) past the 8,064 B flush.
+    for len in [1u64, 8, 9, 15, 16, 17, 31, 32, 33, 512, 8200] {
+        assert_utf16_caps(raw_from_vec(Vec.filled(len, 0x80u8)), 0)
+        assert_utf16_caps(raw_from_vec(Vec.filled(len, 0xEFu8)), len)
+        assert_utf16_caps(raw_from_vec(Vec.filled(len, 0xF0u8)), len * 2)
+        assert_utf16_caps(raw_from_vec(Vec.filled(len, 0xFFu8)), len * 2)
+    }
+
+    // Mixed raw bytes across every tier and overlapping tail shift, checked against char_count.
+    let pat: [u8; 16] = [
+        0xF0, 0x80, 0x40, 0xEF, 0xFF, 0xBF, 0xC0, 0x7F,
+        0xF4, 0x80, 0xED, 0xA0, 0x80, 0x00, 0xF5, 0x01,
+    ]
+    for len in [7u64, 9, 15, 17, 31, 33, 63, 520] {
+        let bs: Vec<u8> = Vec.with_capacity(len)
+        let four: u64 = 0
+        for k in 0..len {
+            let b = pat[k % 16]
+            if b >= 0xF0 { four += 1 }
+            bs.push(b)
+        }
+        let s = raw_from_vec(bs)
+        assert_utf16_caps(s, s.char_count() + four)
+    }
+
+    // Every single byte value 0x00..=0xFF in scalar, SWAR (head/tail), u8x16, u8x32, and 512 B.
+    for v in 0..256 {
+        let b = v.to_u8()
+        let per: u64 = if (b & 0xC0) == 0x80 { 0 } else if b >= 0xF0 { 2 } else { 1 }
+        for len in [1u64, 9, 17, 33, 512] {
+            let s = raw_from_vec(Vec.filled(len, b))
+            std.test.assert_msg(s.utf16_count() == per * len, "byte=${v} len=${len}")
+        }
+    }
+}

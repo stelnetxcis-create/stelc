@@ -1,0 +1,189 @@
+namespace stelc.cfg;
+
+priv fn cb_base(with_span: bool) -> Cfg {
+    let g = Cfg { entry: stelc.Ordinal.of(0) }
+    g.types.nodes.push(stelc.TyNode.Unit)
+    g.header.ret = stelc.Ordinal.of(0)
+    stelc.Column.append(mut g.locals, CfgLocal { ty: stelc.Ordinal.of(0), binder: stelc.Binder.Move })
+    stelc.Column.append(mut g.temps, stelc.Ordinal.of(0))
+    stelc.Column.append(mut g.paths, Path { root: Root.Local { local: stelc.Ordinal.of(0) }, steps: [], up: Option<PathId>.None })
+    stelc.Column.append(mut g.places, Place { root: Root.Local { local: stelc.Ordinal.of(0) }, steps: [], ty: stelc.Ordinal.of(0), path: stelc.Ordinal.of(0), up: Option<PlaceId>.None })
+    stelc.Column.append(mut g.ops, Op.Pure { dst: stelc.Ordinal.of(0), scalar: Scalar.Lit { bits: 0 }, args: [], traps: false })
+    if with_span { stelc.Column.append(mut g.spans, Option<u32>.None) }
+    stelc.Column.append(mut g.uses, UseSite { place: stelc.Ordinal.of(0), how: Use.Value, op: stelc.Ordinal.of(0) })
+    stelc.Column.append(mut g.blocks, Block { ops: [stelc.Ordinal.of(0)], term: Term.Return { value: stelc.Ordinal.of(0) }, loop_head: Option<u32>.None })
+    g
+}
+
+priv fn cb_is_malformed(base: Cfg, folds: Vec<BlockId>) -> bool {
+    let g = base.clone()
+    let blocks = g.blocks.rows.clone()
+    let uses = g.uses.rows.clone()
+    let table = g.closures.clone()
+    try {
+        let _ = compact(mut g, mut blocks, mut uses, Set.new<OpId>(), folds, mut table)?
+        false
+    } catch {
+        stelc.Unsupported { feature: stelc.Feature.Construct { what: stelc.Construct.Malformed }, .. } => true
+        stelc.Unsupported { .. } => false
+    }
+}
+
+priv fn cb_empty_call() -> Op {
+    Op.Call { dst: stelc.Ordinal.of(0), callee: stelc.Callee.Local { local: 0 }, args: [], type_args: [], evidence: [], conventions: [] }
+}
+
+priv fn cb_run(mut g: Cfg) -> (Vec<Option<OpId>>, Vec<UseSite>) fails { stelc.Unsupported } {
+    let blocks = g.blocks.rows.clone()
+    let uses = g.uses.rows.clone()
+    let table = g.closures.clone()
+    let out = compact(mut g, mut blocks, mut uses, Set.new<OpId>(), [], mut table)?
+    (out, uses)
+}
+
+test "CFG2R-1: compact rejects out-of-range block_call.op on identity and slow paths" {
+    let b0: BlockId = stelc.Ordinal.of(0)
+    let op0: OpId = stelc.Ordinal.of(0)
+    let op1: OpId = stelc.Ordinal.of(1)
+    let opmax: OpId = stelc.Ordinal.of(std.u32.MAX_U64)
+
+    // Valid control succeeds on both slow path (missing spans) and identity path (aligned spans).
+    for with_span in [false, true] {
+        let g = cb_base(with_span)
+        stelc.put(mut g.ops, op0, cb_empty_call())?
+        g.block_calls = [BlockCall { op: op0 }]
+        let (out, _uses) = cb_run(mut g)?
+        assert out == [Option.Some(op0)]
+        assert g.block_calls.len() == 1 && g.block_calls[0].op == op0
+    }
+
+    // OOB bc.op (exact boundary nops == 1 and u32.MAX) rejected on both slow and identity paths,
+    // whether or not block 0 contains an Op.Call.
+    for with_span in [false, true] {
+        for use_call in [false, true] {
+            for bad_op in [op1, opmax] {
+                let g = cb_base(with_span)
+                if use_call { stelc.put(mut g.ops, op0, cb_empty_call())? }
+                g.block_calls = [BlockCall { op: bad_op }]
+                assert cb_is_malformed(g, [])
+                assert cb_is_malformed(g, [b0])
+            }
+        }
+    }
+
+    // In-bounds bc.op pointing to a dropped op in an unreachable block is dropped cleanly.
+    let g_dead = cb_base(true)
+    let dead_op = stelc.push_id(mut g_dead.ops, cb_empty_call())
+    stelc.Column.append(mut g_dead.spans, Option<u32>.None)
+    let _ = stelc.push_id(mut g_dead.blocks, Block { ops: [dead_op], term: Term.Return { value: stelc.Ordinal.of(0) }, loop_head: Option<u32>.None })
+    g_dead.block_calls = [BlockCall { op: dead_op }]
+    let _ = cb_run(mut g_dead)?
+    assert g_dead.block_calls.len() == 0
+}
+
+test "CFG2R-1: compact rejects out-of-range block op IDs on identity and slow paths" {
+    let b0: BlockId = stelc.Ordinal.of(0)
+    let op0: OpId = stelc.Ordinal.of(0)
+    let op1: OpId = stelc.Ordinal.of(1)
+    let opmax: OpId = stelc.Ordinal.of(std.u32.MAX_U64)
+
+    for with_span in [false, true] {
+        for bad_op in [op1, opmax] {
+            // Alone in the entry block.
+            let g_only = cb_base(with_span)
+            stelc.put(mut g_only.blocks, b0, Block { ops: [bad_op], term: Term.Return { value: stelc.Ordinal.of(0) }, loop_head: Option<u32>.None })?
+            assert cb_is_malformed(g_only, [])
+
+            // Following op0 (so kept_ops would equal nops if unchecked).
+            let g_both = cb_base(with_span)
+            stelc.put(mut g_both.blocks, b0, Block { ops: [op0, bad_op], term: Term.Return { value: stelc.Ordinal.of(0) }, loop_head: Option<u32>.None })?
+            assert cb_is_malformed(g_both, [])
+            assert cb_is_malformed(g_both, [b0])
+        }
+    }
+}
+
+test "CFG2R-3: compact keeps sites via Cfg.each_role and rejects short Op.Call conventions" {
+    let b0: BlockId = stelc.Ordinal.of(0)
+    let t0: TempId = stelc.Ordinal.of(0)
+    let op0: OpId = stelc.Ordinal.of(0)
+    let s0: UseId = stelc.Ordinal.of(0)
+
+    // Use site acquired at dropped op0 survives via kept op1 (Op.Call) and re-homes to new OpId(0).
+    let g = cb_base(false)
+    let op1 = stelc.push_id(mut g.ops, Op.Call { dst: t0, callee: stelc.Callee.Local { local: 0 }, args: [Arg.Site { site: s0 }], type_args: [], evidence: [], conventions: [stelc.Binder.View] })
+    stelc.put(mut g.blocks, b0, Block { ops: [op1], term: Term.Return { value: t0 }, loop_head: Option<u32>.None })?
+    let (out, uses) = cb_run(mut g)?
+    assert out == [Option<OpId>.None, Option.Some(op0)]
+    assert uses.len() == 1 && uses[0].op == op0
+
+    // Pre-validate Op.Call with fewer conventions than args fails malformed instead of panicking.
+    let g_bad = cb_base(false)
+    stelc.put(mut g_bad.ops, op0, Op.Call { dst: t0, callee: stelc.Callee.Local { local: 0 }, args: [Arg.Site { site: s0 }], type_args: [], evidence: [], conventions: [] })?
+    assert cb_is_malformed(g_bad, [])
+}
+
+test "expand_cfg evidence walkers stay linear on shared diamonds and preserve stateful revisits" {
+    let sp0 = stelc.SlotPath { slots: [0u16] }
+    let sp1 = stelc.SlotPath { slots: [1u16] }
+    let evs: Vec<stelc.Evidence> = [.Impl { slot: sp0.clone(), args: [], inner: [] }]
+    for k in 1u64..=30u64 {
+        let prev: stelc.EvidenceId = stelc.Ordinal.of(k - 1u64)
+        evs.push(.Impl { slot: sp0.clone(), args: [], inner: [prev, prev] })
+    }
+    let kind = stelc.DefKind.Service { origin: [0u8; 16], ops: [] }
+    assert !x_ev_reaches_ambient_bound(kind, evs, stelc.Ordinal.of(28u64), 0u64)
+    // Skewed revisit: node 30 (height 30) at depth 1 (31 ok), then via 31 at depth 2 (32 >= 32).
+    evs.push(.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(30u64)] })
+    evs.push(.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(30u64), stelc.Ordinal.of(31u64)] })
+    assert x_ev_reaches_ambient_bound(kind, evs, stelc.Ordinal.of(32u64), 0u64)
+    let cyc: Vec<stelc.Evidence> = [.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(0u64), stelc.Ordinal.of(0u64)] }]
+    assert x_ev_reaches_ambient_bound(kind, cyc, stelc.Ordinal.of(0u64), 0u64)
+
+    let w64 = stelc.TyNode.Int { signed: false, bits: 64u8 }
+    let pure_l = stelc.Sig { hash: stelc.zero_hash(), generics: [], types: stelc.Types { nodes: [] }, node: .Layer { services: [], self_ty: .None, params: [], needs: [] } }
+    let state_l = stelc.Sig { hash: stelc.zero_hash(), generics: [], types: stelc.Types { nodes: [w64] }, node: .Layer { services: [], self_ty: .None, params: [], needs: [], state: [stelc.SigStateField { name: "n", ty: stelc.Ordinal.of(0), init: .None }] } }
+    let env = stelc.Sigs { slot: [0u32, 1u32], defs: Vec.filled(2, stelc.zero_hash()), sigs: [pure_l, state_l], edges: [[], []] }
+
+    // x_ev_needs_arena stays linear on a 28-level diamond and fails closed on skew and cycles.
+    let xo = XOut {
+        env: env.clone(),
+        kind,
+        bodies: [],
+        types: stelc.Types { nodes: [] },
+        locals: stelc.Column.new<stelc.LocalId, CfgLocal>(),
+        evidence: evs.clone(),
+        closures: stelc.Column.new<stelc.ClosureId, CfgClosure>(),
+    }
+    assert !x_ev_needs_arena(xo, stelc.Ordinal.of(28u64), 0u32, false, 0u64)
+    assert x_ev_needs_arena(xo, stelc.Ordinal.of(32u64), 0u32, false, 0u64)
+    xo.evidence = cyc.clone()
+    assert x_ev_needs_arena(xo, stelc.Ordinal.of(0u64), 0u32, false, 0u64)
+
+    // x_call_state_plan: 30-level stateless diamond emits 0 items; a shared stateful node visited
+    // twice after memo activation still emits 2 items (EvidenceMemo.leave clears Active).
+    let g = cb_base(false)
+    g.evidence = [.Impl { slot: sp0.clone(), args: [], inner: [] }]
+    for k in 1u64..=63u64 {
+        let prev: stelc.EvidenceId = stelc.Ordinal.of(k - 1u64)
+        g.evidence.push(.Impl { slot: sp0.clone(), args: [], inner: [prev, prev] })
+    }
+    let m = XMap { locals: [] }
+    let plan: Vec<Option<(PlaceId, Option<stelc.LocalId>)>> = []
+    x_call_state_plan(g, m, stelc.Ordinal.of(30u64), env, mut plan, 0u32, stelc.Site.Whole)?
+    assert plan.len() == 0
+    // Skewed revisit: node 63 (height 63) at depth 1 (64 ok), then via 64 at depth 2 (65 > 64).
+    g.evidence.push(.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(63u64)] })
+    g.evidence.push(.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(63u64), stelc.Ordinal.of(64u64)] })
+    assert try { x_call_state_plan(g, m, stelc.Ordinal.of(65u64), env, mut plan, 0u32, stelc.Site.Whole)?; false } catch { ExpandCfgStop.Gap { .. } => true, _ => ? }
+    let st_id: stelc.EvidenceId = stelc.Ordinal.of(g.evidence.len())
+    g.evidence.push(.Impl { slot: sp1, args: [], inner: [] })
+    let wrap_id: stelc.EvidenceId = stelc.Ordinal.of(g.evidence.len())
+    g.evidence.push(.Impl { slot: sp0.clone(), args: [], inner: [st_id] })
+    let root_id: stelc.EvidenceId = stelc.Ordinal.of(g.evidence.len())
+    g.evidence.push(.Impl { slot: sp0, args: [], inner: [stelc.Ordinal.of(20u64), wrap_id, wrap_id] })
+    x_call_state_plan(g, m, root_id, env, mut plan, 0u32, stelc.Site.Whole)?
+    assert plan.len() == 2
+    g.evidence = cyc
+    assert try { x_call_state_plan(g, m, stelc.Ordinal.of(0u64), env, mut plan, 0u32, stelc.Site.Whole)?; false } catch { ExpandCfgStop.Gap { .. } => true, _ => ? }
+}

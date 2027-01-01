@@ -1,0 +1,385 @@
+/// Take/refill windows run natively: a row taken out, changed and stored back at its index keeps
+/// every row, the buffer's sibling fields and the rows around the hole (`buf_window_shapes`).
+namespace stelc.own;
+
+priv struct WinRow { priv tags: Vec<u64>, priv n: u64 }
+priv struct WinBatch { priv rows: Vec<WinRow>, priv hashes: Vec<u64> }
+
+priv fn win_tags(tags: Vec<u64>, hashes: Vec<u64>) -> Vec<u64> {
+    let out = tags.clone()
+    for h in hashes { out.push(h) }
+    out
+}
+
+test "own buf window: a row taken, changed past a sibling read and a branch, and stored back keeps every row" {
+    let batch = WinBatch { rows: [WinRow { tags: [1u64], n: 0 }, WinRow { tags: [2u64], n: 0 }, WinRow { tags: [], n: 0 }], hashes: [7u64, 8u64] }
+    for i in 0..batch.rows.len() {
+        let p = batch.rows[i].clone()
+        p.tags = win_tags(p.tags, batch.hashes)
+        if i == 1 { p.n = 5 } else { p.n = p.n + batch.hashes.len() }
+        batch.rows[i] = p
+    }
+    let rows = batch.rows
+    assert rows.len() == 3 && rows[0].tags.len() == 3 && rows[0].tags[0] == 1 && rows[1].n == 5 && rows[2].n == 2 && rows[2].tags.len() == 2 && rows[2].tags[1] == 8
+}
+
+priv fn cp1_window_graph() -> stelc.cfg.Cfg {
+    let z: stelc.TyId = stelc.Ordinal.of(0)
+    let text: stelc.TyId = stelc.Ordinal.of(1)
+    let word: stelc.TyId = stelc.Ordinal.of(2)
+    let buf: stelc.TyId = stelc.Ordinal.of(3)
+    let g = stelc.cfg.Cfg { entry: stelc.Ordinal.of(0), header: stelc.cfg.FnHeader { param_count: 1, ret: z },
+        types: stelc.Types { nodes: [stelc.TyNode.Unit, stelc.TyNode.Str, stelc.TyNode.Int { signed: false, bits: 64 }, stelc.TyNode.Buf { elem: text }] } }
+    for ty in [buf, text] {
+        let local = stelc.push_id(mut g.locals, stelc.cfg.CfgLocal { ty, binder: stelc.Binder.Mut })
+        let root = stelc.cfg.Root.Local { local }
+        let path = stelc.push_id(mut g.paths, stelc.cfg.Path { root, steps: [], up: Option.None })
+        g.places.append(stelc.cfg.Place { root, steps: [], ty, path, up: Option.None })
+    }
+    for ty in [word, text, text, z] { g.temps.append(ty) }
+    g.uses.append(stelc.cfg.UseSite { place: stelc.Ordinal.of(0), how: stelc.cfg.Use.View, op: stelc.Ordinal.of(1) })
+    g.uses.append(stelc.cfg.UseSite { place: stelc.Ordinal.of(1), how: stelc.cfg.Use.Value, op: stelc.Ordinal.of(3) })
+    g.uses.append(stelc.cfg.UseSite { place: stelc.Ordinal.of(0), how: stelc.cfg.Use.Mut, op: stelc.Ordinal.of(4) })
+    g.ops.append(stelc.cfg.Op.Pure { dst: stelc.Ordinal.of(0), scalar: stelc.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false })
+    g.ops.append(stelc.cfg.Op.Intrinsic { dst: stelc.Ordinal.of(1), row: stelc.intrinsics.IntrinsicId.BufGet,
+        args: [stelc.cfg.Arg.Site { site: stelc.Ordinal.of(0) }, stelc.cfg.Arg.Temp { temp: stelc.Ordinal.of(0) }], type_args: [] })
+    g.ops.append(stelc.cfg.Op.Fill { dst: stelc.Ordinal.of(1), src: stelc.Ordinal.of(1) })
+    g.ops.append(stelc.cfg.Op.Read { dst: stelc.Ordinal.of(2), site: stelc.Ordinal.of(1) })
+    g.ops.append(stelc.cfg.Op.Intrinsic { dst: stelc.Ordinal.of(3), row: stelc.intrinsics.IntrinsicId.BufSet,
+        args: [stelc.cfg.Arg.Site { site: stelc.Ordinal.of(2) }, stelc.cfg.Arg.Temp { temp: stelc.Ordinal.of(0) }, stelc.cfg.Arg.Temp { temp: stelc.Ordinal.of(2) }], type_args: [] })
+    g.blocks.append(stelc.cfg.Block { ops: [stelc.Ordinal.of(0), stelc.Ordinal.of(1), stelc.Ordinal.of(2)], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(1) }, loop_head: Option.None })
+    g.blocks.append(stelc.cfg.Block { ops: [stelc.Ordinal.of(3), stelc.Ordinal.of(4)], term: stelc.cfg.Term.Return { value: stelc.Ordinal.of(3) }, loop_head: Option.None })
+    g
+}
+
+test "CP1 a closing buffer set cannot reenter its window without the get" {
+    let g = cp1_window_graph()
+    assert buf_window_shapes(g).len() == 1
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block { term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(1) }, ..g.blocks.rows[1].clone() })?
+    assert buf_window_shapes(g).len() == 0
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block { term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(2) }, ..g.blocks.rows[1].clone() })?
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(1) }, loop_head: Option.None })
+    assert buf_window_shapes(g).len() == 0
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(2), stelc.cfg.Block { term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) }, ..g.blocks.rows[2].clone() })?
+    assert buf_window_shapes(g).len() == 1
+}
+
+test "CP1 a function entry cannot bypass a window get" {
+    let g = cp1_window_graph()
+    g.entry = stelc.Ordinal.of(1)
+    assert buf_window_shapes(g).len() == 0
+}
+
+test "CP1 trapping arithmetic calls intrinsics and repeats cannot cross an open hole" {
+    let candidates: Vec<stelc.cfg.Op> = [
+        stelc.cfg.Op.Pure { dst: stelc.Ordinal.of(0), scalar: stelc.cfg.Scalar.Binary { op: std.meta.BinOp.Div }, args: [], traps: true },
+        stelc.cfg.Op.Pure { dst: stelc.Ordinal.of(0), scalar: stelc.cfg.Scalar.Binary { op: std.meta.BinOp.Rem }, args: [], traps: true },
+        stelc.cfg.Op.Call { dst: stelc.Ordinal.of(0), callee: stelc.Callee.SelfRef, args: [], type_args: [], evidence: [], conventions: [] },
+        stelc.cfg.Op.Intrinsic { dst: stelc.Ordinal.of(0), row: stelc.intrinsics.IntrinsicId.BufGet, args: [], type_args: [] },
+        stelc.cfg.Op.Intrinsic { dst: stelc.Ordinal.of(0), row: stelc.intrinsics.IntrinsicId.BufSet, args: [], type_args: [] },
+        stelc.cfg.Op.Make { dst: stelc.Ordinal.of(0), shape: stelc.cfg.Shape.Repeat, parts: [] },
+    ]
+    for candidate in candidates {
+        let g = cp1_window_graph()
+        let op = stelc.push_id(mut g.ops, candidate.clone())
+        let block = g.blocks.rows[0].clone()
+        block.ops.push(op)
+        stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), move block)?
+        assert buf_window_shapes(g).len() == 0
+    }
+}
+
+test "CP1 a computed buffer is not promised a holder take before lowering" {
+    let g = cp1_window_graph()
+    let temp = stelc.push_id(mut g.temps, stelc.Ordinal.of<stelc.TyId>(3))
+    let op = stelc.push_id(mut g.ops, stelc.cfg.Op.Make { dst: temp, shape: stelc.cfg.Shape.Array, parts: [] })
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block { ops: [op, stelc.Ordinal.of(0), stelc.Ordinal.of(1), stelc.Ordinal.of(2)], ..g.blocks.rows[0].clone() })?
+    stelc.put(mut g.places, stelc.Ordinal.of<stelc.cfg.PlaceId>(0), stelc.cfg.Place { root: stelc.cfg.Root.Temp { temp }, ..g.places.rows[0].clone() })?
+    stelc.put(mut g.paths, stelc.Ordinal.of<stelc.cfg.PathId>(0), stelc.cfg.Path { root: stelc.cfg.Root.Temp { temp }, ..g.paths.rows[0].clone() })?
+    assert buf_window_shapes(g).len() == 0
+}
+
+test "CP1 mutable and moving Read and Bind acquisitions invalidate the index root" {
+    let g = cp1_window_graph()
+    let root = g.places.rows[0].root
+    for how in [stelc.cfg.Use.View, stelc.cfg.Use.Value, stelc.cfg.Use.Mut, stelc.cfg.Use.Move] {
+        stelc.put(mut g.uses, stelc.Ordinal.of<stelc.cfg.UseId>(0), stelc.cfg.UseSite { how, ..g.uses.rows[0] })?
+        let changes = how is stelc.cfg.Use.Mut || how is stelc.cfg.Use.Move
+        assert plan_op_mutates_root(g, stelc.cfg.Op.Read { dst: stelc.Ordinal.of(0), site: stelc.Ordinal.of(0) }, root) == changes
+        assert plan_op_mutates_root(g, stelc.cfg.Op.Bind { local: stelc.Ordinal.of(1), site: stelc.Ordinal.of(0) }, root) == changes
+    }
+}
+test "CP1 repeat length checks are excluded before and after BIR lowering" {
+    let g = cp1_window_graph()
+    g.types.nodes.push(stelc.TyNode.Array { len: 2, elem: stelc.Ordinal.of(2) })
+    let dst = stelc.push_id(mut g.temps, stelc.Ordinal.of<stelc.TyId>(4))
+    let op = stelc.push_id(mut g.ops, stelc.cfg.Op.Make { dst, shape: stelc.cfg.Shape.Repeat, parts: [stelc.Ordinal.of(0), stelc.Ordinal.of(0)] })
+    let block = g.blocks.rows[0].clone()
+    block.ops.push(op)
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), move block)?
+    for _ in g.ops.rows { g.spans.append(Option<u32>.None) }
+    let sigs = stelc.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    assert build_body_domains(g, sigs)?.buf_holders.len() == 0
+    assert buf_window_shapes(g).len() == 0
+    let env = pd_writer()
+    env.module.types.append_move([compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 1 }, compiler.BirTypeNode.Array { len: 2, elem: 2 }])
+    env.types = [0, 1, 2, 3, 4]
+    let lowered = g.clone()
+    let _ = stelc.cfg.lower_bir(g, sigs, Map.new<stelc.cfg.OpId, compiler.CSignature>(), mut lowered, mut env)?
+    assert lowered.blocks.rows.any(|b| b.term is stelc.cfg.Term.Trap)
+    assert buf_window_shapes(lowered).len() == 0
+}
+
+test "CP1 a failure edge and an indexed place cannot cross an open hole" {
+    let g = cp1_window_graph()
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        term: stelc.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck }, ..g.blocks.rows[0].clone()
+    })?
+    assert buf_window_shapes(g).len() == 0
+    let indexed = cp1_window_graph()
+    let p = indexed.places.rows[1].clone()
+    p.steps = [stelc.cfg.Step.Element { at: stelc.Ordinal.of(0) }]
+    stelc.put(mut indexed.places, stelc.Ordinal.of<stelc.cfg.PlaceId>(1), move p)?
+    assert buf_window_shapes(indexed).len() == 0
+}
+
+test "CP2 a single block loop must get before it sets the buffer element" {
+    let g = cp1_window_graph()
+    g.blocks = stelc.Column.new<stelc.cfg.BlockId, stelc.cfg.Block>()
+    g.blocks.append(stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), stelc.Ordinal.of(1), stelc.Ordinal.of(2), stelc.Ordinal.of(3), stelc.Ordinal.of(4)],
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) }, loop_head: Option.None,
+    })
+    assert buf_window_shapes(g).len() == 1
+    // let h = "initial"; loop { v[i] = h; h = v[i] }: the first set overwrites a full slot.
+    let initial = stelc.push_id(mut g.temps, stelc.Ordinal.of<stelc.TyId>(1))
+    let value = stelc.push_id(mut g.ops, stelc.cfg.Op.Pure {
+        dst: initial, scalar: stelc.cfg.Scalar.Text { value: "initial" }, args: [], traps: false })
+    let fill = stelc.push_id(mut g.ops, stelc.cfg.Op.Fill { dst: stelc.Ordinal.of(1), src: initial })
+    g.entry = stelc.push_id(mut g.blocks, stelc.cfg.Block { ops: [value, fill],
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) }, loop_head: Option.None })
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), stelc.Ordinal.of(3), stelc.Ordinal.of(4), stelc.Ordinal.of(1), stelc.Ordinal.of(2)], ..g.blocks.rows[0].clone() })?
+    assert buf_window_shapes(g).len() == 0
+    assert build_body_domains(g, pd_sigs())?.buf_holders.len() == 0
+}
+
+test "CP2 repeat before a get never promises a holder across the lowering split" {
+    let g = cp1_window_graph()
+    let word: stelc.TyId = stelc.Ordinal.of(2)
+    let local = stelc.push_id(mut g.locals, stelc.cfg.CfgLocal { ty: word, binder: stelc.Binder.Move })
+    let root = stelc.cfg.Root.Local { local }
+    let path = stelc.push_id(mut g.paths, stelc.cfg.Path { root, steps: [], up: Option.None })
+    let place = stelc.push_id(mut g.places, stelc.cfg.Place { root, steps: [], ty: word, path, up: Option.None })
+    let fill = stelc.push_id(mut g.ops, stelc.cfg.Op.Fill { dst: place, src: stelc.Ordinal.of(0) })
+    let indices: Vec<stelc.cfg.TempId> = []
+    let reads: Vec<stelc.cfg.OpId> = []
+    for _ in 0u64..2u64 {
+        let dst = stelc.push_id(mut g.temps, word)
+        let op: stelc.cfg.OpId = stelc.Ordinal.of(g.ops.rows.len())
+        let site = stelc.push_id(mut g.uses, stelc.cfg.UseSite { place, how: stelc.cfg.Use.Value, op })
+        reads.push(stelc.push_id(mut g.ops, stelc.cfg.Op.Read { dst, site }))
+        indices.push(dst)
+    }
+    let array: stelc.TyId = stelc.Ordinal.of(g.types.nodes.len())
+    g.types.nodes.push(stelc.TyNode.Array { len: 0, elem: word })
+    let repeated = stelc.push_id(mut g.temps, array)
+    let repeat = stelc.push_id(mut g.ops, stelc.cfg.Op.Make { dst: repeated, shape: stelc.cfg.Shape.Repeat,
+        parts: [stelc.Ordinal.of(0), stelc.Ordinal.of(0)] })
+    stelc.put(mut g.ops, stelc.Ordinal.of<stelc.cfg.OpId>(1), stelc.cfg.Op.Intrinsic { dst: stelc.Ordinal.of(1), row: stelc.intrinsics.IntrinsicId.BufGet,
+        args: [stelc.cfg.Arg.Site { site: stelc.Ordinal.of(0) }, stelc.cfg.Arg.Temp { temp: indices[0] }], type_args: [] })?
+    stelc.put(mut g.ops, stelc.Ordinal.of<stelc.cfg.OpId>(4), stelc.cfg.Op.Intrinsic { dst: stelc.Ordinal.of(3), row: stelc.intrinsics.IntrinsicId.BufSet,
+        args: [stelc.cfg.Arg.Site { site: stelc.Ordinal.of(2) }, stelc.cfg.Arg.Temp { temp: indices[1] },
+            stelc.cfg.Arg.Temp { temp: stelc.Ordinal.of(2) }], type_args: [] })?
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), fill, reads[0], stelc.Ordinal.of(1), stelc.Ordinal.of(2)], ..g.blocks.rows[0].clone() })?
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block {
+        ops: [reads[1], stelc.Ordinal.of(3), stelc.Ordinal.of(4)], ..g.blocks.rows[1].clone() })?
+    assert buf_window_shapes(g).len() == 1
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), fill, reads[0], repeat, stelc.Ordinal.of(1), stelc.Ordinal.of(2)], ..g.blocks.rows[0].clone() })?
+    for _ in g.ops.rows { g.spans.append(Option<u32>.None) }
+    let sigs = pd_sigs()
+    assert buf_window_shapes(g).len() == 0
+    assert build_body_domains(g, sigs)?.buf_holders.len() == 0
+    let env = pd_writer()
+    env.module.types.append_move([compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 1 }, compiler.BirTypeNode.Array { len: 0, elem: 2 }])
+    env.types = [0, 1, 2, 3, 4]
+    let lowered = g.clone()
+    let _ = stelc.cfg.lower_bir(g, sigs, Map.new<stelc.cfg.OpId, compiler.CSignature>(), mut lowered, mut env)?
+    assert lowered.blocks.rows.any(|b| b.term is stelc.cfg.Term.Trap)
+    assert buf_window_shapes(lowered).len() == 0
+    let refused = try {
+        let _ = check_body_full(g.clone(), sigs, [], Option<u32>.None)?
+        false
+    } catch { stelc.Rejected { diags } => diags.len() > 0, _ => ? }
+    assert refused
+    // Explicitly copying the borrowed holder is the ordinary, non-windowed path.
+    stelc.put(mut g.uses, stelc.Ordinal.of<stelc.cfg.UseId>(1), stelc.cfg.UseSite {
+        how: stelc.cfg.Use.Copy, ..g.uses.rows[1] })?
+    let checked = check_body_full(g, sigs, [], Option<u32>.None)?
+    let plan_env = pd_writer()
+    plan_env.module.types.append_move([compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 1 }, compiler.BirTypeNode.Array { len: 0, elem: 2 }])
+    plan_env.types = [0, 1, 2, 3, 4]
+    let planned = plan_cfg(checked.cfg, sigs, checked.domains, checked.mode, checked.flow, checked.live,
+        checked.facts, Map.new<stelc.cfg.OpId, compiler.CSignature>(), mut plan_env)?
+    assert !plan_env.op_at(stelc.Ordinal.of(1)).buf_take
+    assert !plan_env.op_at(stelc.Ordinal.of(4)).buf_refill
+    assert planned.graph.blocks.rows.any(|b| b.term is stelc.cfg.Term.Trap)
+}
+
+/// Diamond multi-block window: b0 (get) -> Branch(b1, b2) -> b3 (set, Return).
+priv fn diamond_window_graph() -> stelc.cfg.Cfg {
+    let g = cp1_window_graph()
+    g.blocks = stelc.Column.new<stelc.cfg.BlockId, stelc.cfg.Block>()
+    g.blocks.append(stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), stelc.Ordinal.of(1), stelc.Ordinal.of(2)],
+        term: stelc.cfg.Term.Branch { cond: stelc.Ordinal.of(0), yes: stelc.Ordinal.of(1), no: stelc.Ordinal.of(2) },
+        loop_head: Option.None,
+    })
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(3) }, loop_head: Option.None })
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(3) }, loop_head: Option.None })
+    g.blocks.append(stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(3), stelc.Ordinal.of(4)],
+        term: stelc.cfg.Term.Return { value: stelc.Ordinal.of(3) },
+        loop_head: Option.None,
+    })
+    g
+}
+
+test "window reach handles intra-block fast path and empty-target or self-looping open starts" {
+    let g = cp1_window_graph()
+    g.blocks = stelc.Column.new<stelc.cfg.BlockId, stelc.cfg.Block>()
+    g.blocks.append(stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), stelc.Ordinal.of(1), stelc.Ordinal.of(2), stelc.Ordinal.of(3), stelc.Ordinal.of(4)],
+        term: stelc.cfg.Term.Return { value: stelc.Ordinal.of(3) },
+        loop_head: Option.None,
+    })
+    g.entry = stelc.push_id(mut g.blocks, stelc.cfg.Block {
+        ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) }, loop_head: Option.None,
+    })
+    assert buf_window_shapes(g).len() == 1
+    // Intra-block window does not cross blocks, so even a non-holder set is accepted.
+    let no_fill = g.clone()
+    stelc.put(mut no_fill.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(0), stelc.Ordinal.of(1), stelc.Ordinal.of(3), stelc.Ordinal.of(4)],
+        ..no_fill.blocks.rows[0].clone()
+    })?
+    assert buf_window_shapes(no_fill).len() == 1
+    // An unclosed start with a 0-target switch has no closing set and is rejected.
+    let empty_sw = cp1_window_graph()
+    stelc.put(mut empty_sw.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        term: stelc.cfg.Term.Switch { on: stelc.Ordinal.of(0), arms: [], default: Option.None },
+        ..empty_sw.blocks.rows[0].clone()
+    })?
+    assert buf_window_shapes(empty_sw).len() == 0
+    // An unclosed start looping back to itself is rejected.
+    let self_loop = cp1_window_graph()
+    stelc.put(mut self_loop.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) },
+        ..self_loop.blocks.rows[0].clone()
+    })?
+    assert buf_window_shapes(self_loop).len() == 0
+}
+
+test "window reach accepts diamond windows and direct loop-back to start while rejecting indirect reentry" {
+    let g = diamond_window_graph()
+    assert buf_window_shapes(g).len() == 1
+    // A closing block jumping directly back to start stops the outside walk at start.
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(3), stelc.cfg.Block {
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) },
+        ..g.blocks.rows[3].clone()
+    })?
+    assert buf_window_shapes(g).len() == 1
+    // A multi-hop chain from the closing block into an intermediate seen block is rejected.
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(3), stelc.cfg.Block {
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(4) },
+        ..g.blocks.rows[3].clone()
+    })?
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(5) }, loop_head: Option.None })
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(2) }, loop_head: Option.None })
+    assert buf_window_shapes(g).len() == 0
+    // Redirecting the chain back to start restores the window.
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(5), stelc.cfg.Block {
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) },
+        ..g.blocks.rows[5].clone()
+    })?
+    assert buf_window_shapes(g).len() == 1
+}
+
+test "window reach rejects indirect entry path into an intermediate block" {
+    let g = diamond_window_graph()
+    let b4 = stelc.push_id(mut g.blocks, stelc.cfg.Block {
+        ops: [],
+        term: stelc.cfg.Term.Branch { cond: stelc.Ordinal.of(0), yes: stelc.Ordinal.of(0), no: stelc.Ordinal.of(5) },
+        loop_head: Option.None,
+    })
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(6) }, loop_head: Option.None })
+    g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(2) }, loop_head: Option.None })
+    g.entry = b4
+    assert buf_window_shapes(g).len() == 0
+    // Once entry only reaches the window through start, the outside walk stops at start.
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(6), stelc.cfg.Block {
+        term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(0) },
+        ..g.blocks.rows[6].clone()
+    })?
+    assert buf_window_shapes(g).len() == 1
+}
+
+test "window reach permits overlapping read only when it acquires the closing set site" {
+    let g = cp1_window_graph()
+    let dst = stelc.push_id(mut g.temps, stelc.Ordinal.of<stelc.TyId>(3))
+    let read_set_site = stelc.push_id(mut g.ops, stelc.cfg.Op.Read { dst, site: stelc.Ordinal.of(2) })
+    stelc.put(mut g.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block {
+        ops: [stelc.Ordinal.of(3), read_set_site, stelc.Ordinal.of(4)],
+        ..g.blocks.rows[1].clone()
+    })?
+    assert buf_window_shapes(g).len() == 1
+    // An overlapping read of a different site on the same buffer is still rejected.
+    stelc.put(mut g.ops, read_set_site, stelc.cfg.Op.Read { dst, site: stelc.Ordinal.of(0) })?
+    assert buf_window_shapes(g).len() == 0
+}
+
+test "window reach rejects side-branch empty switch, exitless cycles, and inner loops" {
+    // Side branch ending in a 0-target switch while the sibling branch reaches the closing set.
+    let empty_arm = diamond_window_graph()
+    stelc.put(mut empty_arm.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block {
+        ops: [], term: stelc.cfg.Term.Switch { on: stelc.Ordinal.of(0), arms: [], default: Option.None }, loop_head: Option.None,
+    })?
+    assert buf_window_shapes(empty_arm).len() == 0
+
+    // Side branch entering a self-loop with no path to the closing set.
+    let self_arm = diamond_window_graph()
+    stelc.put(mut self_arm.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block {
+        ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(1) }, loop_head: Option.None,
+    })?
+    assert buf_window_shapes(self_arm).len() == 0
+
+    // Side branch entering a two-block exitless cycle (b1 -> b4 -> b1).
+    let two_cycle = diamond_window_graph()
+    let b4 = stelc.push_id(mut two_cycle.blocks, stelc.cfg.Block {
+        ops: [], term: stelc.cfg.Term.Goto { to: stelc.Ordinal.of(1) }, loop_head: Option.None,
+    })
+    stelc.put(mut two_cycle.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block {
+        ops: [], term: stelc.cfg.Term.Goto { to: b4 }, loop_head: Option.None,
+    })?
+    assert buf_window_shapes(two_cycle).len() == 0
+
+    // Inner loop that still has an exit edge to the closing set is also rejected.
+    let inner_loop = diamond_window_graph()
+    stelc.put(mut inner_loop.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(1), stelc.cfg.Block {
+        ops: [], term: stelc.cfg.Term.Branch { cond: stelc.Ordinal.of(0), yes: stelc.Ordinal.of(1), no: stelc.Ordinal.of(3) }, loop_head: Option.None,
+    })?
+    assert buf_window_shapes(inner_loop).len() == 0
+
+    // Duplicate acyclic edges to the same closing block remain accepted.
+    let dup = cp1_window_graph()
+    stelc.put(mut dup.blocks, stelc.Ordinal.of<stelc.cfg.BlockId>(0), stelc.cfg.Block {
+        term: stelc.cfg.Term.Branch { cond: stelc.Ordinal.of(0), yes: stelc.Ordinal.of(1), no: stelc.Ordinal.of(1) },
+        ..dup.blocks.rows[0].clone()
+    })?
+    assert buf_window_shapes(dup).len() == 1
+}

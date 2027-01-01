@@ -1,0 +1,47 @@
+# tools/std-silent-clone-ratchet.tsv — pinned baseline of un-signaled `Clone` `pub fn`s in `std/`.
+#
+# Scope: tracked and non-ignored untracked non-test `std/**/*.stelc` files
+# (excluding `*_tests.stelc`, `*_spec.stelc`, `*_bench.stelc`).
+#
+# Rule: any `pub fn` carrying a `Clone` / `std.Clone` bound on a generic parameter must either
+# use a leaf name that signals cloning/owning/filling (`clone`, `cloned`, `to_owned`, `to_vec`,
+# `fill`, `filled`) per `stelc-dev kaizen` and `docs/style.md`, or drop the `Clone` bound.
+#
+# Ratchet: rows may only be deleted. Remove a row once its function drops the `Clone` bound or
+# is renamed/removed (stale rows warn only). Do not add new rows to make CI pass. Optional
+# trailing `# expires: YYYY-MM-DD` comments are enforced by stelc-dev kaizen's expiry scan.
+# Keep rows sorted (LC_ALL=C).
+#
+# file<TAB>symbol
+std/arena.stelc	Arena.at
+std/arena.stelc	Arena.ensure_for
+std/arena.stelc	Arena.get
+std/arena.stelc	Arena.values
+std/map.stelc	std.Map.get
+std/map.stelc	std.Map.get_str
+std/map.stelc	std.Map.keys
+std/map.stelc	std.Map.lookup
+std/map.stelc	std.Map.lookup_bytes
+std/map.stelc	std.Map.lookup_str
+std/map.stelc	std.Map.values
+std/map/ordered.stelc	std.OrderedMap.at_index
+std/map/ordered.stelc	std.OrderedMap.entries
+std/map/ordered.stelc	std.OrderedMap.get
+std/map/ordered.stelc	std.OrderedMap.key_at
+std/map/ordered.stelc	std.OrderedMap.keys
+std/map/ordered.stelc	std.OrderedMap.value_at
+std/map/ordered.stelc	std.OrderedMap.values
+std/map/secure.stelc	SecureMap.get
+std/map/secure.stelc	SecureMap.keys
+std/map/secure.stelc	SecureMap.values
+std/map/table.stelc	std.Map.entries
+std/map/table.stelc	std.Map.get_or_insert_with
+std/map/table.stelc	std.Set.items
+std/mem/box.stelc	std.Box.get
+std/result.stelc	std.Result.error
+std/result.stelc	std.Result.value
+std/slice.stelc	std.slice.new # expires: 2027-01-28 (rename to std.slice.filled in v0.0.28)
+std/vec.stelc	std.Vec.filter
+std/vec.stelc	std.Vec.get
+std/vec.stelc	std.Vec.slice
+std/vec/find.stelc	std.Vec.find

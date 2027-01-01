@@ -1,0 +1,9 @@
+/// `stelc-loc`: fast pure-Stelc code line counter (`tokei`/`scc` drop-in).
+/// Zero `unsafe`, zero `.copy()`.
+Package {
+    name: "stelc-loc"
+    src: "."
+    entry: "stelc_loc.main"
+    deps: [Dep { name: "walk", caps: [.Env, .Fs], allow_ffi: true }]
+    ffi: Ffi {}
+}

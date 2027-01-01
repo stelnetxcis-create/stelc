@@ -1,0 +1,21 @@
+id = "stelc"
+name = "Stelc"
+description = "Stelc language support"
+version = "0.1.0"
+schema_version = 1
+authors = ["StelNet"]
+repository = "https://github.com/stelnetxcis-create/stelc"
+
+# Pinned to the dedicated `stelnetxcis-create/tree-sitter-stelc` mirror, which holds the
+# generated `src/parser.c` at its repository root (regenerate locally in
+# `editors/tree-sitter/` with `npx tree-sitter generate`). After a grammar
+# update syncs to `stelnetxcis-create/tree-sitter-stelc`, bump `rev` to the new
+# 40-character commit SHA.
+#
+# For local development in Zed, run `npx tree-sitter generate`, commit the
+# output in a local clone of `tree-sitter-stelc` (or scratch repo), temporarily
+# point `repository` to its `file://` URL and `rev` to that commit, then run
+# "zed: install dev extension" on `editors/zed/`.
+[grammars.stelc]
+repository = "https://github.com/stelnetxcis-create/tree-sitter-stelc"
+rev = "53868306130cb4039580b2d12bf9d57684f93ab8"

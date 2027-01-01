@@ -1,0 +1,900 @@
+namespace stelc.query;
+
+priv fn qc_lin(n: u64) -> stelc.ingest.Lineage {
+    stelc.ingest.Lineage { hi: 0xC105u64, lo: n }
+}
+
+priv fn qc_hash(n: u64) -> stelc.Hash {
+    stelc.Hash { a: n, b: n * 3 + 1, c: n * 7 + 5, d: n * 13 + 9 }
+}
+
+priv fn qc_unit_id(n: u64) -> stelc.link.UnitId {
+    stelc.link.UnitId.Content { hash: qc_hash(n) }
+}
+
+priv fn qc_summary(
+    n: u64,
+    bucket: u8,
+    digest_seed: u64,
+    flags: u8,
+    callees: Vec<stelc.query.CalleeEdge>,
+    consts: Vec<stelc.ingest.Lineage>,
+    layouts: Vec<stelc.ingest.Lineage>
+) -> stelc.query.UnitSummary {
+    stelc.query.UnitSummary {
+        id: qc_unit_id(n),
+        bucket,
+        unit_digest: qc_hash(digest_seed),
+        abi: Option<stelc.link.CalleeAbi>.None,
+        failure: Option<stelc.link.FailureSet>.None,
+        flags: stelc.query.UnitFlags { bits: flags },
+        callees: callees.clone(),
+        consts: consts.clone(),
+        layouts: layouts.clone(),
+    }
+}
+
+/// The two tables `close_cold_walk` reads, filled in by a test.
+priv struct QcTable { priv summaries: Map<stelc.query.CloseNode, stelc.query.UnitSummary>, priv layout_digests: Map<stelc.ingest.Lineage, stelc.Hash> }
+
+priv fn qc_empty_table() -> QcTable {
+    QcTable { summaries: Map.new<stelc.query.CloseNode, stelc.query.UnitSummary>(), layout_digests: Map.new<stelc.ingest.Lineage, stelc.Hash>() }
+}
+
+/// What one walk answered, beside the canonical roots it started from.
+priv struct QcWalk { priv roots: stelc.query.RootSpec, priv nodes: Vec<stelc.query.ClosedNodeEntry>, priv test_cones: Vec<stelc.query.TestConeSpec> }
+
+priv fn qc_walk(roots: stelc.query.RootSpec, target: str, table: QcTable) -> QcWalk {
+    let (nodes, test_cones) = stelc.query.close_cold_walk(
+        roots, target, table.summaries, table.layout_digests,
+    )
+    QcWalk { roots: stelc.query.close_canon_roots(roots), nodes, test_cones }
+}
+
+test "q_close: cold walk reaches Concrete, Inst, and const edges while excluding dead nodes" {
+    let table = qc_empty_table()
+    let main_lin = qc_lin(1)
+    let helper_lin = qc_lin(2)
+    let const_lin = qc_lin(3)
+    let dead_lin = qc_lin(4)
+    let inst_memo = qc_hash(99)
+    let lay_lin = qc_lin(50)
+    table.layout_digests.insert(lay_lin, qc_hash(500))
+
+    let inst_req = stelc.query.InstReq { memo: inst_memo, template: helper_lin, op: Option<u32>.None, args_pack: [1u8] }
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: main_lin },
+        qc_summary(1, 0u8, 10, 0u8, [stelc.query.CalleeEdge.Concrete { def: helper_lin }, stelc.query.CalleeEdge.Inst { req: inst_req }], [const_lin], [lay_lin]),
+    )
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: helper_lin },
+        qc_summary(2, 5u8, 20, 0u8, [stelc.query.CalleeEdge.Runtime { sym: 1u16 }], [], []),
+    )
+    table.summaries.insert(
+        stelc.query.CloseNode.Inst { memo: inst_memo },
+        qc_summary(99, 7u8, 30, 0u8, [], [], []),
+    )
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: const_lin },
+        qc_summary(3, 0u8, 40, 0u8, [], [], []),
+    )
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: dead_lin },
+        qc_summary(4, 9u8, 50, 0u8, [], [], []),
+    )
+
+    let plan = qc_walk(stelc.query.RootSpec.Main { entry: main_lin }, "x86_64-unknown-linux-gnu", table)
+    assert plan.nodes.len() == 4
+    assert plan.test_cones.len() == 0
+    for e in plan.nodes {
+        assert !(e.node == stelc.query.CloseNode.Member { def: dead_lin })
+    }
+}
+
+test "q_close: only paths through the VM string allocator can skip its host probes" {
+    let table = qc_empty_table()
+    let alloc = qc_lin(1)
+    let mixed = qc_lin(2)
+    let spoof = qc_lin(3)
+    let missing = qc_lin(4)
+    let cap = qc_lin(5)
+    let probe = qc_lin(6)
+    let fake = qc_lin(7)
+    let target = "aarch64-apple-darwin"
+    table.summaries.insert(.Member { def: alloc }, qc_summary(1, 0, 1, 0, [.Concrete { def: cap }], [], []))
+    table.summaries.insert(.Member { def: mixed }, qc_summary(2, 0, 2, 0, [.Concrete { def: cap }, .Concrete { def: probe }], [], []))
+    table.summaries.insert(.Member { def: spoof }, qc_summary(3, 0, 3, 0, [.Concrete { def: fake }], [], []))
+    let builder = qc_summary(5, 0, 5, UNIT_FLAG_PROCESS, [.Concrete { def: probe }], [], [])
+    builder.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.str_with_capacity"))
+    builder.flags.bits = UNIT_FLAG_PROCESS | UNIT_FLAG_VM_STRING_ALLOC
+    table.summaries.insert(.Member { def: cap }, builder.clone())
+    builder.id = stelc.link.unit_id_name(compiler.public_symbol("user:std.rt.str_with_capacity"))
+    builder.flags.bits = UNIT_FLAG_PROCESS
+    table.summaries.insert(.Member { def: fake }, move builder)
+    table.summaries.insert(.Member { def: probe }, qc_summary(6, 0, 6, UNIT_FLAG_CCALL, [], [], []))
+
+    let single = qc_walk(.Tests { tests: [alloc] }, target, table)
+    let cohort = qc_walk(.Tests { tests: [missing, mixed, spoof, alloc] }, target, table)
+    assert single.test_cones[0] == cohort.test_cones[0]
+    assert single.test_cones[0].tier is .TargetPure && single.test_cones[0].purity is .Pure
+    assert single.test_cones[0].target != stelc.zero_hash()
+    for i in 1..4 { assert cohort.test_cones[i].tier is .HostEffectful && cohort.test_cones[i].purity is .Impure }
+    table.summaries.insert(.Member { def: probe }, qc_summary(6, 0, 8, UNIT_FLAG_CCALL, [], [], []))
+    let edited = qc_walk(.Tests { tests: [alloc] }, target, table)
+    assert edited.test_cones[0].cone_obj_digest != single.test_cones[0].cone_obj_digest
+}
+
+test "q_close: VM string allocator preserves independent RunDependent, Sandboxed, and observer tiers" {
+    let table = qc_empty_table()
+    let t_res = qc_lin(1)
+    let t_sbx = qc_lin(2)
+    let t_rd = qc_lin(3)
+    let t_obs = qc_lin(4)
+    let t_rt = qc_lin(5)
+    let t_bare = qc_lin(6)
+    let t_rd_only = qc_lin(7)
+    let reserve = qc_lin(10)
+    let bare_alloc = qc_lin(11)
+    let inner_rd = qc_lin(12)
+    let sbx_leaf = qc_lin(13)
+    let rd_leaf = qc_lin(14)
+    let str_cap_obs = qc_lin(15)
+    let target = "x86_64-unknown-linux-gnu"
+
+    // `str_reserve` carries its own PROCESS/RUN_DEPENDENT bits and calls an internal RUN_DEPENDENT helper.
+    let res = qc_summary(10, 0, 10, UNIT_FLAG_PROCESS | UNIT_FLAG_RUN_DEPENDENT | UNIT_FLAG_VM_STRING_ALLOC, [.Concrete { def: inner_rd }], [], [])
+    res.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.str_reserve"))
+    table.summaries.insert(.Member { def: reserve }, move res)
+    // Bare `UNIT_FLAG_VM_STRING_ALLOC` without PROCESS still floors at TargetPure, never Pure.
+    let bare = qc_summary(11, 0, 11, UNIT_FLAG_VM_STRING_ALLOC, [], [], [])
+    bare.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.str_with_capacity"))
+    table.summaries.insert(.Member { def: bare_alloc }, move bare)
+    table.summaries.insert(.Member { def: inner_rd }, qc_summary(12, 0, 12, UNIT_FLAG_RUN_DEPENDENT, [], [], []))
+    table.summaries.insert(.Member { def: sbx_leaf }, qc_summary(13, 0, 13, UNIT_FLAG_SANDBOX_CAP, [], [], []))
+    table.summaries.insert(.Member { def: rd_leaf }, qc_summary(14, 0, 14, UNIT_FLAG_RUN_DEPENDENT, [], [], []))
+    // `std.rt.str_cap` uses `CellStore`, so it stays `UNIT_FLAG_PROCESS` (`HostEffectful`).
+    table.summaries.insert(.Member { def: str_cap_obs }, qc_summary(15, 0, 15, UNIT_FLAG_PROCESS, [], [], []))
+
+    let c_res = CalleeEdge.Concrete { def: reserve }
+    table.summaries.insert(.Member { def: t_res }, qc_summary(1, 0, 1, 0, [c_res.clone()], [], []))
+    table.summaries.insert(.Member { def: t_sbx }, qc_summary(2, 0, 2, 0, [c_res.clone(), .Concrete { def: sbx_leaf }], [], []))
+    table.summaries.insert(.Member { def: t_rd }, qc_summary(3, 0, 3, 0, [c_res.clone(), .Concrete { def: rd_leaf }], [], []))
+    table.summaries.insert(.Member { def: t_obs }, qc_summary(4, 0, 4, 0, [c_res.clone(), .Concrete { def: str_cap_obs }], [], []))
+    table.summaries.insert(.Member { def: t_rt }, qc_summary(5, 0, 5, 0, [c_res, .Runtime { sym: 0 }], [], []))
+    table.summaries.insert(.Member { def: t_bare }, qc_summary(6, 0, 6, 0, [.Concrete { def: bare_alloc }], [], []))
+    table.summaries.insert(.Member { def: t_rd_only }, qc_summary(7, 0, 7, 0, [.Concrete { def: rd_leaf }], [], []))
+
+    let roots: Vec<stelc.ingest.Lineage> = [t_res, t_sbx, t_rd, t_obs, t_rt, t_bare, t_rd_only]
+    let cohort = qc_walk(.Tests { tests: roots.clone() }, target, table)
+    for i in 0..roots.len() {
+        let one = qc_walk(.Tests { tests: [roots[i]] }, target, table)
+        assert one.test_cones[0] == cohort.test_cones[i]
+        let expected = TestConeSpec.of(cohort.test_cones[i].tier, target, roots[i], cohort.test_cones[i].cone_obj_digest)
+        assert cohort.test_cones[i] == expected
+    }
+    assert cohort.test_cones[0].tier is .TargetPure && cohort.test_cones[0].purity is .Pure
+    assert cohort.test_cones[1].tier is .Sandboxed && cohort.test_cones[1].purity is .Pure
+    assert cohort.test_cones[2].tier is .RunDependent && cohort.test_cones[2].purity is .Impure
+    assert cohort.test_cones[3].tier is .HostEffectful && cohort.test_cones[3].purity is .Impure
+    assert cohort.test_cones[4].tier is .HostEffectful && cohort.test_cones[4].purity is .Impure
+    assert cohort.test_cones[5].tier is .TargetPure && cohort.test_cones[5].purity is .Pure
+    assert cohort.test_cones[6].tier is .RunDependent && cohort.test_cones[6].purity is .Impure
+}
+
+test "q_close: audited engine-bound edges mask only exact guarded RunDependent callees" {
+    let table = qc_empty_table()
+    let eb_bits = UNIT_FLAG_TARGET_ABI | UNIT_FLAG_ENGINE_BOUND
+    let target = "x86_64-unknown-linux-gnu"
+    let named: Vec<(u64, str, u8, Vec<u64>)> = [
+        (20, "std.enc.push_hex_in", eb_bits, [22]),
+        (21, "std.rt.str_zeroize", eb_bits, [23]),
+        (22, "std.rt.str_spare_begin", UNIT_FLAG_RUN_DEPENDENT, [24]),
+        (23, "std.rt.str_volatile_zero_span", UNIT_FLAG_RUN_DEPENDENT, []),
+        (24, "std.rt.str_reserve", UNIT_FLAG_PROCESS | UNIT_FLAG_VM_STRING_ALLOC, [32]),
+        (25, "std.sort_unstable_u64_kind", eb_bits, [26]),
+        (26, "std.sort_u64_msd_inplace", UNIT_FLAG_RUN_DEPENDENT, [27]),
+        (27, "std.sort_u64_ins_raw", UNIT_FLAG_RUN_DEPENDENT, []),
+        (28, "user:std.enc.push_hex_in", eb_bits, [22]),
+        // Missing UNIT_FLAG_ENGINE_BOUND (e.g. rejected by stage_inst) never masks an edge.
+        (29, "std.enc.push_hex_in", UNIT_FLAG_TARGET_ABI, [22]),
+        // HostEffectful, std.rt RunDependent boundary, and unmasked RunDependent callees stay visible.
+        (30, "std.enc.push_base64", eb_bits, [32]),
+        (31, "std.enc.push_base64", eb_bits, [22, 33]),
+        (32, "app.ccall", UNIT_FLAG_CCALL, []),
+        (33, "std.rt.det_sched_dispatch", UNIT_FLAG_CCALL | UNIT_FLAG_PROCESS, []),
+        (34, "std.enc.push_base64", eb_bits, [22, 35]),
+        (35, "std.rt.vec_backing", UNIT_FLAG_RUN_DEPENDENT, []),
+        (36, "app.sbx", UNIT_FLAG_SANDBOX_CAP, []),
+        (37, "std.sort_unstable_str_msd", eb_bits, [38, 39]),
+        (38, "std.sort_str_ins_raw", UNIT_FLAG_RUN_DEPENDENT, []),
+        (39, "std.sl_str_word_bucket", UNIT_FLAG_RUN_DEPENDENT, []),
+        // std.rt RunDependent boundaries reached beneath a masked callee stay unmasked.
+        (40, "std.enc.push_hex_in", eb_bits, [41]),
+        (41, "std.rt.str_spare_begin", UNIT_FLAG_RUN_DEPENDENT, [33]),
+        (42, "std.sort_unstable_u64_kind", eb_bits, [43]),
+        (43, "std.sort_u64_msd_inplace", UNIT_FLAG_RUN_DEPENDENT, [44]),
+        (44, "std.rt.ScratchU64.new", UNIT_FLAG_CCALL | UNIT_FLAG_PROCESS, []),
+    ]
+    for (id, sym, flags, deps) in named {
+        let edges: Vec<CalleeEdge> = [.Concrete { def: qc_lin(d) } for d in deps]
+        let s = qc_summary(id, 0, id, flags, edges, [], [])
+        s.id = stelc.link.unit_id_name(compiler.public_symbol(sym))
+        table.summaries.insert(.Member { def: qc_lin(id) }, move s)
+    }
+    let cases: Vec<(u64, Vec<u64>, TestTier, TestPurity)> = [
+        (1, [20], .TargetPure, .Pure),          // push_hex_in -> str_spare_begin -> str_reserve
+        (2, [21], .TargetPure, .Pure),          // str_zeroize -> str_volatile_zero_span
+        (3, [25], .TargetPure, .Pure),          // sort_unstable_u64_kind -> sort_u64_msd_inplace
+        (4, [37], .TargetPure, .Pure),          // sort_unstable_str_msd -> sort_str_ins_raw + bucket
+        (5, [22], .RunDependent, .Impure),      // direct str_spare_begin
+        (6, [27], .RunDependent, .Impure),      // direct sort_u64_ins_raw
+        (7, [20, 22], .RunDependent, .Impure),  // push_hex_in plus direct str_spare_begin
+        (8, [20, 36], .Sandboxed, .Pure),       // push_hex_in plus sandbox cap
+        (9, [28], .RunDependent, .Impure),      // spoofed user:std.enc.push_hex_in
+        (10, [29], .RunDependent, .Impure),     // unflagged push_hex_in -> str_spare_begin
+        (11, [30], .HostEffectful, .Impure),    // push_base64 -> ccall
+        (12, [31], .RunDependent, .Impure),     // push_base64 -> det_sched_dispatch (not masked)
+        (13, [34], .RunDependent, .Impure),     // push_base64 -> vec_backing (not masked)
+        (14, [40], .RunDependent, .Impure),     // push_hex_in -> str_spare_begin -> det_sched_dispatch
+        (15, [42], .RunDependent, .Impure),     // sort_unstable_u64_kind -> sort_u64_msd_inplace -> ScratchU64.new
+    ]
+    let roots: Vec<stelc.ingest.Lineage> = []
+    for (tid, deps, _tier, _purity) in cases {
+        let edges: Vec<CalleeEdge> = [.Concrete { def: qc_lin(d) } for d in deps]
+        table.summaries.insert(.Member { def: qc_lin(tid) }, qc_summary(tid, 0, tid, 0, edges, [], []))
+        roots.push(qc_lin(tid))
+    }
+    let cohort = qc_walk(.Tests { tests: roots.clone() }, target, table)
+    for i in 0..cases.len() {
+        let one = qc_walk(.Tests { tests: [roots[i]] }, target, table)
+        assert one.test_cones[0] == cohort.test_cones[i]
+        assert cohort.test_cones[i].tier == cases[i].2 && cohort.test_cones[i].purity == cases[i].3
+    }
+    // Every cone crossing a masked edge is marked engine_bound; direct raw sort cones are not.
+    let eb = close_test_engine_bound(cohort.nodes, roots)
+    assert eb[0] && eb[1] && eb[2] && eb[3] && eb[7] && !eb[5]
+}
+
+test "q_close: scratch boundaries downgrade only to uncached RunDependent" {
+    let table = qc_empty_table()
+    let t_scratch = qc_lin(1)
+    let t_sandbox = qc_lin(2)
+    let t_str = qc_lin(3)
+    let t_mixed = qc_lin(4)
+    let t_rt = qc_lin(5)
+    let t_spoof = qc_lin(6)
+    let t_missing = qc_lin(7)
+    let t_pure = qc_lin(8)
+    let scratch = qc_lin(9)
+    let mmap_leaf = qc_lin(10)
+    let fake = qc_lin(11)
+    let sb_leaf = qc_lin(12)
+    let str_alloc = qc_lin(13)
+    let target = "x86_64-unknown-linux-gnu"
+
+    let s_flags = UNIT_FLAG_PROCESS | UNIT_FLAG_RUN_DEPENDENT | UNIT_FLAG_TARGET_ABI
+    let s_new = qc_summary(9, 0, 9, s_flags, [.Concrete { def: mmap_leaf }], [], [])
+    s_new.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.ScratchU64.new"))
+    table.summaries.insert(.Member { def: scratch }, s_new.clone())
+    s_new.id = stelc.link.unit_id_name(compiler.public_symbol("user:std.rt.ScratchU64.new"))
+    table.summaries.insert(.Member { def: fake }, move s_new)
+    let ml = qc_summary(10, 0, 10, UNIT_FLAG_CCALL, [], [], [])
+    table.summaries.insert(.Member { def: mmap_leaf }, ml)
+    let sl = qc_summary(12, 0, 12, UNIT_FLAG_SANDBOX_CAP, [], [], [])
+    table.summaries.insert(.Member { def: sb_leaf }, sl)
+    let sa_flags = UNIT_FLAG_PROCESS | UNIT_FLAG_VM_STRING_ALLOC
+    let sa = qc_summary(13, 0, 13, sa_flags, [.Concrete { def: mmap_leaf }], [], [])
+    sa.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.str_with_capacity"))
+    table.summaries.insert(.Member { def: str_alloc }, move sa)
+
+    let c_sc = CalleeEdge.Concrete { def: scratch }
+    let s1 = qc_summary(1, 0, 1, 0, [c_sc.clone()], [], [])
+    let s2 = qc_summary(2, 0, 2, 0, [c_sc.clone(), .Concrete { def: sb_leaf }], [], [])
+    let s3 = qc_summary(3, 0, 3, 0, [c_sc.clone(), .Concrete { def: str_alloc }], [], [])
+    let s4 = qc_summary(4, 0, 4, 0, [c_sc.clone(), .Concrete { def: mmap_leaf }], [], [])
+    let s5 = qc_summary(5, 0, 5, 0, [c_sc, .Runtime { sym: 0 }], [], [])
+    let s6 = qc_summary(6, 0, 6, 0, [.Concrete { def: fake }], [], [])
+    let s8 = qc_summary(8, 0, 8, 0, [], [], [])
+    table.summaries.insert(.Member { def: t_scratch }, s1)
+    table.summaries.insert(.Member { def: t_sandbox }, s2)
+    table.summaries.insert(.Member { def: t_str }, s3)
+    table.summaries.insert(.Member { def: t_mixed }, s4)
+    table.summaries.insert(.Member { def: t_rt }, s5)
+    table.summaries.insert(.Member { def: t_spoof }, s6)
+    table.summaries.insert(.Member { def: t_pure }, s8)
+
+    let single = qc_walk(.Tests { tests: [t_scratch] }, target, table)
+    let cohort = qc_walk(
+        .Tests { tests: [t_scratch, t_sandbox, t_str, t_mixed, t_rt, t_spoof, t_missing, t_pure] },
+        target,
+        table,
+    )
+    assert single.test_cones[0] == cohort.test_cones[0]
+    assert cohort.test_cones[0].tier is .RunDependent
+    assert cohort.test_cones[0].purity is .Impure
+    assert cohort.test_cones[0].target != stelc.zero_hash()
+    assert cohort.test_cones[1].tier is .RunDependent
+    assert cohort.test_cones[2].tier is .RunDependent
+    assert cohort.test_cones[3].tier is .HostEffectful
+    assert cohort.test_cones[4].tier is .HostEffectful
+    assert cohort.test_cones[5].tier is .HostEffectful
+    assert cohort.test_cones[6].tier is .HostEffectful
+    assert cohort.test_cones[7].tier is .Pure
+    assert cohort.test_cones[7].purity is .Pure
+    assert cohort.test_cones[7].target == stelc.zero_hash()
+
+    let ml2 = qc_summary(10, 0, 88, UNIT_FLAG_CCALL, [], [], [])
+    table.summaries.insert(.Member { def: mmap_leaf }, ml2)
+    let edited = qc_walk(.Tests { tests: [t_scratch] }, target, table)
+    assert edited.test_cones[0].cone_obj_digest != single.test_cones[0].cone_obj_digest
+}
+
+test "q_close: blocking boundaries downgrade only to uncached RunDependent" {
+    let table = qc_empty_table()
+    let t_enter = qc_lin(1)
+    let t_exit = qc_lin(2)
+    let t_pair = qc_lin(3)
+    let t_mixed = qc_lin(4)
+    let t_rt = qc_lin(5)
+    let t_spoof = qc_lin(6)
+    let t_pure = qc_lin(7)
+    let enter_def = qc_lin(8)
+    let exit_def = qc_lin(9)
+    let hook_leaf = qc_lin(10)
+    let fake_enter = qc_lin(11)
+    let target = "x86_64-unknown-linux-gnu"
+
+    let b_flags = UNIT_FLAG_PROCESS | UNIT_FLAG_TARGET_ABI
+    let s_enter = qc_summary(8, 0, 8, b_flags, [.Concrete { def: hook_leaf }], [], [])
+    s_enter.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.enter_blocking"))
+    table.summaries.insert(.Member { def: enter_def }, s_enter.clone())
+    s_enter.id = stelc.link.unit_id_name(compiler.public_symbol("user:std.rt.enter_blocking"))
+    table.summaries.insert(.Member { def: fake_enter }, move s_enter)
+    // `s_exit` carries zero own host flags so `.HostEffectful` enters only through `hook_leaf`.
+    let s_exit = qc_summary(9, 0, 9, 0, [.Concrete { def: hook_leaf }], [], [])
+    s_exit.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.exit_blocking"))
+    table.summaries.insert(.Member { def: exit_def }, move s_exit)
+    table.summaries.insert(.Member { def: hook_leaf }, qc_summary(10, 0, 10, UNIT_FLAG_CCALL, [], [], []))
+
+    let c_enter = CalleeEdge.Concrete { def: enter_def }
+    let c_exit = CalleeEdge.Concrete { def: exit_def }
+    table.summaries.insert(.Member { def: t_enter }, qc_summary(1, 0, 1, 0, [c_enter.clone()], [], []))
+    table.summaries.insert(.Member { def: t_exit }, qc_summary(2, 0, 2, 0, [c_exit.clone()], [], []))
+    table.summaries.insert(.Member { def: t_pair }, qc_summary(3, 0, 3, 0, [c_enter.clone(), c_exit.clone()], [], []))
+    table.summaries.insert(.Member { def: t_mixed }, qc_summary(4, 0, 4, 0, [c_enter.clone(), c_exit, .Concrete { def: hook_leaf }], [], []))
+    table.summaries.insert(.Member { def: t_rt }, qc_summary(5, 0, 5, 0, [c_enter, .Runtime { sym: 0 }], [], []))
+    table.summaries.insert(.Member { def: t_spoof }, qc_summary(6, 0, 6, 0, [.Concrete { def: fake_enter }], [], []))
+    table.summaries.insert(.Member { def: t_pure }, qc_summary(7, 0, 7, 0, [], [], []))
+
+    let single = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    let cohort = qc_walk(.Tests { tests: [t_enter, t_exit, t_pair, t_mixed, t_rt, t_spoof, t_pure] }, target, table)
+    assert single.test_cones[0] == cohort.test_cones[2]
+    for i in 0..3 {
+        assert cohort.test_cones[i].tier is .RunDependent
+        assert !cohort.test_cones[i].tier.cacheable()
+        assert cohort.test_cones[i].purity is .Impure
+        assert cohort.test_cones[i].target != stelc.zero_hash()
+    }
+    assert cohort.test_cones[3].tier is .HostEffectful
+    assert cohort.test_cones[4].tier is .HostEffectful
+    assert cohort.test_cones[5].tier is .HostEffectful
+    assert cohort.test_cones[6].tier is .Pure
+
+    table.summaries.insert(.Member { def: hook_leaf }, qc_summary(10, 0, 99, UNIT_FLAG_CCALL, [], [], []))
+    let edited_leaf = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    assert edited_leaf.test_cones[0].cone_obj_digest != single.test_cones[0].cone_obj_digest
+    let s_enter2 = qc_summary(8, 0, 88, b_flags, [.Concrete { def: hook_leaf }], [], [])
+    s_enter2.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.enter_blocking"))
+    table.summaries.insert(.Member { def: enter_def }, move s_enter2)
+    let edited_enter = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    assert edited_enter.test_cones[0].cone_obj_digest != edited_leaf.test_cones[0].cone_obj_digest
+}
+
+test "q_close: lockdep and det_sched dispatch boundaries downgrade only to uncached RunDependent" {
+    let table = qc_empty_table()
+    let t_ld = qc_lin(1)
+    let t_det = qc_lin(2)
+    let t_pair = qc_lin(3)
+    let t_direct_run = qc_lin(4)
+    let t_mixed = qc_lin(5)
+    let t_rt = qc_lin(6)
+    let t_spoof_ld = qc_lin(7)
+    let t_spoof_det = qc_lin(8)
+    let t_pure = qc_lin(9)
+    let ld_def = qc_lin(10)
+    let ld_run_def = qc_lin(11)
+    let det_def = qc_lin(12)
+    let fake_ld = qc_lin(13)
+    let fake_det = qc_lin(14)
+    let target = "x86_64-unknown-linux-gnu"
+
+    let ld_flags = UNIT_FLAG_PROCESS | UNIT_FLAG_TARGET_ABI
+    let s_ld = qc_summary(10, 0, 10, ld_flags, [.Concrete { def: ld_run_def }], [], [])
+    s_ld.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.lockdep_dispatch"))
+    table.summaries.insert(.Member { def: ld_def }, s_ld.clone())
+    s_ld.id = stelc.link.unit_id_name(compiler.public_symbol("user:std.rt.lockdep_dispatch"))
+    table.summaries.insert(.Member { def: fake_ld }, move s_ld)
+
+    let s_run = qc_summary(11, 0, 11, UNIT_FLAG_CCALL, [], [], [])
+    s_run.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.lockdep_dispatch_run"))
+    table.summaries.insert(.Member { def: ld_run_def }, move s_run)
+
+    // `det_sched_dispatch` holds its own indirect `DetHookCall.call` (`UNIT_FLAG_CCALL`) behind
+    // its `std.perf.steps() != 0` guard.
+    let det_flags = UNIT_FLAG_CCALL | UNIT_FLAG_PROCESS | UNIT_FLAG_TARGET_ABI
+    let s_det = qc_summary(12, 0, 12, det_flags, [], [], [])
+    s_det.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.det_sched_dispatch"))
+    table.summaries.insert(.Member { def: det_def }, s_det.clone())
+    s_det.id = stelc.link.unit_id_name(compiler.public_symbol("user:std.rt.det_sched_dispatch"))
+    table.summaries.insert(.Member { def: fake_det }, move s_det)
+
+    let c_ld = CalleeEdge.Concrete { def: ld_def }
+    let c_det = CalleeEdge.Concrete { def: det_def }
+    let c_run = CalleeEdge.Concrete { def: ld_run_def }
+    table.summaries.insert(.Member { def: t_ld }, qc_summary(1, 0, 1, 0, [c_ld.clone()], [], []))
+    table.summaries.insert(.Member { def: t_det }, qc_summary(2, 0, 2, 0, [c_det.clone()], [], []))
+    table.summaries.insert(.Member { def: t_pair }, qc_summary(3, 0, 3, 0, [c_ld.clone(), c_det.clone()], [], []))
+    table.summaries.insert(.Member { def: t_direct_run }, qc_summary(4, 0, 4, 0, [c_run.clone()], [], []))
+    table.summaries.insert(.Member { def: t_mixed }, qc_summary(5, 0, 5, 0, [c_ld.clone(), c_det, c_run], [], []))
+    table.summaries.insert(.Member { def: t_rt }, qc_summary(6, 0, 6, 0, [c_ld, .Runtime { sym: 0 }], [], []))
+    table.summaries.insert(.Member { def: t_spoof_ld }, qc_summary(7, 0, 7, 0, [.Concrete { def: fake_ld }], [], []))
+    table.summaries.insert(.Member { def: t_spoof_det }, qc_summary(8, 0, 8, 0, [.Concrete { def: fake_det }], [], []))
+    table.summaries.insert(.Member { def: t_pure }, qc_summary(9, 0, 9, 0, [], [], []))
+
+    let single = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    let cohort = qc_walk(
+        .Tests { tests: [t_ld, t_det, t_pair, t_direct_run, t_mixed, t_rt, t_spoof_ld, t_spoof_det, t_pure] },
+        target, table,
+    )
+    assert single.test_cones[0] == cohort.test_cones[2]
+    for i in 0..3 {
+        assert cohort.test_cones[i].tier is .RunDependent
+        assert !cohort.test_cones[i].tier.cacheable()
+        assert cohort.test_cones[i].purity is .Impure
+        assert cohort.test_cones[i].target != stelc.zero_hash()
+    }
+    for i in 3..8 {
+        assert cohort.test_cones[i].tier is .HostEffectful
+    }
+    assert cohort.test_cones[8].tier is .Pure
+
+    let s_run2 = qc_summary(11, 0, 99, UNIT_FLAG_CCALL, [], [], [])
+    s_run2.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.lockdep_dispatch_run"))
+    table.summaries.insert(.Member { def: ld_run_def }, move s_run2)
+    let edited_run = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    assert edited_run.test_cones[0].cone_obj_digest != single.test_cones[0].cone_obj_digest
+
+    let s_ld2 = qc_summary(10, 0, 77, ld_flags, [.Concrete { def: ld_run_def }], [], [])
+    s_ld2.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.lockdep_dispatch"))
+    table.summaries.insert(.Member { def: ld_def }, move s_ld2)
+    let edited_ld = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    assert edited_ld.test_cones[0].cone_obj_digest != edited_run.test_cones[0].cone_obj_digest
+
+    let s_det2 = qc_summary(12, 0, 88, det_flags, [], [], [])
+    s_det2.id = stelc.link.unit_id_name(compiler.public_symbol("std.rt.det_sched_dispatch"))
+    table.summaries.insert(.Member { def: det_def }, move s_det2)
+    let edited_det = qc_walk(.Tests { tests: [t_pair] }, target, table)
+    assert edited_det.test_cones[0].cone_obj_digest != edited_ld.test_cones[0].cone_obj_digest
+}
+
+test "q_close: test cones isolate purity and cone_obj_digest across sibling tests" {
+    let table = qc_empty_table()
+    let t_pure = qc_lin(10)
+    let t_impure = qc_lin(20)
+    let helper_io = qc_lin(30)
+    table.summaries.insert(stelc.query.CloseNode.Member { def: t_pure }, qc_summary(10, 0u8, 1000, 0u8, [], [], []))
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: t_impure },
+        qc_summary(20, 1u8, 2000, 0u8, [stelc.query.CalleeEdge.Concrete { def: helper_io }], [], []),
+    )
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: helper_io },
+        qc_summary(30, 2u8, 3000, stelc.query.UNIT_FLAG_PROCESS, [], [], []),
+    )
+
+    let plan1 = qc_walk(
+        stelc.query.RootSpec.Tests { tests: [t_impure, t_pure] }, "x86_64-unknown-linux-gnu", table,
+    )
+    assert plan1.test_cones.len() == 2
+    let pure_cone1 = plan1.test_cones[0]
+    let impure_cone1 = plan1.test_cones[1]
+    assert pure_cone1.test_def == t_pure && pure_cone1.purity == stelc.query.TestPurity.Pure
+    assert impure_cone1.test_def == t_impure && impure_cone1.purity == stelc.query.TestPurity.Impure
+
+    table.summaries.insert(
+        stelc.query.CloseNode.Member { def: helper_io },
+        qc_summary(30, 2u8, 3001, stelc.query.UNIT_FLAG_PROCESS, [], [], []),
+    )
+    let plan2 = qc_walk(stelc.query.RootSpec.Tests { tests: [t_pure, t_impure] }, "x86_64-unknown-linux-gnu", table)
+    assert plan2.test_cones[0].cone_obj_digest.eq(pure_cone1.cone_obj_digest)
+    assert !plan2.test_cones[1].cone_obj_digest.eq(impure_cone1.cone_obj_digest)
+}
+
+test "q_close: test_cone_digest is order-free and is exactly the close's cone_obj_digest" {
+    let table = qc_empty_table()
+    let t = qc_lin(41)
+    let a = qc_lin(42)
+    let lay = qc_lin(43)
+    table.summaries.insert(stelc.query.CloseNode.Member { def: t }, qc_summary(41, 0u8, 4100, 0u8, [stelc.query.CalleeEdge.Concrete { def: a }], [], [lay]))
+    table.summaries.insert(stelc.query.CloseNode.Member { def: a }, qc_summary(42, 1u8, 4200, 0u8, [], [], []))
+    table.layout_digests.insert(lay, qc_hash(4300))
+    let plan = qc_walk(stelc.query.RootSpec.Tests { tests: [t] }, "x86_64-unknown-linux-gnu", table)
+    let bfs = stelc.query.test_cone_digest([(qc_unit_id(42), qc_hash(4200)), (qc_unit_id(41), qc_hash(4100))], [(lay, qc_hash(4300))])
+    let sorted = stelc.query.test_cone_digest([(qc_unit_id(41), qc_hash(4100)), (qc_unit_id(42), qc_hash(4200))], [(lay, qc_hash(4300))])
+    assert bfs.eq(sorted)
+    assert plan.test_cones.len() == 1 && plan.test_cones[0].cone_obj_digest.eq(bfs)
+}
+
+/// The per-test cone builder this file's bitset pass replaced, kept as the oracle: one
+/// `close_reach` per test, keys gathered and sorted by `test_cone_digest`; a test with no node is host-effectful.
+priv fn qc_reference_cones(roots: stelc.query.RootSpec, target: str, nodes: Vec<stelc.query.ClosedNodeEntry>, layout_digests: Map<stelc.ingest.Lineage, stelc.Hash>) -> Vec<stelc.query.TestConeSpec> {
+    let out: Vec<stelc.query.TestConeSpec> = Vec.new()
+    let tests = match roots {
+        stelc.query.RootSpec.Main { .. } => Vec.new<stelc.ingest.Lineage>()
+        stelc.query.RootSpec.Tests { tests } => close_sort_lineages(tests)
+    }
+    let summaries: Map<stelc.query.CloseNode, stelc.query.UnitSummary> = Map.new()
+    let at: Map<stelc.query.CloseNode, u64> = Map.new()
+    for i in 0..nodes.len() { summaries.insert(nodes[i].node, nodes[i].summary.clone()); at.insert(nodes[i].node, i) }
+    for t in tests {
+        let reach = stelc.query.close_reach([.Member { def: t }], summaries)
+        let units: Vec<(stelc.link.UnitId, stelc.Hash)> = Vec.new()
+        let layers: Vec<(stelc.ingest.Lineage, stelc.Hash)> = Vec.new()
+        let tier: stelc.query.TestTier = stelc.query.TestTier.Pure
+        let calls_rt: bool = false
+        for n in reach.items() {
+            if at.lookup(n) is Option.Some(i) {
+                let s = nodes[i].summary
+                units.push((s.id, s.unit_digest))
+                tier = tier.worst(stelc.query.TestTier.from_flags(s.flags.bits))
+                for e in s.callees {
+                    if e is stelc.query.CalleeEdge.Runtime { .. } { calls_rt = true }
+                }
+                for l in s.layouts {
+                    if layout_digests.lookup(l) is Option.Some(d) { layers.push((l, d)) }
+                }
+            }
+        }
+        if !at.contains(stelc.query.CloseNode.Member { def: t }) || calls_rt { tier = stelc.query.TestTier.HostEffectful }
+        out.push(stelc.query.TestConeSpec.of(tier, target, t, stelc.query.test_cone_digest(units, layers)))
+    }
+    out
+}
+
+/// The index of `lin`'s cone in `cones`.
+priv fn qc_cone_index(cones: Vec<stelc.query.TestConeSpec>, lin: stelc.ingest.Lineage) -> Option<u64> {
+    for i in 0..cones.len() {
+        if cones[i].test_def == lin { break Option.Some(i) }
+    } else {
+        Option<u64>.None
+    }
+}
+
+priv fn qc_same_cones(a: Vec<stelc.query.TestConeSpec>, b: Vec<stelc.query.TestConeSpec>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i].test_def == b[i].test_def) || !a[i].cone_obj_digest.eq(b[i].cone_obj_digest) || a[i].tier.rank() != b[i].tier.rank() || !a[i].target.eq(b[i].target) { return false }
+    }
+    true
+}
+
+/// 300 units in call cycles of every length, `Inst` and const edges, edges to units the plan never
+/// holds, shared, repeated and undigested layouts, every flag tier, and a test with no unit: the
+/// one bottom-up bitset pass answers each test's cone byte for byte as the per-test walk did.
+test "q_close: bitset test cones are byte-identical to the per-test reach walk" {
+    let table = qc_empty_table()
+    let n: u64 = 300
+    for k in 0..5 { if k != 3 { table.layout_digests.insert(qc_lin(9000 + k), qc_hash(9100 + k)) } }
+    for i in 0..n {
+        let callees: Vec<stelc.query.CalleeEdge> = [stelc.query.CalleeEdge.Concrete { def: qc_lin(1000 + (i * 7 + 3) % n) }, stelc.query.CalleeEdge.Concrete { def: qc_lin(1000 + (i * 13 + 5) % n) }]
+        if i % 4 == 0 { callees.push(stelc.query.CalleeEdge.Inst { req: stelc.query.InstReq { memo: qc_hash(5000 + i % 17), template: qc_lin(1000 + i), op: Option<u32>.None, args_pack: [] } }) }
+        if i % 9 == 0 { callees.push(stelc.query.CalleeEdge.Concrete { def: qc_lin(80000 + i) }) }
+        if i % 11 == 0 { callees.push(stelc.query.CalleeEdge.Runtime { sym: 3u16 }) }
+        let consts: Vec<stelc.ingest.Lineage> = if i % 3 == 0 { [qc_lin(1000 + (i * 5 + 1) % n)] } else { [] }
+        let layouts: Vec<stelc.ingest.Lineage> = [qc_lin(9000 + i % 5)]
+        if i % 5 == 0 { layouts.push(qc_lin(9000 + i % 5)); layouts.push(qc_lin(9002)) }
+        let flags: u8 = if i % 97 == 0 { stelc.query.UNIT_FLAG_PROCESS } else if i % 31 == 0 { stelc.query.UNIT_FLAG_SANDBOX_CAP } else if i % 23 == 0 { stelc.query.UNIT_FLAG_TARGET_ABI } else { 0u8 }
+        table.summaries.insert(stelc.query.CloseNode.Member { def: qc_lin(1000 + i) }, qc_summary(1000 + i, (i % 128).to_u8(), 20000 + i, flags, callees, consts, layouts))
+    }
+    for m in 0..17 {
+        table.summaries.insert(stelc.query.CloseNode.Inst { memo: qc_hash(5000 + m) }, qc_summary(6000 + m, 1u8, 7000 + m, 0u8, [stelc.query.CalleeEdge.Concrete { def: qc_lin(1000 + (m * 19) % n) }], [], [qc_lin(9004)]))
+    }
+    for t in 0..12 {
+        table.summaries.insert(stelc.query.CloseNode.Member { def: qc_lin(500 + t) }, qc_summary(500 + t, 2u8, 600 + t, 0u8, [stelc.query.CalleeEdge.Concrete { def: qc_lin(1000 + (t * 37) % n) }], [], [qc_lin(9001)]))
+    }
+    table.summaries.insert(stelc.query.CloseNode.Member { def: qc_lin(520) }, qc_summary(520, 2u8, 620, 0u8, [], [], []))
+    let tests: Vec<stelc.ingest.Lineage> = [qc_lin(500 + t) for t in 0..12]
+    tests.push(qc_lin(520))
+    tests.push(qc_lin(530))
+    tests.push(qc_lin(503))
+    let plan = qc_walk(
+        stelc.query.RootSpec.Tests { tests: tests.clone() }, "x86_64-unknown-linux-gnu", table,
+    )
+    assert plan.test_cones.len() == 14
+    let want = qc_reference_cones(
+        plan.roots, "x86_64-unknown-linux-gnu", plan.nodes, table.layout_digests,
+    )
+    assert qc_same_cones(plan.test_cones, want)
+    let empty_layouts = Map.new<stelc.ingest.Lineage, stelc.Hash>()
+    let no_layout = qc_reference_cones(
+        plan.roots, "x86_64-unknown-linux-gnu", plan.nodes, empty_layouts,
+    )
+    assert !qc_same_cones(plan.test_cones, no_layout)
+    let isolated = qc_walk(
+        stelc.query.RootSpec.Tests { tests: [qc_lin(520), qc_lin(530)] },
+        "x86_64-unknown-linux-gnu", table,
+    )
+    let iso_want = qc_reference_cones(
+        isolated.roots, "x86_64-unknown-linux-gnu", isolated.nodes, table.layout_digests,
+    )
+    assert qc_same_cones(isolated.test_cones, iso_want)
+    let none = stelc.query.test_cone_digest([], [])
+    assert isolated.test_cones[1].test_def == qc_lin(530) && isolated.test_cones[1].cone_obj_digest.eq(none)
+}
+
+/// A unit that names a runtime symbol (`CalleeEdge.Runtime`) calls a body no cone digest holds: the
+/// runtime's own units are not reachable nodes, so editing `std/rt_*.stelc` would leave the
+/// cone unchanged and a cached native `Key.TestVerdict` would run a stale pass. Such a cone is
+/// host-effectful and never asks that key; a test whose cone names no runtime symbol stays pure.
+test "q_close: a cone that calls the runtime directly is never cached as a pure test" {
+    let table = qc_empty_table()
+    let with_rt = qc_lin(1)
+    let plain = qc_lin(2)
+    let rt_user = qc_lin(3)
+    let leaf = qc_lin(4)
+    table.summaries.insert(stelc.query.CloseNode.Member { def: with_rt }, qc_summary(1, 0u8, 100, 0u8, [stelc.query.CalleeEdge.Concrete { def: rt_user }], [], []))
+    table.summaries.insert(stelc.query.CloseNode.Member { def: plain }, qc_summary(2, 0u8, 200, 0u8, [stelc.query.CalleeEdge.Concrete { def: leaf }], [], []))
+    table.summaries.insert(stelc.query.CloseNode.Member { def: rt_user }, qc_summary(3, 1u8, 300, 0u8, [stelc.query.CalleeEdge.Runtime { sym: 7u16 }, stelc.query.CalleeEdge.Concrete { def: leaf }], [], []))
+    table.summaries.insert(stelc.query.CloseNode.Member { def: leaf }, qc_summary(4, 1u8, 400, 0u8, [], [], []))
+    let plan = qc_walk(
+        stelc.query.RootSpec.Tests { tests: [with_rt, plain] }, "x86_64-unknown-linux-gnu", table,
+    )
+    assert plan.test_cones.len() == 2
+    let Option.Some(i_rt) = qc_cone_index(plan.test_cones, with_rt) else { fail NotFound {} }
+    let Option.Some(i_plain) = qc_cone_index(plan.test_cones, plain) else { fail NotFound {} }
+    assert plan.test_cones[i_rt].tier is stelc.query.TestTier.HostEffectful
+    assert plan.test_cones[i_rt].purity is stelc.query.TestPurity.Impure
+    assert !plan.test_cones[i_rt].tier.cacheable()
+    assert plan.test_cones[i_plain].purity is stelc.query.TestPurity.Pure
+    assert plan.test_cones[i_plain].tier.cacheable()
+    let want = qc_reference_cones(
+        plan.roots, "x86_64-unknown-linux-gnu", plan.nodes, table.layout_digests,
+    )
+    assert qc_same_cones(plan.test_cones, want)
+}
+
+test "q_close: a test the plan holds no node for is host-effectful, never a cached pure cone" {
+    let table = qc_empty_table()
+    let seen_lin = qc_lin(1)
+    let missing_lin = qc_lin(2)
+    table.summaries.insert(stelc.query.CloseNode.Member { def: seen_lin }, qc_summary(1, 0u8, 100, 0u8, [], [], []))
+    let plan = qc_walk(stelc.query.RootSpec.Tests { tests: [seen_lin, missing_lin] }, "x86_64-unknown-linux-gnu", table)
+    assert plan.test_cones.len() == 2
+    for c in plan.test_cones {
+        if c.test_def == seen_lin { assert c.tier is stelc.query.TestTier.Pure && c.tier.cacheable() }
+        else { assert c.tier is stelc.query.TestTier.HostEffectful && !c.tier.cacheable() && c.purity == stelc.query.TestPurity.Impure }
+    }
+}
+
+
+/// `cone_repeat` doubles into `body` after a single reserve so a freshly cleared buffer with zero
+/// spare capacity never traps `bounds_check` when `count >= 2` (and keeps any prior prefix intact).
+test "q_close: cone_repeat appends 0, 1, 2, 3, 7, 16 copies without trapping on a fresh buffer" {
+    let block: Vec<u8> = [((i * 7 + 3) % 251).to_u8() for i in 0..53]
+    let counts: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 7u64, 16u64]
+    for count in counts {
+        let body: Vec<u8> = Vec.new()
+        stelc.query.cone_repeat(mut body, block.view_of(), count)
+        let want: Vec<u8> = Vec.new()
+        for _ in 0..count { want.push_bytes(block.view_of()) }
+        assert body == want
+    }
+    let prefixed: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8]
+    stelc.query.cone_repeat(mut prefixed, block.view_of(), 7u64)
+    let want_pref: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8]
+    for _ in 0..7u64 { want_pref.push_bytes(block.view_of()) }
+    assert prefixed == want_pref
+}
+
+priv fn qc_assert_single_matches_multi(
+    test_roots: Vec<stelc.ingest.Lineage>,
+    sentinel: stelc.ingest.Lineage,
+    target: str,
+    nodes: Vec<stelc.query.ClosedNodeEntry>,
+    layout_digests: Map<stelc.ingest.Lineage, stelc.Hash>,
+) {
+    let single = stelc.query.close_build_test_cones(
+        stelc.query.RootSpec.Tests { tests: test_roots.clone() },
+        target,
+        nodes,
+        layout_digests,
+    )
+    assert single.len() == 1u64
+    let t = test_roots[0]
+    let multi = stelc.query.close_build_test_cones(
+        stelc.query.RootSpec.Tests { tests: [t, sentinel] },
+        target,
+        nodes,
+        layout_digests,
+    )
+    assert multi.len() == 2u64
+    let Option.Some(idx) = qc_cone_index(multi, t) else { assert false; return }
+    assert single[0] == multi[idx]
+    assert stelc_core.packed(single[0]) == stelc_core.packed(multi[idx])
+    let oracle = qc_reference_cones(stelc.query.RootSpec.Tests { tests: [t] }, target, nodes, layout_digests)
+    assert oracle.len() == 1u64 && single[0] == oracle[0]
+}
+
+test "q_close: single-root close_build_test_cones matches multi-root bit-for-bit on acyclic and cyclic graphs" {
+    let target = "x86_64-unknown-linux-gnu"
+    let sentinel = qc_lin(999999)
+
+    // Acyclic DAG with diamond sharing, Inst/const edges, repeated/undigested layouts,
+    // unreachable nodes, and every tier (Pure, TargetPure, Sandboxed, HostEffectful, Runtime).
+    let dag = qc_empty_table()
+    let l1 = qc_lin(8001)
+    let l2 = qc_lin(8002)
+    let l_missing = qc_lin(8003)
+    dag.layout_digests.insert(l1, qc_hash(8101))
+    dag.layout_digests.insert(l2, qc_hash(8102))
+    let inst_m = qc_hash(8201)
+    let t_pure = qc_lin(10)
+    let t_abi = qc_lin(11)
+    let t_sbx = qc_lin(12)
+    let t_rt = qc_lin(13)
+    let mid_a = qc_lin(20)
+    let mid_b = qc_lin(21)
+    let const_c = qc_lin(22)
+    let leaf = qc_lin(23)
+    let dead = qc_lin(24)
+    let rt_leaf = qc_lin(25)
+    let sbx_leaf = qc_lin(26)
+    let abi_leaf = qc_lin(27)
+    dag.summaries.insert(.Member { def: t_pure }, qc_summary(10, 0u8, 100, 0u8, [.Concrete { def: mid_a }, .Concrete { def: mid_b }], [const_c], [l1, l1, l_missing]))
+    dag.summaries.insert(.Member { def: mid_a }, qc_summary(20, 1u8, 200, 0u8, [.Concrete { def: leaf }], [], [l1, l2]))
+    dag.summaries.insert(.Member { def: mid_b }, qc_summary(21, 1u8, 201, 0u8, [.Concrete { def: leaf }, .Inst { req: stelc.query.InstReq { memo: inst_m, template: leaf, op: .None, args_pack: [] } }], [], [l2]))
+    dag.summaries.insert(.Inst { memo: inst_m }, qc_summary(8201, 2u8, 8201, 0u8, [], [], [l1]))
+    dag.summaries.insert(.Member { def: const_c }, qc_summary(22, 0u8, 202, 0u8, [], [], [l2]))
+    dag.summaries.insert(.Member { def: leaf }, qc_summary(23, 0u8, 203, 0u8, [], [], []))
+    dag.summaries.insert(.Member { def: dead }, qc_summary(24, 0u8, 204, stelc.query.UNIT_FLAG_PROCESS, [.Runtime { sym: 9u16 }], [], [l1]))
+    dag.summaries.insert(.Member { def: t_abi }, qc_summary(11, 0u8, 101, 0u8, [.Concrete { def: abi_leaf }], [], []))
+    dag.summaries.insert(.Member { def: abi_leaf }, qc_summary(27, 0u8, 207, stelc.query.UNIT_FLAG_TARGET_ABI, [], [], []))
+    dag.summaries.insert(.Member { def: t_sbx }, qc_summary(12, 0u8, 102, 0u8, [.Concrete { def: sbx_leaf }], [], []))
+    dag.summaries.insert(.Member { def: sbx_leaf }, qc_summary(26, 0u8, 206, stelc.query.UNIT_FLAG_SANDBOX_CAP, [], [], []))
+    dag.summaries.insert(.Member { def: t_rt }, qc_summary(13, 0u8, 103, 0u8, [.Concrete { def: rt_leaf }], [], [l2]))
+    dag.summaries.insert(.Member { def: rt_leaf }, qc_summary(25, 0u8, 205, 0u8, [.Runtime { sym: 4u16 }], [], []))
+    let dag_nodes = stelc.query.close_graph(
+        [.Member { def: k } for k in [t_pure, t_abi, t_sbx, t_rt, dead]], dag.summaries,
+    )
+    qc_assert_single_matches_multi([t_pure], sentinel, target, dag_nodes, dag.layout_digests)
+    // Duplicate single root canonicalizes to one root and still matches multi-root.
+    qc_assert_single_matches_multi(
+        [t_pure, t_pure], sentinel, target, dag_nodes, dag.layout_digests,
+    )
+    qc_assert_single_matches_multi([t_abi], sentinel, target, dag_nodes, dag.layout_digests)
+    qc_assert_single_matches_multi([t_sbx], sentinel, target, dag_nodes, dag.layout_digests)
+    qc_assert_single_matches_multi([t_rt], sentinel, target, dag_nodes, dag.layout_digests)
+    // Missing root against non-empty and empty node lists.
+    qc_assert_single_matches_multi([qc_lin(77777)], sentinel, target, dag_nodes, dag.layout_digests)
+    qc_assert_single_matches_multi(
+        [qc_lin(77777)], sentinel, target,
+        Vec.new<stelc.query.ClosedNodeEntry>(), dag.layout_digests,
+    )
+
+    // Cyclic graph spanning multiple 64-bit bitset words (140 nodes): self-loop, pure cycle,
+    // runtime-escalated cycle, disconnected poisoned cycle, Inst/const edges, and repeated layouts.
+    let cyc = qc_empty_table()
+    let n: u64 = 140
+    cyc.layout_digests.insert(qc_lin(9500), qc_hash(9600))
+    cyc.layout_digests.insert(qc_lin(9501), qc_hash(9601))
+    for i in 0..n {
+        let nxt = if i < 70 { (i + 1) % 70 } else { 70 + (i - 69) % 70 }
+        let callees: Vec<stelc.query.CalleeEdge> = [.Concrete { def: qc_lin(3000 + nxt) }]
+        if i % 15 == 0 { callees.push(.Concrete { def: qc_lin(3000 + i) }) }
+        if i == 35 { callees.push(.Concrete { def: qc_lin(3000) }) }
+        if i == 105 { callees.push(.Runtime { sym: 2u16 }) }
+        if i == 139 { callees.push(.Concrete { def: qc_lin(888888) }) }
+        let consts: Vec<stelc.ingest.Lineage> = if i == 10 { [qc_lin(3063)] } else { [] }
+        let lays: Vec<stelc.ingest.Lineage> = if i % 2 == 0 { [qc_lin(9500), qc_lin(9500)] } else { [qc_lin(9501), qc_lin(9502)] }
+        let flags: u8 = if i == 120 { stelc.query.UNIT_FLAG_CCALL } else if i == 50 { stelc.query.UNIT_FLAG_TARGET_ABI } else { 0u8 }
+        cyc.summaries.insert(.Member { def: qc_lin(3000 + i) }, qc_summary(3000 + i, 0u8, 4000 + i, flags, callees, consts, lays))
+    }
+    let cyc_nodes = stelc.query.close_graph(
+        [.Member { def: qc_lin(3000) }, .Member { def: qc_lin(3070) }], cyc.summaries,
+    )
+    assert cyc_nodes.len() == n
+    qc_assert_single_matches_multi([qc_lin(3000)], sentinel, target, cyc_nodes, cyc.layout_digests)
+    qc_assert_single_matches_multi([qc_lin(3063)], sentinel, target, cyc_nodes, cyc.layout_digests)
+    qc_assert_single_matches_multi([qc_lin(3064)], sentinel, target, cyc_nodes, cyc.layout_digests)
+    qc_assert_single_matches_multi([qc_lin(3070)], sentinel, target, cyc_nodes, cyc.layout_digests)
+}
+
+/// Long out-degree-1 chains spanning multiple 64-bit bitset words reuse a dead child's buffer in
+/// place without altering shared leaves (`refs > 1`), losing a mid-chain test's digest, leaking
+/// tier/runtime escalation into siblings or descendants, self-stealing a 1-node cycle, or stealing
+/// across duplicate edges to the same child.
+test "q_close: out-degree-1 cone sharing matches oracle on chains, shared leaves, and self-loops" {
+    let table = qc_empty_table()
+    let target = "x86_64-unknown-linux-gnu"
+    let shared = qc_lin(1)
+    let lay_a = qc_lin(901)
+    let lay_b = qc_lin(902)
+    table.layout_digests.insert(lay_a, qc_hash(1901))
+    table.layout_digests.insert(lay_b, qc_hash(1902))
+    table.summaries.insert(.Member { def: shared }, qc_summary(1, 0u8, 101, 0u8, [], [], [lay_a]))
+
+    let chain_len: u64 = 70
+    for i in 0..chain_len {
+        let next_a = if i == 0 { shared } else { qc_lin(99 + i) }
+        let flags_a: u8 = if i == 50 { stelc.query.UNIT_FLAG_TARGET_ABI } else { 0u8 }
+        let lays_a: Vec<stelc.ingest.Lineage> = if i == 30 { [lay_a] } else { [] }
+        table.summaries.insert(.Member { def: qc_lin(100 + i) }, qc_summary(100 + i, 0u8, 1000 + i, flags_a, [.Concrete { def: next_a }], [], lays_a))
+
+        let next_b = if i == 0 { shared } else { qc_lin(199 + i) }
+        let callees_b: Vec<stelc.query.CalleeEdge> = [.Concrete { def: next_b }]
+        if i == 40 { callees_b.push(.Runtime { sym: 5u16 }) }
+        let flags_b: u8 = if i == 10 { stelc.query.UNIT_FLAG_SANDBOX_CAP } else { 0u8 }
+        let lays_b: Vec<stelc.ingest.Lineage> = if i == 60 { [lay_b, lay_b] } else { [] }
+        table.summaries.insert(.Member { def: qc_lin(200 + i) }, qc_summary(200 + i, 1u8, 2000 + i, flags_b, callees_b, [], lays_b))
+    }
+
+    let self_loop = qc_lin(300)
+    let dup_caller = qc_lin(301)
+    let dup_leaf = qc_lin(302)
+    table.summaries.insert(.Member { def: self_loop }, qc_summary(300, 0u8, 3000, 0u8, [.Concrete { def: self_loop }], [], []))
+    table.summaries.insert(.Member { def: dup_leaf }, qc_summary(302, 0u8, 3002, stelc.query.UNIT_FLAG_TARGET_ABI, [], [], [lay_b]))
+    table.summaries.insert(.Member { def: dup_caller }, qc_summary(301, 0u8, 3001, 0u8, [.Concrete { def: dup_leaf }, .Concrete { def: dup_leaf }], [], []))
+
+    let roots: Vec<stelc.ingest.Lineage> = [shared, qc_lin(120), qc_lin(169), qc_lin(205), qc_lin(215), qc_lin(269), self_loop, dup_caller]
+    let plan = qc_walk(stelc.query.RootSpec.Tests { tests: roots }, target, table)
+    assert plan.test_cones.len() == 8
+    let want = qc_reference_cones(plan.roots, target, plan.nodes, table.layout_digests)
+    assert qc_same_cones(plan.test_cones, want)
+
+    let Option.Some(i_a_mid) = qc_cone_index(plan.test_cones, qc_lin(120)) else { fail NotFound {} }
+    let Option.Some(i_a_top) = qc_cone_index(plan.test_cones, qc_lin(169)) else { fail NotFound {} }
+    let Option.Some(i_b_low) = qc_cone_index(plan.test_cones, qc_lin(205)) else { fail NotFound {} }
+    let Option.Some(i_b_mid) = qc_cone_index(plan.test_cones, qc_lin(215)) else { fail NotFound {} }
+    let Option.Some(i_b_top) = qc_cone_index(plan.test_cones, qc_lin(269)) else { fail NotFound {} }
+    assert plan.test_cones[i_a_mid].tier is stelc.query.TestTier.Pure
+    assert plan.test_cones[i_a_top].tier is stelc.query.TestTier.TargetPure
+    assert plan.test_cones[i_b_low].tier is stelc.query.TestTier.Pure
+    assert plan.test_cones[i_b_mid].tier is stelc.query.TestTier.Sandboxed
+    assert plan.test_cones[i_b_top].tier is stelc.query.TestTier.HostEffectful
+    assert !plan.test_cones[i_a_mid].cone_obj_digest.eq(plan.test_cones[i_a_top].cone_obj_digest)
+}
+
+test "close_graph_owned matches close_graph on cycles, instances, consts, and missing callees" {
+    let root = qc_lin(800)
+    let mid = qc_lin(801)
+    let leaf = qc_lin(802)
+    let c_lin = qc_lin(803)
+    let missing = qc_lin(804)
+    let dead = qc_lin(805)
+    let inst_m = qc_hash(8500)
+    let inst_req = stelc.query.InstReq {
+        memo: inst_m, template: leaf, op: .None, args_pack: [1u8, 2u8],
+    }
+    let sums: Map<CloseNode, UnitSummary> = Map.new()
+    sums.insert(.Member { def: root }, qc_summary(
+        1, 0u8, 10, 0u8,
+        [.Concrete { def: mid }, .Concrete { def: mid }, .Inst { req: inst_req },
+         .Concrete { def: missing }],
+        [c_lin], [qc_lin(900)],
+    ))
+    sums.insert(.Member { def: mid }, qc_summary(
+        2, 1u8, 20, 0u8, [.Concrete { def: root }, .Concrete { def: leaf }], [], [],
+    ))
+    sums.insert(.Member { def: leaf }, qc_summary(3, 2u8, 30, 0u8, [], [], []))
+    sums.insert(.Member { def: c_lin }, qc_summary(4, 0u8, 40, 0u8, [], [], []))
+    sums.insert(.Inst { memo: inst_m }, qc_summary(
+        5, 3u8, 50, 0u8, [.Concrete { def: leaf }], [], [],
+    ))
+    sums.insert(.Member { def: dead }, qc_summary(6, 0u8, 60, 0u8, [], [], []))
+
+    let seeds: Vec<CloseNode> = [.Member { def: root }, .Member { def: missing }]
+    let want = close_graph(seeds, sums)
+    let got = close_graph_owned(seeds, move sums)
+    assert got.len() == 5
+    assert stelc_core.packed(got) == stelc_core.packed(want)
+}

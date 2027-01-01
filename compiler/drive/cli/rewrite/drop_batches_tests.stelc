@@ -1,0 +1,466 @@
+/// End-to-end and unit tests for `stelc rewrite --pass drop-batches`, in-memory manifest overrides,
+/// deferred `--to` pin folding, and `EditTarget.PackageManifest` confinement and rollback.
+namespace stelc.drive
+
+priv fn run_drop_batches(
+    mut disk: stelc.drive_core.Disk,
+    ws: str,
+    apply: Apply = .DryRun,
+    fmt: stelc.diag.RenderFormat = .Compact,
+    in_dirs: Vec<str> = [],
+    dirty: DirtyPolicy = .AllowDirty,
+    max_file_bytes: u64 = REWRITE_MAX_FILE_BYTES,
+) -> stelc.diag.Rendered needs { std.os.Libc } {
+    run_rewrite_with(mut disk, fmt, RewriteOptions {
+        target: .Pass(.DropBatches),
+        apply,
+        dirty,
+        in_dirs: in_dirs.clone(),
+        max_file_bytes,
+        root_override: .Some(ws.clone()),
+    })
+}
+
+test "rewrite drop-batches removes equivalent batches and preserves formatting" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("stelc-drop-batches-ok")?
+        defer { let _ = try tmp.close() }
+        let disk = stelc.drive_core.system_disk()
+
+        // 1. Standard prod + .Test split with unloaded, 0-match canonical test excludes, custom
+        //    batch name, leading comment above `batches:`, and `//` inside a string literal.
+        let ws = "${tmp.path}/ws1"
+        let orig = "Package {\n    name: \"app\",\n    src: \"src\",\n    unloaded: [\"src/skip.stelc\"],\n    // keep this comment\n    batches: [\n        Batch { name: \"core//main\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\", \"src/*_spec.stelc\", \"src/tests\", \"src/skip.stelc\"] },\n        Batch { name: \"tests\", marks: [.Test, .Leaf], include: [\"src/*_tests.stelc\"] },\n    ],\n    version: \"0.1.0\",\n}\n"
+        let want = "Package {\n    name: \"app\",\n    src: \"src\",\n    unloaded: [\"src/skip.stelc\"],\n    // keep this comment\n    version: \"0.1.0\",\n}\n"
+        b2b_put(ws, "package.stelc", orig)
+        b2b_put(ws, "src/lib.stelc", "namespace app\npub fn a() -> u64 { 1 }\n")
+        b2b_put(ws, "src/lib_tests.stelc", "namespace app\ntest \"t\" { assert a() == 1 }\n")
+        b2b_put(ws, "src/skip.stelc", "not loaded\n")
+        let dry = run_drop_batches(mut disk, ws, .DryRun)
+        assert dry.code == 0 && dry.text.contains("1 file would change.")
+        assert b2b_read(ws, "package.stelc") == orig
+        let app = run_drop_batches(mut disk, ws, .Commit)
+        assert app.code == 0 && app.text.contains("1 file changed.")
+        assert b2b_read(ws, "package.stelc") == want
+        let again = run_drop_batches(mut disk, ws, .Commit)
+        assert again.code == 0 && again.text.contains("0 files changed.")
+        assert b2b_read(ws, "package.stelc") == want
+
+        // 2. `.Test` batch listed before prod (reserves test files without `exclude:`), plus many
+        //    absent literal canonical-test exclusions on a production batch.
+        let ws_tb = "${tmp.path}/ws_tb"
+        b2b_put(ws_tb, "src/lib.stelc", "namespace app\n")
+        b2b_put(ws_tb, "src/lib_tests.stelc", "namespace app\n")
+        let test_before = "Package {\n    name: \"app\"\n    src: \"src\"\n    batches: [\n        Batch { name: \"tests\", marks: [.Test], include: [\"src/*_tests.stelc\"] }\n        Batch { name: \"app\", include: [\"src/\"] }\n    ]\n}\n"
+        b2b_put(ws_tb, "package.stelc", test_before)
+        assert run_drop_batches(mut disk, ws_tb, .Commit).code == 0
+        assert b2b_read(ws_tb, "package.stelc") == "Package {\n    name: \"app\"\n    src: \"src\"\n}\n"
+
+        let many_excl = "\"src/lib_tests.stelc\""
+        for i in 0..64 { many_excl.push(", \"src/absent_${i}_tests.stelc\"") }
+        b2b_put(ws_tb, "package.stelc", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [$many_excl] }, Batch { name: \"tests\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n")
+        assert run_drop_batches(mut disk, ws_tb, .Commit).code == 0
+        assert b2b_read(ws_tb, "package.stelc") == "Package { name: \"app\", src: \"src\" }\n"
+
+        // 3. Multiple `.Test` batches merge with a note; explicit `include:` covering all files.
+        let ws_mt = "${tmp.path}/ws_mt"
+        b2b_put(ws_mt, "a.stelc", "namespace app\n")
+        b2b_put(ws_mt, "b.stelc", "namespace app\n")
+        b2b_put(ws_mt, "a_test.stelc", "namespace app\n")
+        b2b_put(ws_mt, "b_spec.stelc", "namespace app\n")
+        b2b_put(ws_mt, "package.stelc", "Package {\n    name: \"app\",\n    batches: [\n        Batch { name: \"app\", include: [\"a.stelc\", \"b.stelc\"] },\n        Batch { name: \"unit\", marks: [.Test], include: [\"a_test.stelc\"] },\n        Batch { name: \"spec\", marks: [.Test], include: [\"b_spec.stelc\"] },\n    ],\n}\n")
+        let r_mt = run_drop_batches(mut disk, ws_mt, .Commit)
+        assert r_mt.code == 0 && r_mt.text.contains("2 test batches")
+        assert b2b_read(ws_mt, "package.stelc") == "Package {\n    name: \"app\",\n}\n"
+
+        // 4. Formatting variants: CRLF, inline first/middle/last/trailing-comma, empty `batches: []`.
+        let ws_fmt = "${tmp.path}/ws_fmt"
+        b2b_put(ws_fmt, "lib.stelc", "namespace a\n")
+        let fmt_cases: [(str, str); 6] = [
+            (
+                "Package {\r\n    name: \"a\",\r\n    batches: [Batch { name: \"a\", include: [\"*\"] }],\r\n}\r\n",
+                "Package {\r\n    name: \"a\",\r\n}\r\n",
+            ),
+            (
+                "Package { batches: [Batch { name: \"a\", include: [\"*\"] }], name: \"a\" }\n",
+                "Package { name: \"a\" }\n",
+            ),
+            (
+                "Package { name: \"a\", batches: [Batch { name: \"a\", include: [\"*\"] }], version: \"1\" }\n",
+                "Package { name: \"a\", version: \"1\" }\n",
+            ),
+            (
+                "Package { name: \"a\", batches: [Batch { name: \"a\", include: [\"*\"] }] }\n",
+                "Package { name: \"a\" }\n",
+            ),
+            (
+                "Package { name: \"a\", batches: [Batch { name: \"a\", include: [\"*\"] }], }\n",
+                "Package { name: \"a\", }\n",
+            ),
+            (
+                "Package { name: \"a\", batches: [] }\n",
+                "Package { name: \"a\" }\n",
+            ),
+        ]
+        for (src, expected) in fmt_cases {
+            b2b_put(ws_fmt, "package.stelc", src)
+            let rf = run_drop_batches(mut disk, ws_fmt, .Commit)
+            assert rf.code == 0 && b2b_read(ws_fmt, "package.stelc") == expected
+        }
+
+        // 5. Empty `batches: []` with 0 source files, package named `std` with batch `std`,
+        //    lone package with trailing load-root prefix in pathspec, and member under `tests/`.
+        let ws_empty = "${tmp.path}/ws_empty"
+        b2b_put(ws_empty, "package.stelc", "Package { name: \"e\", batches: [] }\n")
+        assert run_drop_batches(mut disk, ws_empty, .Commit).code == 0
+        assert b2b_read(ws_empty, "package.stelc") == "Package { name: \"e\" }\n"
+
+        let ws_std = "${tmp.path}/ws_std"
+        b2b_put(ws_std, "core.stelc", "namespace std\n")
+        b2b_put(ws_std, "package.stelc", "Package { name: \"std\", batches: [Batch { name: \"std\", include: [\"*\"] }] }\n")
+        assert run_drop_batches(mut disk, ws_std, .Commit).code == 0
+
+        let ws_pref = "${tmp.path}/pkg/demo"
+        b2b_put(ws_pref, "lib.stelc", "namespace demo\n")
+        b2b_put(ws_pref, "package.stelc", "Package { name: \"demo\", batches: [Batch { name: \"demo\", include: [\"pkg/demo/*.stelc\"] }] }\n")
+        assert run_drop_batches(mut disk, ws_pref, .Commit).code == 0
+
+        let ws_nested = "${tmp.path}/ws_nested"
+        b2b_put(ws_nested, "workspace.stelc", "Workspace { members: [\"tests/helper\"] }\n")
+        b2b_put(ws_nested, "package.stelc", "Package { name: \"root\", batches: [] }\n")
+        b2b_put(ws_nested, "tests/helper/lib.stelc", "namespace helper\n")
+        b2b_put(ws_nested, "tests/helper/package.stelc", "Package { name: \"helper\", batches: [Batch { name: \"helper\", include: [\"tests/helper/\"] }] }\n")
+        let rn = run_drop_batches(mut disk, ws_nested, .Commit)
+        assert rn.code == 0 && rn.text.contains("2 files changed.")
+    }
+}
+
+test "rewrite drop-batches fails closed on non-equivalent manifests, comments, and unsafe files" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("stelc-drop-batches-refuse")?
+        defer { let _ = try tmp.close() }
+        let disk = stelc.drive_core.system_disk()
+        let ws = "${tmp.path}/ws"
+        b2b_put(ws, "src/a.stelc", "namespace app\n")
+        b2b_put(ws, "src/b.stelc", "namespace app\n")
+        b2b_put(ws, "src/a_tests.stelc", "namespace app\n")
+
+        let cr_trail = "Package {\n    name: \"app\",\n    src: \"src\",\n"
+        cr_trail.push("    batches: [] // keep\r    // next\n}\n")
+        let cases: [(str, str, str); 20] = [
+            ("early", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", marks: [.Early], include: [\"src/\"] }] }\n", ".Early"),
+            ("group", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", marks: [.Group], include: [\"src/\"] }] }\n", ".Group"),
+            ("leaf-prod", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", marks: [.Leaf], include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "non-test files"),
+            ("leaf-mixed", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", marks: [.Leaf], include: [\"src/\"] }] }\n", "mixes production"),
+            ("leaf-empty", "Package { name: \"app\", src: \"src\", unloaded: [\"src/a_tests.stelc\"], batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"t\", marks: [.Leaf], include: [\"src/*_tests.stelc\"] }] }\n", "claims no loaded files"),
+            ("test-on-prod", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/a.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/b.stelc\", \"src/a_tests.stelc\"] }] }\n", "non-test file"),
+            ("prod-has-test", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "non-`.Test` batch"),
+            ("multi-prod", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"a\", include: [\"src/a.stelc\"] }, Batch { name: \"b\", include: [\"src/b.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "2 production batches"),
+            ("exclude-prod", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/b.stelc\", \"src/*_tests.stelc\"] }, Batch { name: \"t1\", marks: [.Test], include: [\"src/*_tests.stelc\"] }, Batch { name: \"t2\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "unloaded:"),
+            ("exclude-test", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }] }\n", "omits test file"),
+            ("exclude-0-nontest", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\", \"src/refusals/\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "matches no current files"),
+            ("exclude-0-fixtures", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\", \"src/*_fixtures.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "matches no current files"),
+            ("partial-inc", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/a.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "omits sibling file"),
+            ("empty-inc", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [] }] }\n", "empty `include:`"),
+            ("unmatched-test-inc", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\", \"src/*_spec.stelc\"] }] }\n", "src/*_spec.stelc"),
+            ("comment-inner", "Package {\n    name: \"app\",\n    src: \"src\",\n    batches: [\n        // keep\n        Batch { name: \"app\", include: [\"src/\"] },\n    ],\n}\n", "comment"),
+            ("comment-doc", "Package {\n    name: \"app\",\n    src: \"src\",\n    batches: [\n        /// keep\n        Batch { name: \"app\", include: [\"src/\"] },\n    ],\n}\n", "comment"),
+            ("comment-trail", "Package {\n    name: \"app\",\n    src: \"src\",\n    batches: [] // keep\n}\n", "comment"),
+            ("comment-trail-cr", cr_trail, "comment"),
+            ("std-name-flip", "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"std\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n", "default `std` namespace"),
+        ]
+        for (label, src, needle) in cases {
+            b2b_put(ws, "package.stelc", src)
+            let res = run_drop_batches(mut disk, ws, .Commit)
+            if !(res.code == 1 && res.text.contains(needle)) {
+                assert "case $label code=${res.code} missing `$needle`: ${res.text}" == ""
+            }
+            assert b2b_read(ws, "package.stelc") == src
+            if label == "exclude-prod" {
+                // Blocked manifest must not emit its own merged-test-batches note.
+                assert !res.text.contains("test batches")
+            }
+        }
+
+        // Reverse `std` batch-name flips and `--json` blocked payload (`pass` populated).
+        let std_rev = "Package { name: \"std\", src: \"src\", batches: [Batch { name: \"core\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n"
+        b2b_put(ws, "package.stelc", std_rev)
+        let rj = run_drop_batches(mut disk, ws, .Commit, .Json)
+        assert rj.code == 1 && rj.text.contains("\"ok\":false") && rj.text.contains("\"pass\":\"drop-batches\"")
+        assert rj.text.contains("\"blocked\":[") && b2b_read(ws, "package.stelc") == std_rev
+
+        let std_test = "Package { name: \"std\", src: \"src\", batches: [Batch { name: \"std\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"std\", marks: [.Test], include: [\"src/*_tests.stelc\"] }] }\n"
+        b2b_put(ws, "package.stelc", std_test)
+        assert run_drop_batches(mut disk, ws, .Commit).code == 1
+
+        // Malformed `Batch` field and unknown mark fail closed.
+        for bad in [
+            "Package { name: \"app\", batches: [Batch { name: \"app\", bogus: 1 }] }\n",
+            "Package { name: \"app\", batches: [Batch { name: \"app\", marks: [.Bogus], include: [\"*\"] }] }\n",
+        ] {
+            b2b_put(ws, "package.stelc", bad)
+            assert run_drop_batches(mut disk, ws, .Commit).code == 1
+            assert b2b_read(ws, "package.stelc") == bad
+        }
+
+        // `.Leaf`-only batch on canonical test files is still loaded by ordinary builds (so
+        // production code may call into it); dropping `batches:` would omit it and must refuse.
+        let ws_leaf = "${tmp.path}/ws_leaf"
+        b2b_put(ws_leaf, "src/main.stelc", "namespace app\npub fn main() -> u64 { answer() }\n")
+        b2b_put(ws_leaf, "src/helper_tests.stelc", "namespace app\npub fn answer() -> u64 { 42 }\n")
+        for leaf_pkg in [
+            "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/main.stelc\"] }, Batch { name: \"tests\", marks: [.Leaf], include: [\"src/*_tests.stelc\"] }] }\n",
+            "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"tests\", marks: [.Leaf], include: [\"src/*_tests.stelc\"] }, Batch { name: \"app\", include: [\"src/\"] }] }\n",
+        ] {
+            b2b_put(ws_leaf, "package.stelc", leaf_pkg)
+            let ord = stelc.drive_core.pkg_discover_with(mut disk, ws_leaf, .Exact(.Ordinary))?
+            let ord_paths: Vec<str> = [f.path.clone() for f in ord.files]
+            assert ord_paths.contains("src/main.stelc") && ord_paths.contains("src/helper_tests.stelc")
+            let rl = run_drop_batches(mut disk, ws_leaf, .Commit)
+            assert rl.code == 1 && rl.text.contains("without `.Test`") && rl.text.contains("stelc build")
+            assert b2b_read(ws_leaf, "package.stelc") == leaf_pkg
+        }
+
+        // Unmatched canonical-test `exclude:` on a `.Test` batch and unanchored `*/tests/...`.
+        let test_excl = "Package { name: \"app\", src: \"src\", batches: [Batch { name: \"app\", include: [\"src/\"], exclude: [\"src/*_tests.stelc\"] }, Batch { name: \"t\", marks: [.Test], include: [\"src/*_tests.stelc\"], exclude: [\"src/slow_tests.stelc\"] }] }\n"
+        b2b_put(ws, "package.stelc", test_excl)
+        let r_te = run_drop_batches(mut disk, ws, .Commit)
+        assert r_te.code == 1 && r_te.text.contains("slow_tests.stelc") && b2b_read(ws, "package.stelc") == test_excl
+
+        let ws_tsrc = "${tmp.path}/ws_tsrc"
+        let tsrc_pkg = "Package { name: \"app\", src: \"tests\", batches: [Batch { name: \"app\", include: [\"tests/\"], exclude: [\"*/tests/future.stelc\"] }] }\n"
+        b2b_put(ws_tsrc, "package.stelc", tsrc_pkg)
+        b2b_put(ws_tsrc, "tests/lib.stelc", "namespace app\n")
+        let r_ts = run_drop_batches(mut disk, ws_tsrc, .Commit)
+        assert r_ts.code == 1 && r_ts.text.contains("future.stelc") && b2b_read(ws_tsrc, "package.stelc") == tsrc_pkg
+
+        // Equivalence uses ordinary discovery's subtree membership: `target/gen.stelc`, a
+        // symlinked `target`, and an unfenced nested `.git` repo with `.stelc` files fail closed;
+        // a harmless `target/` without `.stelc` files and nested `.git` repos fenced by either
+        // `workspace.stelc` or `package.stelc` succeed, while `--in target` stays rejected.
+        let ws_pr = "${tmp.path}/ws_pr"
+        let pr_pkg = "Package { name: \"app\", batches: [Batch { name: \"app\", include: [\"src/\"] }] }\n"
+        b2b_put(ws_pr, "package.stelc", pr_pkg)
+        b2b_put(ws_pr, "src/lib.stelc", "namespace app\n")
+        b2b_put(ws_pr, "target/gen.stelc", "namespace gen\n")
+        let r_tgt = run_drop_batches(mut disk, ws_pr, .Commit)
+        assert r_tgt.code == 1 && r_tgt.text.contains("target/gen.stelc") && b2b_read(ws_pr, "package.stelc") == pr_pkg
+        std.sys.Fs.remove("$ws_pr/target/gen.stelc")?
+        b2b_put(ws_pr, "target/out.o", "obj")
+        assert run_drop_batches(mut disk, ws_pr, .DryRun, .Compact, ["target"]).code == 2
+        assert run_drop_batches(mut disk, ws_pr, .DryRun, .Compact, [".", "target"]).code == 2
+        assert run_drop_batches(mut disk, ws_pr, .Commit).code == 0
+        assert b2b_read(ws_pr, "package.stelc") == "Package { name: \"app\" }\n"
+        b2b_put(ws_pr, "package.stelc", pr_pkg)
+        std.os.remove_all("$ws_pr/target")?
+        std.os.symlink("$ws_pr/src", "$ws_pr/target")?
+        assert run_drop_batches(mut disk, ws_pr, .Commit).code == 1 && b2b_read(ws_pr, "package.stelc") == pr_pkg
+        std.os.unlink("$ws_pr/target")?
+        b2b_put(ws_pr, "vendor/sub/.git", "gitdir: ../nowhere\n")
+        b2b_put(ws_pr, "vendor/sub/x.stelc", "namespace x\n")
+        let r_git = run_drop_batches(mut disk, ws_pr, .Commit)
+        assert r_git.code == 1 && r_git.text.contains("vendor/sub/x.stelc") && b2b_read(ws_pr, "package.stelc") == pr_pkg
+        // A nested `workspace.stelc` manifest (without `package.stelc`) fences the subtree.
+        b2b_put(ws_pr, "vendor/sub/workspace.stelc", "Workspace { members: [] }\n")
+        assert run_drop_batches(mut disk, ws_pr, .Commit, .Compact, ["."]).code == 0
+        assert b2b_read(ws_pr, "package.stelc") == "Package { name: \"app\" }\n"
+        // A nested `package.stelc` also fences the subtree.
+        b2b_put(ws_pr, "package.stelc", pr_pkg)
+        std.sys.Fs.remove("$ws_pr/vendor/sub/workspace.stelc")?
+        b2b_put(ws_pr, "vendor/sub/package.stelc", "Package { name: \"sub\" }\n")
+        assert run_drop_batches(mut disk, ws_pr, .Commit).code == 0
+        assert b2b_read(ws_pr, "package.stelc") == "Package { name: \"app\" }\n"
+
+        // Explicit workspace members under nested `.git` or root `target/` are skipped even when
+        // `batches: []` is empty, and an in-repo package with excluded `src` is blocked.
+        let ws_ex = "${tmp.path}/ws_ex"
+        let ex_app = "Package { name: \"app\", batches: [] }\n"
+        let ex_git = "Package { name: \"sub\", batches: [] }\n"
+        let ex_tgt = "Package { name: \"tgt\", batches: [] }\n"
+        b2b_put(ws_ex, "workspace.stelc", "Workspace { members: [\"app\", \"vendor/sub\", \"target/sub\"] }\n")
+        b2b_put(ws_ex, "app/package.stelc", ex_app)
+        b2b_put(ws_ex, "app/lib.stelc", "namespace app\n")
+        std.os.mkdir_all("$ws_ex/vendor/sub/.git")?
+        b2b_put(ws_ex, "vendor/sub/package.stelc", ex_git)
+        b2b_put(ws_ex, "vendor/sub/lib.stelc", "namespace sub\n")
+        b2b_put(ws_ex, "target/sub/package.stelc", ex_tgt)
+        b2b_put(ws_ex, "target/sub/lib.stelc", "namespace tgt\n")
+        assert run_drop_batches(mut disk, ws_ex, .Commit, .Compact, ["vendor/sub"]).code == 2
+        assert run_drop_batches(mut disk, ws_ex, .Commit, .Compact, ["target/sub"]).code == 2
+        let r_ex_in = run_drop_batches(mut disk, ws_ex, .DryRun, .Json, ["."])
+        assert r_ex_in.code == 0 && r_ex_in.text.contains("\"files_scanned\":1")
+        let r_ex = run_drop_batches(mut disk, ws_ex, .Commit, .Json)
+        assert r_ex.code == 0 && r_ex.text.contains("\"files_scanned\":1")
+        assert b2b_read(ws_ex, "app/package.stelc") == "Package { name: \"app\" }\n"
+        assert b2b_read(ws_ex, "vendor/sub/package.stelc") == ex_git
+        assert b2b_read(ws_ex, "target/sub/package.stelc") == ex_tgt
+
+        let ws_esrc = "${tmp.path}/ws_esrc"
+        let esrc_pkg = "Package { name: \"r\", src: \"target\", batches: [] }\n"
+        b2b_put(ws_esrc, "package.stelc", esrc_pkg)
+        b2b_put(ws_esrc, "target/lib.stelc", "namespace r\n")
+        let r_esrc = run_drop_batches(mut disk, ws_esrc, .Commit)
+        assert r_esrc.code == 1 && r_esrc.text.contains("excluded from strict workspace walks")
+        assert b2b_read(ws_esrc, "package.stelc") == esrc_pkg
+
+        // Unlisted root `package.stelc` with non-empty `batches:` fails closed.
+        let ws_ur = "${tmp.path}/ws_ur"
+        b2b_put(ws_ur, "workspace.stelc", "Workspace { members: [\"sub\"] }\n")
+        b2b_put(ws_ur, "package.stelc", "Package { name: \"root\", batches: [Batch { name: \"r\", include: [\"*\"] }] }\n")
+        b2b_put(ws_ur, "sub/package.stelc", "Package { name: \"sub\" }\n")
+        b2b_put(ws_ur, "sub/lib.stelc", "namespace sub\n")
+        let r_ur = run_drop_batches(mut disk, ws_ur, .Commit)
+        assert r_ur.code == 1 && r_ur.text.contains("not listed in `workspace.stelc`")
+
+        // `max_file_bytes` and symlinked `package.stelc` fail closed with zero writes.
+        let ws_big = "${tmp.path}/ws_big"
+        let big_src = "Package { name: \"big\", batches: [] }\n"
+        b2b_put(ws_big, "package.stelc", big_src)
+        let r_big = run_drop_batches(mut disk, ws_big, .Commit, .Json, [], .AllowDirty, 10)
+        assert r_big.code == 1 && r_big.text.contains("file_too_large") && b2b_read(ws_big, "package.stelc") == big_src
+
+        let ws_sym = "${tmp.path}/ws_sym"
+        let target = "${tmp.path}/real_pkg.stelc"
+        b2b_put(tmp.path, "real_pkg.stelc", big_src)
+        b2b_put(ws_sym, "lib.stelc", "namespace big\n")
+        std.os.symlink(target, "$ws_sym/package.stelc")?
+        let r_sym = run_drop_batches(mut disk, ws_sym, .Commit)
+        assert r_sym.code == 1 && b2b_read(tmp.path, "real_pkg.stelc") == big_src
+    }
+}
+
+test "rewrite drop-batches handles --in, batch atomicity, --to pin folding, overrides, and rollback" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("stelc-drop-batches-ws")?
+        defer { let _ = try tmp.close() }
+        let disk = stelc.drive_core.system_disk()
+
+        // 1. Multi-member workspace: blocked `b` prevents writing `a`; `--in` isolates `a`.
+        let ws = "${tmp.path}/ws"
+        let a_src = "Package { name: \"a\", src: \"src\", batches: [Batch { name: \"a\", include: [\"pkg/a/src/\"] }] }\n"
+        let b_src = "Package { name: \"b\", src: \"src\", batches: [Batch { name: \"b\", marks: [.Early], include: [\"pkg/b/src/\"] }] }\n"
+        b2b_put(ws, "workspace.stelc", "Workspace { members: [\"pkg/a\", \"pkg/b\"] }\n")
+        b2b_put(ws, "pkg/a/package.stelc", a_src)
+        b2b_put(ws, "pkg/a/src/lib.stelc", "namespace a\n")
+        b2b_put(ws, "pkg/b/package.stelc", b_src)
+        b2b_put(ws, "pkg/b/src/lib.stelc", "namespace b\n")
+        let blocked_ws = run_drop_batches(mut disk, ws, .Commit)
+        assert blocked_ws.code == 1 && blocked_ws.text.contains("--in <dir>")
+        assert !run_drop_batches(mut disk, ws, .DryRun, .Compact, ["pkg/b"]).text.contains("--in <dir>")
+        assert b2b_read(ws, "pkg/a/package.stelc") == a_src
+        // Invalid `--in` fails with exit 2 even when another selected member is blocked.
+        assert run_drop_batches(mut disk, ws, .DryRun, .Compact, ["pkg/b", "nope"]).code == 2
+        // `--in pkg/a/src` is valid and scans 0 manifests.
+        let sub = run_drop_batches(mut disk, ws, .DryRun, .Json, ["pkg/a/src"])
+        assert sub.code == 0 && sub.text.contains("\"files_scanned\":0")
+        // `--in pkg/a` edits only `pkg/a` without reading `pkg/b/package.stelc`.
+        b2b_put(ws, "pkg/b/package.stelc", "not valid manifest {{{\n")
+        init_git_repo(ws)?
+        b2b_put(ws, "dirty.txt", "x\n")
+        assert run_drop_batches(mut disk, ws, .Commit, .Compact, ["pkg/a"], .RequireClean).code == 2
+        std.sys.Fs.remove("$ws/dirty.txt")?
+        let only_a = run_drop_batches(mut disk, ws, .Commit, .Compact, ["pkg/a"], .RequireClean)
+        assert only_a.code == 0 && b2b_read(ws, "pkg/a/package.stelc") == "Package { name: \"a\", src: \"src\" }\n"
+        assert b2b_read(ws, "pkg/b/package.stelc") == "not valid manifest {{{\n"
+
+        // 2. Ad-hoc migration combining `drop-batches` + syntax pass commits as one batch.
+        let atom = "${tmp.path}/atom"
+        let atom_pkg = "Package { name: \"atom\", batches: [Batch { name: \"atom\", include: [\"*\"] }] }\n"
+        let rules = "${tmp.path}/rules.stelc"
+        b2b_put(tmp.path, "rules.stelc", "Migration { rules: [.Pass { name: \"drop-batches\" }, .Pass { name: \"namespace-semicolon\" }] }\n")
+        b2b_put(atom, "package.stelc", atom_pkg)
+        b2b_put(atom, "a.stelc", "namespace atom;\npub fn a() -> u64 { 1 }\n")
+        b2b_put(atom, "b.stelc", "namespace atom;\npub fn b( {\n")
+        let bad_run = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File { path: rules.clone(), from: .None },
+            apply: .Commit, dirty: .AllowDirty, in_dirs: [], root_override: .Some(atom.clone()),
+        })
+        assert bad_run.code == 1
+        assert b2b_read(atom, "package.stelc") == atom_pkg
+        assert b2b_read(atom, "a.stelc").starts_with("namespace atom;\n")
+        b2b_put(atom, "b.stelc", "namespace atom;\npub fn b() -> u64 { 2 }\n")
+        let ok_run = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File { path: rules, from: .None },
+            apply: .Commit, dirty: .AllowDirty, in_dirs: [], root_override: .Some(atom.clone()),
+        })
+        assert ok_run.code == 0 && ok_run.text.contains("\"files_scanned\":3")
+        assert b2b_read(atom, "package.stelc") == "Package { name: \"atom\" }\n"
+        assert b2b_read(atom, "a.stelc").starts_with("namespace atom\n")
+
+        // 3. `--to` defers `manifest_set_toolchain` behind `drop-batches` and folds both edits
+        //    into one `package.stelc` diff/write alongside `.Rename` and `namespace-semicolon`.
+        let rel_ws = "${tmp.path}/rel_ws"
+        let migs = "${tmp.path}/migs"
+        b2b_put(rel_ws, "package.stelc", "Package {\n    name: \"rel\",\n    toolchain: \"9.9.1\",\n    batches: [Batch { name: \"rel\", include: [\"*\"] }],\n}\n")
+        b2b_put(rel_ws, "main.stelc", "namespace rel;\npub fn v1() -> u64 { 1 }\npub fn use_it() -> u64 { v1() }\n")
+        b2b_put(migs, "to-9.9.2.stelc", "Migration { to: \"9.9.2\", rules: [.Rename { from: \"rel.v1\", to: \"rel.v2\" }, .Pass { name: \"drop-batches\" }, .Pass { name: \"namespace-semicolon\" }] }\n")
+        let prep_opts = RewriteOptions {
+            target: .To { version: "9.9.2", from: .None },
+            apply: .DryRun, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(rel_ws.clone()), migrations_dir_override: .Some(migs.clone()),
+            current_version: "9.9.9",
+        }
+        let .Ok(prep) = prepare_release_rewrite(mut disk, rel_ws, "9.9.2", .None, false, prep_opts) else {
+            assert false; return
+        }
+        assert prep.pin_plan is .Some(pp) && pp.next is .None
+        let stale_pp = prep.pin_plan
+        let stale_edit = stelc.drive_core.ManifestRewritePlan.Edit {
+            rel: "package.stelc", base: "changed", next: "Package { name: \"rel\" }\n",
+        }
+        assert resolve_deferred_pin(mut stale_pp, [stale_edit], .Compact) is .Err(se) && se.text.contains("changed during rewrite")
+
+        let prev = run_to(mut disk, rel_ws, migs, "9.9.2", .None, .DryRun, .Json)
+        assert prev.code == 0
+        assert prev.text.contains("\"path\":\"package.stelc\",\"edits\":2")
+        assert prev.text.contains("\"path\":\"main.stelc\",\"edits\":3")
+        assert prev.text.contains("\"files_scanned\":2")
+        let applied = run_to(mut disk, rel_ws, migs, "9.9.2", .None, .Commit, .Compact)
+        assert applied.code == 0 && applied.text.contains("2 files changed.")
+        assert b2b_read(rel_ws, "package.stelc") == "Package {\n    name: \"rel\",\n    toolchain: \"9.9.2\",\n}\n"
+        let main_out = b2b_read(rel_ws, "main.stelc")
+        assert main_out.starts_with("namespace rel\n") && main_out.contains("v2()")
+
+        // 4. `manifest_overrides` lets discovery proceed when on-disk `package.stelc` carries a
+        //    field rejected by `pkg_decode`.
+        let ov_ws = "${tmp.path}/ov_ws"
+        b2b_put(ov_ws, "package.stelc", "Package { name: \"ov\", retired_field: 1 }\n")
+        b2b_put(ov_ws, "lib.stelc", "namespace ov\n")
+        assert (try stelc.drive_core.pkg_local_sources(mut disk, ov_ws, [])) is .Err
+        let ovs: Vec<(str, str)> = [
+            ("package.stelc", "Package { name: \"ov\" }\n"),
+            ("package.stelc", "Package { name: \"ov\", retired_field: 2 }\n"),
+        ]
+        let ls = stelc.drive_core.pkg_local_sources(mut disk, ov_ws, ovs.view_of())?
+        assert ls.files == ["lib.stelc"]
+        let td = stelc.drive_core.pkg_discover_tool(mut disk, ov_ws, ovs.view_of())?
+        assert td.program.files.len() == 1 && td.program.files[0].path == "lib.stelc"
+
+        // 5. `EditTarget.PackageManifest` confinement and rollback when a later file is stale.
+        assert check_plan_path("package.stelc", .PackageManifest) is .Ok
+        assert check_plan_path("pkg/a/package.stelc", .PackageManifest) is .Ok
+        assert check_plan_path("workspace.stelc", .PackageManifest) is .Err(.ManifestDenied)
+        assert check_plan_path("Package.stelc", .PackageManifest) is .Err(.ManifestDenied)
+        assert check_plan_path("src/lib.stelc", .PackageManifest) is .Err(.ManifestDenied)
+        assert check_plan_path(".hidden/package.stelc", .PackageManifest) is .Err(.ForbiddenDir)
+        assert check_plan_path("../package.stelc", .PackageManifest) is .Err(.UnsafePath)
+        assert check_plan_path("package.stelc", .Source) is .Err(.ManifestDenied)
+
+        let rb = "${tmp.path}/rb"
+        let rb_pkg = "Package { name: \"rb\", batches: [] }\n"
+        b2b_put(rb, "package.stelc", rb_pkg)
+        b2b_put(rb, "lib.stelc", "namespace rb\n")
+        let outcome = provide { NoFileReplaceHook } {
+            commit_file_edits_hooked(mut disk, rb, [
+                FileEditPlan { path: "package.stelc", base: rb_pkg.clone(), next: "Package { name: \"rb\" }\n", target: .PackageManifest },
+                FileEditPlan { path: "lib.stelc", base: "stale\n", next: "namespace rb2\n" },
+            ], REWRITE_TEMP_PREFIX)
+        }
+        assert outcome is .Aborted { abort: .Stale, unrestored } && unrestored.len() == 0
+        assert b2b_read(rb, "package.stelc") == rb_pkg
+        assert b2b_read(rb, "lib.stelc") == "namespace rb\n"
+    }
+}

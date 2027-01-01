@@ -1,0 +1,8 @@
+namespace stelc.resolve;
+
+test "a prelude struct resolves to the same canonical bytes as the written std Vec" {
+    let names = spec_names([])
+    let plain = spec_resolve("struct std.Vec<T> { items: buf<T>, }", names)?
+    let marked = spec_resolve("@prelude struct std.Vec<T> { items: buf<T>, }", names)?
+    assert stelc.codec.encode(marked.def)? == stelc.codec.encode(plain.def)?
+}

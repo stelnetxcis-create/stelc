@@ -1,0 +1,209 @@
+/// Unit tests for `compiler/ingest/name_key.stelc`: the private-key text form and its byte reader,
+/// `VisScope`'s pinned pack tags, and the order-free lineage rule.
+namespace stelc.ingest;
+
+test "vis: a public key parses to Public under its own label and closes unchanged" {
+    let v = vis_parse("app.helper")
+    assert v.scope is VisScope.Public && v.label == "app.helper"
+    assert vis_key(VisScope.Public, "app.helper") == "app.helper"
+    assert vis_label("app.helper") == "app.helper"
+    assert vis_parts("app.helper") is Option.None
+    assert !vis_is_private("app.helper")
+}
+
+test "vis: a private key carries its unit path and label, and closes back to the same key" {
+    let v = vis_parse("~priv:src/a.stelc:r.Pub.note")
+    assert v.label == "r.Pub.note"
+    match v.scope {
+        VisScope.Private { unit_path } => assert unit_path == "src/a.stelc"
+        VisScope.Public => assert false
+    }
+    let key = vis_key(VisScope.Private { unit_path: "src/a.stelc" }, "r.Pub.note")
+    assert key == "~priv:src/a.stelc:r.Pub.note" && key == vis_private_key("src/a.stelc", "r.Pub.note")
+    assert vis_is_private(key) && vis_label(key) == "r.Pub.note"
+    match vis_parts(key) {
+        Option.Some((unit_path, label)) => assert unit_path == "src/a.stelc" && label == "r.Pub.note"
+        Option.None => assert false
+    }
+}
+
+test "vis: the file and literal test title keep their own colons" {
+    let file = "C:/src/a%3A:b.stelc"
+    let title = "p.case: v1.0:"
+    let key = vis_private_key(file, title)
+    assert vis_parts(key) == .Some((file.clone(), title.clone()))
+    assert vis_label(key) == title
+    assert vis_private_key("src/a.stelc", "p.case: one") != vis_private_key("src/a.stelc:p.case", " one")
+    assert vis_private_key("a%3Ab", title) != vis_private_key("a:b", title)
+}
+
+test "vis: a unit path holding a colon survives the split whole" {
+    let key = vis_key(VisScope.Private { unit_path: "C:/src/a.stelc" }, "r.helper")
+    assert key == "~priv:C%3A/src/a.stelc:r.helper"
+    match vis_parse(key).scope {
+        VisScope.Private { unit_path } => assert unit_path == "C:/src/a.stelc"
+        VisScope.Public => assert false
+    }
+    assert vis_label(key) == "r.helper"
+}
+
+test "vis: a snippet's private key (empty unit path) parses as private and round-trips" {
+    let key = vis_private_key("", "m.f")
+    assert key == "~priv::m.f"
+    match vis_parse(key).scope {
+        VisScope.Private { unit_path } => assert unit_path == ""
+        VisScope.Public => assert false
+    }
+    assert vis_label(key) == "m.f" && vis_private_key("", "m.f") == key
+}
+
+/// F-07: a key carrying the private prefix but no `<path>:<label>` shape stays private to the
+/// parser (never public), owns no unit and no label, and still displays its tail.
+test "vis: a malformed private key never parses as public" {
+    for key in ["~priv:", "~priv:oops", "~priv:src/a.stelc:"] {
+        let v = vis_parse(key)
+        match v.scope {
+            VisScope.Private { unit_path } => assert unit_path == ""
+            VisScope.Public => assert false
+        }
+        assert v.label == ""
+        assert vis_parts(key) is Option.None
+        assert vis_is_private(key)
+    }
+    assert vis_label("~priv:") == ""
+    assert vis_label("~priv:oops") == "oops"
+    assert vis_label("~priv:src/a.stelc:") == "src/a.stelc:"
+}
+
+/// `pack(VisScope)` is a term of `stelc.store.lineage.v3`, so its bytes are a wire fact; `Public`
+/// is tag `0` alone, and `Private` is tag `1` plus the unit path. Reordering variants would move
+/// every private binding's lineage on every branch, so the tags are pinned here.
+test "vis: VisScope packs to the fixed tags the lineage domain hashes" {
+    let pub_out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(VisScope.Public, mut pub_out)
+    let pub_bytes = pub_out.view_of()
+    assert pub_bytes.len == 1 && pub_bytes[0] == 0u8
+    let priv_out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(VisScope.Private { unit_path: "ab" }, mut priv_out)
+    let priv_bytes = priv_out.view_of()
+    assert priv_bytes.len == 4 && priv_bytes[0] == 1u8 && priv_bytes[1] == 2u8 && priv_bytes[2] == 'a' && priv_bytes[3] == 'b'
+}
+
+/// `vis_bytes_split` is `vis_parse` over a `Dir` arena's bytes: one codec, two readers. Over
+/// public, private, Windows-path, snippet and malformed keys (placed mid-arena, so offsets count),
+/// the byte reader answers the same scope, unit path and label.
+test "vis: the byte reader splits every key exactly as vis_parse does" {
+    let keys: Vec<str> = [
+        "app.helper", vis_key(VisScope.Private { unit_path: "src/a.stelc" }, "r.Pub.note"),
+        vis_key(VisScope.Private { unit_path: "C:/src/a.stelc" }, "r.helper"), vis_private_key("", "m.f"),
+        vis_private_key("C:/src/a%3A:b.stelc", "r.test: x:"), vis_private_key("α:β", ":"),
+        PRIV_BINDING_PREFIX, "${PRIV_BINDING_PREFIX}oops", "${PRIV_BINDING_PREFIX}src/a.stelc:", "~pri",
+    ]
+    for key in keys {
+        let ab: Vec<u8> = [120u8, 121u8]
+        for i in 0..key.len { ab.push(key.byte(i)) }
+        ab.push(122u8)
+        let lo: u64 = 2u64
+        let hi: u64 = lo + key.len
+        let bytes = ab.view_of()
+        assert vis_bytes_private(bytes, lo, hi) == vis_is_private(key)
+        match (vis_parse(key), vis_bytes_split(bytes, lo, hi)) {
+            (VisName { scope: VisScope.Private { unit_path }, label }, Option.Some((start, colon))) => {
+                let path = key[start - lo..colon - lo].clone()
+                assert vis_unit_path(move path) == unit_path
+                assert key[colon + 1u64 - lo..key.len].clone() == label
+            }
+            (VisName { scope: VisScope.Private { unit_path }, label }, Option.None) => {
+                assert vis_is_private(key) && unit_path == "" && label == ""
+            }
+            (VisName { scope: VisScope.Public, .. }, Option.None) => ()
+            _ => assert false
+        }
+    }
+}
+
+priv fn nk_pack(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    bind.Pack.pack(s, mut out.items)
+    out
+}
+
+test "lineage: a new lineage depends on the packed identity and the candidate number only" {
+    assert new_lineage_packed(nk_pack("tiny.a"), 0).eq(new_lineage_packed(nk_pack("tiny.a"), 0))
+    assert !new_lineage_packed(nk_pack("tiny.a"), 0).eq(new_lineage_packed(nk_pack("tiny.b"), 0))
+    assert !new_lineage_packed(nk_pack("tiny.a"), 0).eq(new_lineage_packed(nk_pack("tiny.a"), 1))
+    assert zero_lineage() == Lineage { hi: 0, lo: 0 }
+    assert LINEAGE_DOMAIN == "stelc.store.lineage.v3"
+    assert PRIVATE_KEY_DOMAIN == "stelc.store.private-key.v3"
+}
+
+test "vis: impl keys round-trip fixed 32-char lowercase hex and stay non-private" {
+    let pkg = stelc.PackageId { hi: 0x0123456789abcdefu64, lo: 0x000000000000000fu64 }
+    let key = vis_impl_key(pkg, "p.Show_for_Row")
+    assert key == "~impl:0123456789abcdef000000000000000f:p.Show_for_Row"
+    assert vis_is_impl(key) && !vis_is_private(key)
+    let v = vis_parse(key)
+    assert v.scope is VisScope.Public && v.label == "p.Show_for_Row"
+    assert vis_label(key) == "p.Show_for_Row"
+    assert vis_parts(key) is Option.None
+    assert vis_impl_parts(key) == .Some((pkg, "p.Show_for_Row"))
+    assert PackageName.of(pkg, key) == PackageName { pkg, full: "p.Show_for_Row" }
+
+    // Mid-arena byte split returns the 32-byte hex range and never marks `~impl:` private.
+    let ab: Vec<u8> = [120u8, 121u8]
+    for i in 0..key.len { ab.push(key.byte(i)) }
+    ab.push(122u8)
+    let bytes = ab.view_of()
+    let lo = 2u64
+    let hi = lo + key.len
+    assert !vis_bytes_private(bytes, lo, hi) && vis_bytes_impl(bytes, lo, hi)
+    assert vis_bytes_split(bytes, lo, hi) == .Some((lo + 6u64, lo + 38u64))
+
+    // Malformed `~impl:` keys: short hex, uppercase, non-hex, missing colon, empty label.
+    let bad: Vec<str> = [
+        "~impl:",
+        "~impl:0123:p.X",
+        "~impl:0123456789ABCDEF000000000000000f:p.X",
+        "~impl:0123456789abcdeg000000000000000f:p.X",
+        "~impl:0123456789abcdef000000000000000fxp.X",
+        "~impl:0123456789abcdef000000000000000f:",
+    ]
+    for b in bad {
+        let bb: [u8] = b
+        assert vis_is_impl(b) && !vis_is_private(b)
+        assert !vis_bytes_private(bb, 0, b.len)
+        assert vis_bytes_split(bb, 0, b.len) is .None
+        assert vis_impl_parts(b) is .None
+        let pv = vis_parse(b)
+        assert pv.scope is VisScope.Public && pv.label == ""
+        let lbl = vis_label(b)
+        assert !lbl.starts_with(IMPL_BINDING_PREFIX)
+        assert lbl == b[IMPL_BINDING_PREFIX.len..b.len]
+    }
+}
+
+test "vis: is_spoofed_private_key enforces ~priv: and ~impl: ownership" {
+    let a = stelc.PackageId.of_root("a")
+    let b = stelc.PackageId.of_root("b")
+    let pub_item = BindKey.Item { scope: .Public, ns: "p", name: "f" }
+    let priv_item = BindKey.Item {
+        scope: .Private { unit_path: "a/x.stelc" }, ns: "p", name: "f",
+    }
+    let impl_a = BindKey.Impl {
+        pkg: a,
+        trait_key: ImplTypeKey.Path { ns: "p", name: "Show", args: [] },
+        head_key: ImplTypeKey.Prim { name: "u64" },
+    }
+    let priv_s = vis_private_key("a/x.stelc", "p.Show_for_u64")
+    let impl_s_a = vis_impl_key(a, "p.Show_for_u64")
+    let impl_s_b = vis_impl_key(b, "p.Show_for_u64")
+    assert is_spoofed_private_key(pub_item, priv_s)
+    assert !is_spoofed_private_key(priv_item, priv_s)
+    assert !is_spoofed_private_key(impl_a, priv_s)
+    assert is_spoofed_private_key(pub_item, impl_s_a)
+    assert is_spoofed_private_key(priv_item, impl_s_a)
+    assert !is_spoofed_private_key(impl_a, impl_s_a)
+    assert is_spoofed_private_key(impl_a, impl_s_b)
+    assert is_spoofed_private_key(impl_a, "~impl:bad:p.Show_for_u64")
+    assert !is_spoofed_private_key(pub_item, "p.f")
+}

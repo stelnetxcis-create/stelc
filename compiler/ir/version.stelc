@@ -1,0 +1,31 @@
+/// Single source of truth for the Stelc compiler release version across CLI (`stelc --version`)
+/// and Windows PE `VS_VERSION_INFO` resources (`win_res.stelc`).
+namespace stelc;
+
+pub const STELC_VERSION_MAJOR: u16 = 0u16
+pub const STELC_VERSION_MINOR: u16 = 0u16
+pub const STELC_VERSION_PATCH: u16 = 28u16
+pub const STELC_VERSION_BUILD: u16 = 0u16
+/// Optional SemVer 2.0 prerelease suffix stamped during dev-channel cuts (e.g. `"-dev.20261227.1"`).
+/// Empty on checked-in branches and stable releases; omitted from numeric `STELC_VERSION_QUAD`.
+/// When non-empty, `MAJOR.MINOR.PATCH` must be strictly greater than `OLDEST_CHECKOUT_PIN`.
+priv const STELC_VERSION_PRERELEASE: str = ""
+
+/// Formats the display version (with optional prerelease suffix) and the strictly numeric
+/// four-part Windows PE version quad (`MAJOR.MINOR.PATCH.BUILD`).
+priv fn stelc_version_strings(
+    major: u16,
+    minor: u16,
+    patch: u16,
+    build: u16,
+    prerelease: str,
+) -> (str, str) {
+    ("$major.$minor.$patch$prerelease", "$major.$minor.$patch.$build")
+}
+
+pub const STELC_VERSION: str = stelc_version_strings(
+    STELC_VERSION_MAJOR, STELC_VERSION_MINOR, STELC_VERSION_PATCH, STELC_VERSION_BUILD, STELC_VERSION_PRERELEASE,
+).0
+pub const STELC_VERSION_QUAD: str = stelc_version_strings(
+    STELC_VERSION_MAJOR, STELC_VERSION_MINOR, STELC_VERSION_PATCH, STELC_VERSION_BUILD, STELC_VERSION_PRERELEASE,
+).1

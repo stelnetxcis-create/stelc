@@ -1,0 +1,6 @@
+/// `kmeans`: Lloyd and mini-batch k-means over row-major `f32`/`f64` samples, pure Stelc with no
+/// FFI. Tests live in `*_tests.stelc`.
+Package {
+    name: "kmeans"
+    caps: [.Scheduler]
+}

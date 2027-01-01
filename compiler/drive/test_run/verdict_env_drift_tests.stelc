@@ -1,0 +1,667 @@
+/// Anti-drift tests pinning `ENV_KNOB_SPECS` in `env_knobs.stelc` to every `STELC_*` literal,
+/// `env_knob` suffix call, and dynamic `STELC_` prefix site in non-test `compiler/` and `std/`
+/// sources, so a newly added semantic knob cannot silently skip the test verdict cache key.
+/// Uses the compiler's own lexer and string-frame scanners (`stelc.parse_lex`,
+/// `stelc.parse_lex_hole`, `stelc.string_frame`, `stelc.bytes_frame`).
+namespace stelc.drive
+
+priv const VERDICT_ENV_ANCHOR: str = "compiler/drive/env_knobs.stelc"
+priv const VERDICT_ENV_MODEL: str = "compiler/drive/build/product/model.stelc"
+priv const VERDICT_ENV_MAX_FILE_BYTES: u64 = 4_194_304
+
+/// `STELC_*` tokens inside decoded string literals that are wire sentinels or generated C
+/// identifiers, not environment variable names.
+priv const NON_ENV_STELC_TOKENS: [str; 9] = [
+    "STELC_ALIGN",
+    "STELC_ALIGNAS",
+    "STELC_CDYLIB_H",
+    "STELC_EXPECT_BEGIN",
+    "STELC_EXPECT_V2",
+    "STELC_FAIL_MSG_V1",
+    "STELC_FAIL_TAG_V1",
+    "STELC_TEST_DONE1",
+    "STELC_TEST_SKIP1",
+]
+
+/// Exact `(file, fn_name)` sites allowed to pass a non-literal suffix to `env_knob(...)`.
+/// Callers of `call_env_knob` and `build_in_process_for` are checked for a literal suffix.
+priv const ALLOWED_DYNAMIC_ENV_KNOB_SITES: [(str, str); 2] = [
+    ("compiler/diag/telemetry.stelc", "call_env_knob"),
+    ("compiler/emit/cc_digest.stelc", "build_in_process_for"),
+]
+
+/// Exact `(file, qualified_fn_name, prefix)` sites allowed to hold a non-interpolated trailing-`_`
+/// `STELC_` / `STELC_*_` prefix literal (prefix matchers and the two `concat("STELC_", ...)`
+/// helpers), preventing unlisted dynamic `STELC_*` name builders.
+priv const ALLOWED_STELC_PREFIX_SITES: [(str, str, str); 8] = [
+    ("compiler/drive/cli/run.stelc", "run_env_is_stelc_profile", "STELC_PROFILE_"),
+    ("compiler/drive/env_knobs.stelc", "verdict_stelc_env", "STELC_"),
+    ("compiler/drive/env_knobs.stelc", "verdict_stelc_env", "STELC_RT_"),
+    ("compiler/drive/test_run/verdicts.stelc", "verdict_env_key_wanted", "STELC_"),
+    ("compiler/drive_core/host.stelc", "host_set_knob", "STELC_"),
+    ("compiler/runner/test_exec.stelc", "test_child_env_for", "STELC_RT_"),
+    ("compiler/runner/test_exec.stelc", "win_child_env_keep", "STELC_RT_"),
+    ("std/sys/host.stelc", "std.sys.env_knob", "STELC_"),
+]
+
+/// Exact `(file, qualified_fn_name, prefix)` sites allowed to place a `STELC_*` token directly
+/// before a `$name` or `${...}` interpolation hole.
+priv const ALLOWED_STELC_INTERP_SITES: [(str, str, str); 2] = [
+    ("compiler/emit/cdylib_header/syntax.stelc", "cdylib_include_guard", "STELC_"),
+    ("compiler/runner/test_exec.stelc", "bare_sanitizer_notice", "STELC_RT_"),
+]
+
+@derive(Copy, Eq)
+priv enum VerdictLiteralTail {
+    Closed,
+    BeforeHole,
+}
+
+priv struct VerdictEnvScanReport {
+    priv files: u64 = 0
+    priv seen: Vec<str> = []
+    priv seen_outside_tables: Set<str> = Set.new()
+    priv problems: Vec<str> = []
+}
+
+priv fn verdict_env_site_allowed(sites: [(str, str)], file: str, fn_name: str) -> bool {
+    for (f, name) in sites {
+        if f == file && name == fn_name { return true }
+    }
+    false
+}
+
+priv fn verdict_env_prefix_allowed(sites: [(str, str, str)], file: str, fn_name: str, prefix: str) -> bool {
+    for (f, name, p) in sites {
+        if f == file && name == fn_name && p == prefix { return true }
+    }
+    false
+}
+
+priv fn verdict_env_is_upper_ident(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn verdict_env_is_test_file(rel: str) -> bool {
+    stelc.drive_core.is_test_file_path(rel)
+}
+
+priv fn verdict_env_record_knob(rel: str, move name: str, mut report: VerdictEnvScanReport) {
+    if verdict_stelc_env(name) is .Some(_) {
+        if rel != VERDICT_ENV_ANCHOR && rel != VERDICT_ENV_MODEL {
+            let _ = report.seen_outside_tables.insert(name.clone())
+        }
+        report.seen.push(move name)
+        return
+    }
+    report.problems.push("$rel: unclassified $name")
+}
+
+priv fn verdict_env_scan_literal_text(rel: str, fn_name: str, text: str, tail: VerdictLiteralTail, mut report: VerdictEnvScanReport) {
+    let n = text.len()
+    let i: u64 = 0
+    while i + 6 <= n {
+        let hit: u64 = match (try std.text.find_from(text, "STELC_", i)) {
+            .Ok(pos) => pos
+            .Err(_) => break
+        }
+        if hit > 0 && stelc.lex_word_byte(text.byte(hit - 1)) {
+            i = hit + 6
+            continue
+        }
+        let end = hit + 6
+        while end < n && verdict_env_is_upper_ident(text.byte(end)) { end += 1 }
+        // Mixed-case tokens such as `STELC_ATOS_DELIM_7f3a9c` are delimiters, not env vars.
+        if end < n && text.byte(end) >= 'a' && text.byte(end) <= 'z' {
+            i = end
+            continue
+        }
+        let tok = text[hit..end]
+        let is_wildcard = end < n && text.byte(end) == '*'
+        if tail is .BeforeHole && end == n {
+            if !verdict_env_prefix_allowed(ALLOWED_STELC_INTERP_SITES, rel, fn_name, tok) {
+                report.problems.push("$rel ($fn_name): unlisted interpolated STELC_ token $tok")
+            }
+        } else if tok.ends_with("_") {
+            if !is_wildcard && !verdict_env_prefix_allowed(ALLOWED_STELC_PREFIX_SITES, rel, fn_name, tok) {
+                report.problems.push("$rel ($fn_name): unlisted STELC_ prefix literal $tok")
+            }
+        } else if !k2_name_in(NON_ENV_STELC_TOKENS, tok) {
+            verdict_env_record_knob(rel, tok.clone(), mut report)
+        }
+        i = end
+    }
+}
+
+/// Decode a `Tok.Quoted` (at `lo == 0`) or `Tok.CStr` (at `lo == 1`, past `c`) using
+/// `stelc.string_frame`, scanning literal segments and re-lexing `${...}` holes with
+/// `stelc.parse_lex_hole`.
+priv fn verdict_env_scan_quoted(rel: str, fn_name: str, spelling: str, lo: u64, mut report: VerdictEnvScanReport) {
+    let frame = match (try stelc.string_frame(spelling, lo)) {
+        .Ok(f) => f
+        .Err(_) => {
+            report.problems.push("$rel ($fn_name): failed to decode string literal")
+            return
+        }
+    }
+    let decoded = ""
+    for piece in frame.pieces {
+        match piece {
+            .Raw { lo: p_lo, hi: p_hi } => decoded.push(spelling[p_lo..p_hi])
+            .Scalar { value } => decoded.push(std.text.from_scalar(value))
+            .Name { .. } => {
+                verdict_env_scan_literal_text(rel, fn_name, decoded, .BeforeHole, mut report)
+                decoded = ""
+            }
+            .Expr { lo: p_lo, hi: p_hi } => {
+                verdict_env_scan_literal_text(rel, fn_name, decoded, .BeforeHole, mut report)
+                decoded = ""
+                let hole = spelling[p_lo..p_hi].clone()
+                match (try stelc.parse_lex_hole(hole)) {
+                    .Ok(hole_tokens) => verdict_env_scan_tokens(rel, hole_tokens.view_of(), fn_name, 1, mut report)
+                    .Err(_) => report.problems.push("$rel ($fn_name): failed to lex interpolation hole")
+                }
+            }
+        }
+    }
+    verdict_env_scan_literal_text(rel, fn_name, decoded, .Closed, mut report)
+}
+
+/// Decode a `Tok.Bytes` literal via `stelc.bytes_frame`, mapping non-ASCII bytes to spaces.
+priv fn verdict_env_scan_bytes(rel: str, fn_name: str, spelling: str, mut report: VerdictEnvScanReport) {
+    let frame = match (try stelc.bytes_frame(spelling, 0)) {
+        .Ok(f) => f
+        .Err(_) => {
+            report.problems.push("$rel ($fn_name): failed to decode byte string literal")
+            return
+        }
+    }
+    let ascii: Vec<u8> = [if b < 128 { b } else { ' ' } for b in frame.values]
+    if (try std.bytes.to_str(ascii.view_of())) is .Ok(text) {
+        verdict_env_scan_literal_text(rel, fn_name, text, .Closed, mut report)
+    } else {
+        report.problems.push("$rel ($fn_name): failed to read decoded byte string")
+    }
+}
+
+/// Decode a hole-free uppercase `[A-Z0-9_]+` `Tok.Quoted` suffix token (e.g. `"TEST_VM"`).
+priv fn verdict_env_plain_suffix(tok: stelc.LexToken) -> Option<str> {
+    if !(tok.kind is .Quoted) { return .None }
+    let .Ok(frame) = (try stelc.string_frame(tok.text, 0)) else { return .None }
+    let .Some(out) = stelc.string_frame_text(tok.text, frame) else { return .None }
+    if out.len() == 0 { return .None }
+    for i in 0..out.len() {
+        if !verdict_env_is_upper_ident(out.byte(i)) { return .None }
+    }
+    .Some(out)
+}
+
+/// Whether `tokens[idx]` is the declared name of a `fn` item (e.g. `fn env_knob` or
+/// `fn std.sys.env_knob`).
+priv fn verdict_env_is_fn_decl(tokens: [stelc.LexToken], idx: u64) -> bool {
+    let i = idx
+    while i >= 2 && tokens[i - 1].kind is .Punct { p: .Dot } && tokens[i - 2].kind is .Word {
+        i -= 2
+    }
+    i > 0 && tokens[i - 1].kind is .Keyword { k: .Fn }
+}
+
+/// Extract the full dotted name of a `fn` declaration starting at `tokens[fn_idx]` (`fn`), so
+/// `fn Other.call_env_knob` does not match an exemption for `call_env_knob`. Returns `None` for a
+/// function type such as `fn(u64) -> u64`.
+priv fn verdict_env_fn_decl_name(tokens: [stelc.LexToken], fn_idx: u64) -> Option<str> {
+    let n = tokens.len()
+    let i = fn_idx + 1
+    if i >= n || !(tokens[i].kind is .Word) { return .None }
+    let out = tokens[i].text.clone()
+    let last = i
+    while last + 2 < n && tokens[last + 1].kind is .Punct { p: .Dot } && tokens[last + 2].kind is .Word {
+        last += 2
+        out.push(".")
+        out.push(tokens[last].text)
+    }
+    .Some(out)
+}
+
+priv fn verdict_env_check_knob_call(rel: str, fn_name: str, tokens: [stelc.LexToken], idx: u64, mut report: VerdictEnvScanReport) {
+    let ident = tokens[idx].text
+    if ident != "env_knob" && ident != "call_env_knob" && ident != "build_in_process_for" { return }
+    if verdict_env_is_fn_decl(tokens, idx) { return }
+    let n = tokens.len()
+    if idx + 1 >= n || !(tokens[idx + 1].kind is .Punct { p: .LParen }) { return }
+    let arg = idx + 2
+    if ident == "build_in_process_for" {
+        let depth: u64 = 0
+        let found_comma = false
+        while arg < n {
+            if tokens[arg].kind is .Punct { p: .LParen } { depth += 1 }
+            else if tokens[arg].kind is .Punct { p: .RParen } {
+                if depth == 0 { break }
+                depth -= 1
+            } else if tokens[arg].kind is .Punct { p: .Comma } && depth == 0 {
+                arg += 1
+                found_comma = true
+                break
+            }
+            arg += 1
+        }
+        if !found_comma {
+            report.problems.push("$rel ($fn_name): non-literal build_in_process_for suffix")
+            return
+        }
+    }
+    if arg < n && verdict_env_plain_suffix(tokens[arg]) is .Some(suffix) {
+        let after = arg + 1
+        let closes = (after < n && tokens[after].kind is .Punct { p: .RParen }) ||
+            (after + 1 < n && tokens[after].kind is .Punct { p: .Comma } && tokens[after + 1].kind is .Punct { p: .RParen })
+        if closes {
+            verdict_env_record_knob(rel, "STELC_$suffix", mut report)
+            return
+        }
+    }
+    if ident == "env_knob" && verdict_env_site_allowed(ALLOWED_DYNAMIC_ENV_KNOB_SITES, rel, fn_name) {
+        return
+    }
+    report.problems.push("$rel ($fn_name): non-literal $ident(...) suffix")
+}
+
+priv fn verdict_env_scan_tokens(rel: str, tokens: [stelc.LexToken], outer_fn: str, start_depth: u64, mut report: VerdictEnvScanReport) {
+    let brace_depth = start_depth
+    let current_fn = outer_fn.clone()
+    let next_brace_is_clause = false
+    let in_clause_brace = false
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Keyword { k: .Fn } => {
+                if brace_depth == 0 {
+                    if verdict_env_fn_decl_name(tokens, i) is .Some(name) {
+                        current_fn = name
+                    }
+                }
+            }
+            .Keyword { k: .Ensures } | .Context { k: .Needs | .Fails } => {
+                if brace_depth == 0 && i + 1 < tokens.len() && tokens[i + 1].kind is .Punct { p: .LBrace } {
+                    next_brace_is_clause = true
+                }
+            }
+            .Keyword { k: .Struct | .Enum | .Const | .Test | .Namespace }
+            | .Context { k: .Trait | .Impl | .Service | .Layer | .Type | .Bundle | .Prop } => {
+                if brace_depth == 0 {
+                    current_fn = ""
+                    next_brace_is_clause = false
+                }
+            }
+            .Punct { p: .Semi } => {
+                if brace_depth == 0 {
+                    current_fn = ""
+                    next_brace_is_clause = false
+                }
+            }
+            .Punct { p: .LBrace } => {
+                if brace_depth == 0 {
+                    in_clause_brace = next_brace_is_clause
+                    next_brace_is_clause = false
+                }
+                brace_depth += 1
+            }
+            .Punct { p: .RBrace } => {
+                if brace_depth > 0 {
+                    brace_depth -= 1
+                    if brace_depth == 0 {
+                        if !in_clause_brace { current_fn = "" }
+                        in_clause_brace = false
+                    }
+                }
+            }
+            .Quoted => verdict_env_scan_quoted(rel, current_fn, tokens[i].text, 0, mut report)
+            .CStr => verdict_env_scan_quoted(rel, current_fn, tokens[i].text, 1, mut report)
+            .Bytes => verdict_env_scan_bytes(rel, current_fn, tokens[i].text, mut report)
+            .Word => verdict_env_check_knob_call(rel, current_fn, tokens, i, mut report)
+            .Keyword { .. } | .ExprHead { .. } | .TypeHead { .. } | .Context { .. }
+            | .Punct { .. } | .Number | .Char | .Doc | .Pin | .End => ()
+        }
+    }
+}
+
+priv fn verdict_env_scan_source(rel: str, text: str, mut report: VerdictEnvScanReport) {
+    report.files += 1
+    // Only `\x` and `\u` escapes in `string_escape_bytes` can encode ASCII identifier bytes such
+    // as `B`/`L`/`O`/`D`/`_` (Stelc has no line-continuation escapes), so include them too.
+    if !text.contains("STELC_")
+        && !text.contains("env_knob")
+        && !text.contains("build_in_process_for")
+        && !text.contains("\\x")
+        && !text.contains("\\u")
+    {
+        return
+    }
+    match (try stelc.parse_lex(text)) {
+        .Ok(tokens) => verdict_env_scan_tokens(rel, tokens.view_of(), "", 0, mut report)
+        .Err(_) => report.problems.push("$rel: failed to lex source file")
+    }
+}
+
+priv fn verdict_env_walk(root: str, rel_dir: str, mut report: VerdictEnvScanReport) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = if root == "" { rel_dir.clone() } else { "$root/$rel_dir" }
+    let entries = std.sys.Fs.list(dir)?
+    let items: Vec<(str, std.sys.FileKind)> = [
+        (e.name.clone(), e.kind) for e in entries if e.name != ".stelc" && e.name != ".git"
+    ]
+    items.sort_by { a: (str, std.sys.FileKind), b: (str, std.sys.FileKind) => a.0.cmp(b.0) }
+    for (name, kind) in items {
+        let rel = "$rel_dir/$name"
+        if kind is .Dir {
+            verdict_env_walk(root, rel, mut report)?
+        } else if kind is .File && name.ends_with(".stelc") && !verdict_env_is_test_file(rel) {
+            let full = if root == "" { rel.clone() } else { "$root/$rel" }
+            let raw = std.sys.Fs.read_regular_bounded(full, VERDICT_ENV_MAX_FILE_BYTES)?
+            let text = raw.to_str()?
+            verdict_env_scan_source(rel, text, mut report)
+        }
+    }
+}
+
+priv fn verdict_env_repo_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_root = std.sys.Env.var("STELC_REPO_ROOT") ?? ""
+    if env_root != "" { return env_root }
+    for base in ["", "..", "../..", "../../.."] {
+        let probe = if base == "" { VERDICT_ENV_ANCHOR } else { "$base/$VERDICT_ENV_ANCHOR" }
+        if std.sys.Fs.exists(probe) ?? false { return base.clone() }
+    }
+    "."
+}
+
+test "verdict env tables are sorted, disjoint, and classify semantic vs ignored knobs" {
+    let link_knobs: Vec<str> = []
+    for (knob, _) in provide { std.os.Libc } { stelc.emit.native_link_knob_values() } {
+        link_knobs.push(knob.clone())
+    }
+    for i in 0..ENV_KNOB_SPECS.len() {
+        let name = ENV_KNOB_SPECS[i].name
+        let verdict = ENV_KNOB_SPECS[i].verdict
+        assert name.starts_with("STELC_")
+        assert std.text.ascii_upper_str(name) == name
+        assert !name.starts_with("STELC_RT_")
+        assert !verdict_is_apple_sdk_env(name)
+        if i > 0 {
+            assert ENV_KNOB_SPECS[i - 1].name.cmp(name) is .Less
+        }
+        assert env_knob_policy(name) == .Some(verdict)
+        match verdict {
+            .All => {
+                // `STELC_STD_SNAPSHOT` is the sole intentional promotion from the build-product knobs.
+                if k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name) || k2_name_in(link_knobs.view_of(), name) {
+                    assert name == "STELC_STD_SNAPSHOT"
+                }
+                assert verdict_env_key_wanted(name, .PureVm, .Exact)
+                assert verdict_env_key_wanted(name, .Native, .Exact)
+            }
+            .Native => {
+                assert !verdict_env_key_wanted(name, .PureVm, .Exact)
+                assert verdict_env_key_wanted(name, .Native, .Exact)
+            }
+            .Ignored => {
+                assert verdict_stelc_env(name) == .Some(.Ignored)
+                assert !verdict_env_key_wanted(name, .PureVm, .Exact)
+                assert !verdict_env_key_wanted(name, .Native, .Exact)
+            }
+        }
+    }
+
+    for name in link_knobs.view_of() {
+        assert name.starts_with("STELC_") && std.text.ascii_upper_str(name) == name
+        assert !k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name)
+        assert env_knob_policy(name) is .Some(_)
+        assert verdict_env_key_wanted(name, .Native, .Exact)
+        assert !verdict_env_key_wanted(name, .PureVm, .Exact)
+    }
+    for name in BUILD_PRODUCT_ENV_KNOBS {
+        if std.text.ascii_upper_str(name).starts_with("STELC_") {
+            assert std.text.ascii_upper_str(name) == name
+            assert env_knob_policy(name) is .Some(_)
+            assert verdict_env_key_wanted(name, .Native, .Exact)
+            assert verdict_env_key_wanted(name, .PureVm, .Exact) == (name == "STELC_STD_SNAPSHOT")
+        }
+    }
+    // Reverse drift check: every `.Native` row in `ENV_KNOB_SPECS` must reach `build_product_base`
+    // (via `native_link_knob_values` or `BUILD_PRODUCT_ENV_KNOBS`) unless explicitly exempted below.
+    let exempt_native: [str; 9] = [
+        "STELC_BACKTRACE",       // read at runtime by @__stelc_rt_init and dev worker channels
+        "STELC_DEV_CAPTURE",     // test-runner capture output path (runner/test_exec.stelc)
+        "STELC_DEV_CAPTURE_PID", // owner PID paired with STELC_DEV_CAPTURE (drive_core/host.stelc)
+        "STELC_DEV_FRESH",       // cache-bypass flag checked in build_cache_env_bypassed()
+        "STELC_LIBLLVM",         // resolved library content hashed in emit_cc_digest_libllvm_with
+        "STELC_LLVM_BIN",        // ELF staticlib tools content-hashed in link_proof/prove.stelc; else profile/std_archive
+        "STELC_LLVM_DLL",        // libLLVM override checked with STELC_LIBLLVM and content-hashed
+        "STELC_SEED_BATCH",      // test-runner seed-ring batching knob (test_run/exec/batch.stelc)
+        "STELC_TEST_CC",         // EmitPurpose.Test backend selector, not `stelc build` products
+    ]
+    for spec in ENV_KNOB_SPECS {
+        if spec.verdict is .Native {
+            let keyed = k2_name_in(link_knobs.view_of(), spec.name) ||
+                k2_name_in(BUILD_PRODUCT_ENV_KNOBS, spec.name)
+            assert keyed || k2_name_in(exempt_native, spec.name)
+        }
+    }
+    for name in exempt_native {
+        assert verdict_stelc_env(name) == .Some(.Native)
+        assert !k2_name_in(link_knobs.view_of(), name)
+        assert !k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name)
+    }
+
+    // Runtime prefix stays semantic in both scopes.
+    for name in ["STELC_RT_SCRUB", "STELC_RT_NOCACHE", "STELC_RT_GUARD", "STELC_RT_LOCKDEP", "STELC_RT_FUTURE_KNOB"] {
+        assert verdict_stelc_env(name) == .Some(.All)
+        assert verdict_env_key_wanted(name, .PureVm, .Exact)
+        assert verdict_env_key_wanted(name, .Native, .Exact)
+    }
+    // Non-macOS Apple SDK overrides come from `compiler.TARGET_PROFILES` and are native-only;
+    // `STELC_MACOSX_SDK` is ignored because `apple_sdk_env` returns `None` for `MacOs`.
+    for p in compiler.TARGET_PROFILES {
+        if compiler.apple_sdk(p.os) is .Some(sdk) {
+            let env_name = sdk.env_override()
+            assert std.text.ascii_upper_str(env_name) == env_name
+        }
+    }
+    assert verdict_stelc_env("STELC_MACOSX_SDK") == .Some(.Ignored)
+    assert !verdict_env_key_wanted("STELC_MACOSX_SDK", .Native, .Exact)
+    for name in ["STELC_IOS_SDK", "STELC_XROS_SIMULATOR_SDK"] {
+        assert verdict_stelc_env(name) == .Some(.Native)
+        assert !verdict_env_key_wanted(name, .PureVm, .Exact)
+        assert verdict_env_key_wanted(name, .Native, .Exact)
+    }
+    // Operational knobs stay ignored; removed unread and unrelated external vars return None.
+    for name in [
+        "STELC_CALLS", "STELC_AGENT", "STELC_CACHE_DIR", "STELC_CACHE_MAX_GB",
+        "STELC_QUERY_CACHE_MB", "STELC_JOBSERVER", "STELC_JOBSERVER_SLOTS", "STELC_LIBLLVM_TRACE",
+        "STELC_PERF_WARN", "STELC_WORKER_IDLE_MS", "STELC_PKG_CACHE",
+        "STELC_OFFLINE", "STELC_STD_STORE", "STELC_THREADS", "STELC_TEST_ALL_REACHING",
+        "STELC_QUERY_V2_STRICT", "STELC_TOOLCHAIN", "STELC_TOOLCHAIN_ACTIVE", "STELC_TOOLCHAIN_AUTO",
+    ] {
+        assert verdict_stelc_env(name) == .Some(.Ignored)
+    }
+    for name in [
+        "STELC_AR", "STELC_COLOR",
+        "STELC_SYSROOT", "STELC_TARGET", "STELC_WORKERS",
+        "STELC_EXAMPLE_EXTERNAL_TOOL", "STELC_CUSTOM_SHELL_NOTE", "UNRELATED_VAR",
+        "CC", "CFLAGS", "LDFLAGS",
+    ] {
+        assert verdict_stelc_env(name) is .None
+        assert !verdict_env_key_wanted(name, .PureVm, .Exact)
+        assert !verdict_env_key_wanted(name, .Native, .Exact)
+    }
+    assert verdict_env_key_wanted("CLANG_NO_DEFAULT_CONFIG", .Native, .Exact)
+}
+
+test "verdict env row folds ASCII case on Windows and stays exact on POSIX" {
+    // Mixed-case semantic STELC_* knobs fold to canonical uppercase under AsciiFold (Windows).
+    assert verdict_env_from(["STELC_test_timeout_ms=1"], .PureVm, .AsciiFold) == [("STELC_TEST_TIMEOUT_MS", "1")]
+    assert verdict_env_from(["STELC_test_timeout_ms=1"], .Native, .AsciiFold) == [("STELC_TEST_TIMEOUT_MS", "1")]
+    assert verdict_env_from(["STELC_test_timeout_ms=1"], .PureVm, .Exact).is_empty()
+    assert verdict_env_from(["STELC_rt_LOCKDEP=strict"], .PureVm, .AsciiFold) == [("STELC_RT_LOCKDEP", "strict")]
+    assert verdict_env_from(["stelc_rt_scrub=1"], .Native, .AsciiFold) == [("STELC_RT_SCRUB", "1")]
+    assert verdict_env_from(["STELC_rt_LOCKDEP=strict"], .Native, .Exact).is_empty()
+
+    // Native-only, ignored, empty, and unknown STELC_* entries keep their scope after folding.
+    assert verdict_env_from(["Stelc_Cpu=native"], .PureVm, .AsciiFold).is_empty()
+    assert verdict_env_from(["Stelc_Cpu=native"], .Native, .AsciiFold) == [("STELC_CPU", "native")]
+    assert verdict_env_from(["stelc_jobs=1"], .Native, .AsciiFold).is_empty()
+    assert verdict_env_from(["stelc_test_timeout_ms="], .Native, .AsciiFold).is_empty()
+    assert verdict_env_from(["stelc_example_external_tool=1"], .Native, .AsciiFold).is_empty()
+
+    // Mixed-case non-STELC_* entries in NATIVE_LINK_RAW_ENV still match and canonicalize; empty
+    // non-STELC_* native variables stay present; Windows hidden drive-cwd entries are skipped.
+    assert verdict_env_from([r"VCToolsInstallDir=C:\VC"], .Native, .AsciiFold) == [("VCTOOLSINSTALLDIR", r"C:\VC")]
+    assert verdict_env_from([r"vctoolsinstalldir=C:\VC"], .Native, .AsciiFold) == [("VCTOOLSINSTALLDIR", r"C:\VC")]
+    assert verdict_env_from([r"VCToolsInstallDir=C:\VC"], .Native, .Exact) == [("VCToolsInstallDir", r"C:\VC")]
+    assert verdict_env_from([r"vctoolsinstalldir=C:\VC"], .Native, .Exact).is_empty()
+    assert verdict_env_from(["tz="], .Native, .AsciiFold) == [("TZ", "")]
+    assert verdict_env_from(["tz="], .PureVm, .AsciiFold).is_empty()
+    assert verdict_env_from([r"=C:=C:\work"], .Native, .AsciiFold).is_empty()
+    assert verdict_env_from(["NO_EQUALS"], .Native, .AsciiFold).is_empty()
+}
+
+priv fn pack_verdict_env_digest(rows: Vec<(str, str)>) -> (Vec<u8>, stelc.Hash) {
+    let out: Vec<u8> = []
+    bind.Pack.pack(rows, mut out.items)
+    let hash = stelc.digest(K2_VERDICT_PURE_CONTEXT_DOMAIN, out.view_of())
+    (out, hash)
+}
+
+test "verdict_env_from preserves duplicate key order and shadowing empty STELC_* entries" {
+    // (a) Distinct variable names remain order-independent.
+    let d1 = verdict_env_from(["STELC_RT_SCRUB=1", "STELC_RT_GUARD=0"], .Native, .Exact)
+    let d2 = verdict_env_from(["STELC_RT_GUARD=0", "STELC_RT_SCRUB=1"], .Native, .Exact)
+    assert d1 == d2
+    assert d1 == [("STELC_RT_GUARD", "0"), ("STELC_RT_SCRUB", "1")]
+    assert pack_verdict_env_digest(d1) == pack_verdict_env_digest(d2)
+
+    // (b) Duplicate keys keep original envp order (sound for both getenv and setenv(..., 1)).
+    let g010 = verdict_env_from(["STELC_RT_GUARD=0", "STELC_RT_GUARD=1", "STELC_RT_GUARD=0"], .Native, .Exact)
+    let g001 = verdict_env_from(["STELC_RT_GUARD=0", "STELC_RT_GUARD=0", "STELC_RT_GUARD=1"], .Native, .Exact)
+    assert g010 == [("STELC_RT_GUARD", "0"), ("STELC_RT_GUARD", "1"), ("STELC_RT_GUARD", "0")]
+    assert g001 == [("STELC_RT_GUARD", "0"), ("STELC_RT_GUARD", "0"), ("STELC_RT_GUARD", "1")]
+    assert g010 != g001
+    let (p010, h010) = pack_verdict_env_digest(g010)
+    let (p001, h001) = pack_verdict_env_digest(g001)
+    assert p010 != p001 && h010 != h001
+
+    let g01 = verdict_env_from(["STELC_RT_GUARD=0", "STELC_RT_GUARD=1"], .PureVm, .Exact)
+    let g10 = verdict_env_from(["STELC_RT_GUARD=1", "STELC_RT_GUARD=0"], .PureVm, .Exact)
+    assert g01 != g10
+
+    // (c) Empty STELC_* duplicates alongside a non-empty entry are kept in original order.
+    let e_trail = verdict_env_from(["STELC_RT_GUARD=1", "STELC_RT_GUARD="], .Native, .Exact)
+    let e_lead = verdict_env_from(["STELC_RT_GUARD=", "STELC_RT_GUARD=1"], .Native, .Exact)
+    let e_only = verdict_env_from(["STELC_RT_GUARD=1"], .Native, .Exact)
+    assert e_trail == [("STELC_RT_GUARD", "1"), ("STELC_RT_GUARD", "")]
+    assert e_lead == [("STELC_RT_GUARD", ""), ("STELC_RT_GUARD", "1")]
+    assert e_only == [("STELC_RT_GUARD", "1")]
+    assert e_trail != e_lead && e_trail != e_only && e_lead != e_only
+    let (_, ht) = pack_verdict_env_digest(e_trail)
+    let (_, hl) = pack_verdict_env_digest(e_lead)
+    let (_, ho) = pack_verdict_env_digest(e_only)
+    assert ht != hl && ht != ho && hl != ho
+
+    // Mixed-case duplicates fold together under AsciiFold (Windows).
+    let e_fold = verdict_env_from(["stelc_rt_guard=1", "STELC_RT_GUARD="], .Native, .AsciiFold)
+    assert e_fold == [("STELC_RT_GUARD", "1"), ("STELC_RT_GUARD", "")]
+
+    // (d) Lone and all-empty STELC_* entries stay dropped (identical to unset); empty TZ stays.
+    assert verdict_env_from(["STELC_RT_GUARD="], .Native, .Exact).is_empty()
+    assert verdict_env_from(["STELC_RT_GUARD=", "STELC_RT_GUARD="], .Native, .Exact).is_empty()
+    assert verdict_env_from(["TZ="], .Native, .Exact) == [("TZ", "")]
+}
+
+test "verdict env drift scanner catches literals, escapes, raw/byte/c strings, and env_knob calls" {
+    let clean = VerdictEnvScanReport {}
+    let clean_src = r#"// "STELC_IN_COMMENT"
+/// "STELC_IN_DOC_COMMENT"
+fn std.sys.env_knob(suffix: str) {}
+let q = '"'
+let v = "$$STELC_JOBS $STELC_VERSION ${stelc.STELC_VERSION} STELC_TOOLCHAIN=$ver STELC_* STELC_ATOS_DELIM_7f3a9c \x1eSTELC_EXPECT_V2\x1f"
+"#
+    verdict_env_scan_source("compiler/example.stelc", clean_src, mut clean)
+    assert clean.problems.len() == 0
+
+    let bad_cases: [(str, str); 20] = [
+        (r#"let x = "STELC_UNLISTED_ONE""#, "unclassified STELC_UNLISTED_ONE"),
+        (r#"let x = "STELC_UNLISTED_EQ=1""#, "unclassified STELC_UNLISTED_EQ"),
+        (r#"let x = "\nSTELC_UNLISTED_ESC""#, "unclassified STELC_UNLISTED_ESC"),
+        (r#"let x = "STELC\x5fUNLISTED_HEX""#, "unclassified STELC_UNLISTED_HEX"),
+        (r#"let x = "\u{53}TELC_UNLISTED_UNI""#, "unclassified STELC_UNLISTED_UNI"),
+        (r#"let x = b"STELC\x5fUNLISTED_BHEX""#, "unclassified STELC_UNLISTED_BHEX"),
+        (r#"let x = r"STELC_UNLISTED_RAW""#, "unclassified STELC_UNLISTED_RAW"),
+        (r##"let x = r#"STELC_UNLISTED_HASH"#"##, "unclassified STELC_UNLISTED_HASH"),
+        (r#"let x = b"STELC_UNLISTED_BYTES""#, "unclassified STELC_UNLISTED_BYTES"),
+        (r#"let x = c"STELC_UNLISTED_CSTR""#, "unclassified STELC_UNLISTED_CSTR"),
+        (r#"let x = std.sys.env_knob("UNLISTED_SUFFIX")"#, "unclassified STELC_UNLISTED_SUFFIX"),
+        (r#"let x = std.sys.env_knob("EXPECT_V2")"#, "unclassified STELC_EXPECT_V2"),
+        (r#"let x = call_env_knob("UNLISTED_CALL")"#, "unclassified STELC_UNLISTED_CALL"),
+        (r#"let x = build_in_process_for(target, "UNLISTED_CC")"#, "unclassified STELC_UNLISTED_CC"),
+        (r#"let x = std.sys.env_knob(dynamic_suffix)"#, "non-literal env_knob(...) suffix"),
+        (r#"let x = "${std.sys.env_knob("UNLISTED_INTERP")}""#, "unclassified STELC_UNLISTED_INTERP"),
+        (r#"let x = "STELC_$suffix""#, "unlisted interpolated STELC_ token STELC_"),
+        (r#"let x = "STELC_PROFILE_$suffix""#, "unlisted interpolated STELC_ token STELC_PROFILE_"),
+        (r#"let x = "STELC_CPU$suffix""#, "unlisted interpolated STELC_ token STELC_CPU"),
+        (r#"let x = "STELC_PROFILE_""#, "unlisted STELC_ prefix literal STELC_PROFILE_"),
+    ]
+    for (src, expected) in bad_cases {
+        let rep = VerdictEnvScanReport {}
+        verdict_env_scan_source("compiler/example.stelc", src, mut rep)
+        assert rep.problems.len() == 1
+        assert rep.problems[0].contains(expected)
+    }
+
+    // Dynamic env_knob exemptions are pinned to the exact qualified function, not the whole file
+    // or a companion method sharing the same leaf name.
+    let allowed_fn = VerdictEnvScanReport {}
+    verdict_env_scan_source(
+        "compiler/diag/telemetry.stelc",
+        r#"priv fn call_env_knob(s: str) needs { std.sys.Env } { std.sys.env_knob(s) }"#,
+        mut allowed_fn,
+    )
+    assert allowed_fn.problems.len() == 0
+    let sibling_fn = VerdictEnvScanReport {}
+    verdict_env_scan_source(
+        "compiler/diag/telemetry.stelc",
+        r#"priv fn call_env_knob(s: str) { () } priv fn other(s: str) { std.sys.env_knob(s) }"#,
+        mut sibling_fn,
+    )
+    assert sibling_fn.problems.len() == 1
+    assert sibling_fn.problems[0].contains("non-literal env_knob(...) suffix")
+    let method_fn = VerdictEnvScanReport {}
+    verdict_env_scan_source(
+        "compiler/diag/telemetry.stelc",
+        r#"priv fn Other.call_env_knob(s: str) { std.sys.env_knob(s) }"#,
+        mut method_fn,
+    )
+    assert method_fn.problems.len() == 1
+    assert method_fn.problems[0].contains("(Other.call_env_knob): non-literal env_knob(...) suffix")
+}
+
+test "every STELC_* knob in compiler and std is classified for verdict caching" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = verdict_env_repo_root()
+        let report = VerdictEnvScanReport {}
+        verdict_env_walk(root, "compiler", mut report)?
+        verdict_env_walk(root, "std", mut report)?
+        assert report.files >= 1000
+        report.seen.sort_by { a: str, b: str => a.cmp(b) }
+        let unique: u64 = 0
+        for i in 0..report.seen.len() {
+            if i == 0 || report.seen[i] != report.seen[i - 1] { unique += 1 }
+        }
+        assert unique >= 100
+        for i in 0..ENV_KNOB_SPECS.len() {
+            let name = ENV_KNOB_SPECS[i].name
+            if !report.seen_outside_tables.contains(name) {
+                report.problems.push("ENV_KNOB_SPECS: unreferenced knob $name")
+            }
+        }
+        if report.problems.len() != 0 {
+            let joined = std.text.join(report.problems, "\n")
+            std.test.fail_msg("STELC_* env table drift:\n$joined")
+        }
+    }
+}

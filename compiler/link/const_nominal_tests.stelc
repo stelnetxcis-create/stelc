@@ -1,0 +1,193 @@
+namespace stelc.link;
+
+/// A hand-baked Maybe<Pair> with both an enum payload and a private two-field struct.
+/// The entry has no nominal refs: only the constant can seed its instance layout.
+priv fn const_named(slot: u16, args: Vec<stelc.TyId>) -> stelc.TyNode {
+    stelc.TyNode.Named { slot: stelc.SlotPath { slots: [slot] }, args: args.clone() }
+}
+
+priv fn const_slot(slot: u16, args: Vec<stelc.TyTree>) -> stelc.UnitRef {
+    stelc.UnitRef.Slot { slot: stelc.SlotPath { slots: [slot] }, type_args: args.clone(), evidence: [] }
+}
+
+priv fn const_nominal_example() -> stelc.Baked {
+    let zero: stelc.TyId = stelc.Ordinal.of(0)
+    let pair = stelc.TyTree { types: stelc.Types { nodes: [const_named(1, [])] }, root: zero }
+    let types = stelc.Types { nodes: [const_named(1, []), const_named(0, [zero])] }
+    let nodes: Vec<compiler.BirConstNode> = [
+        compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: 13 },
+        compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: 42 },
+        compiler.BirConstNode.Struct { def: 1, fields: [compiler.BirConstField { name: "a", value: 0 }, compiler.BirConstField { name: "b", value: 1 }] },
+        compiler.BirConstNode.Enum { def: 0, variant: "Full", fields: [compiler.BirConstField { name: "value", value: 2 }] }
+    ]
+    stelc.Baked { def: stelc.Hash { a: 202, b: 0, c: 0, d: 0 }, ty: stelc.TyTree { types, root: stelc.Ordinal.of(1) },
+        refs: [const_slot(0, [pair]), const_slot(1, [])], nodes, root: 3 }
+}
+
+priv fn const_nominal_env() -> stelc.Sigs {
+    let c = const_nominal_example()
+    let entry = stelc.Hash { a: 201, ..c.def }
+    let sig = stelc.Sig { hash: c.def, generics: [], types: c.ty.types.clone(), node: stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 1, b: 0 }, ty: c.ty.root } }
+    let maybe = nominal_enum([nominal_field("value")])
+    maybe.generics = [stelc.SigGeneric { bounds: [] }]
+    maybe.types.nodes = [stelc.TyNode.Param { index: 0 }]
+    let main = stelc.Sig { hash: entry, generics: [], types: stelc.Types { nodes: [] }, node: stelc.SigNode.Test { params: [] } }
+    stelc.Sigs { lineages: [stelc.DefSubject.Instance { id: h } for h in [entry, c.def, stelc.Hash { a: 203, ..c.def }, stelc.Hash { a: 204, ..c.def }]], slot: [1], defs: [entry, c.def, stelc.Hash { a: 203, ..c.def }, stelc.Hash { a: 204, ..c.def }],
+        sigs: [main, sig, maybe, pair_sig()], edges: [[Option<u32>.Some(1)], [Option<u32>.Some(2), Option<u32>.Some(3)], [], []] }
+}
+
+priv fn const_nominal_wire(c: stelc.Baked) -> Vec<u8> fails { std.Malformed, stelc.Unsupported, compiler.InvalidBir, compiler.BodyGap, RtMissing } {
+    let env = const_nominal_env()
+    let h = env.defs[0]
+    link_report(h, link_concrete_units(Option.Some(h), [entry_test_unit(h, false)?], [h], env)?, env, [c.clone()], [], "x86_64-unknown-linux-gnu")?
+}
+
+test "nominal baked wire is identical after permuting local node and ref ids" {
+    let c = const_nominal_example()
+    let bytes = const_nominal_wire(c)?
+    let m = nominal_decode(bytes)?
+    let root = m.consts[0].value ?? fail link_stop(.BadGroupMember)
+    assert root == 3
+    assert m.baked[3] is compiler.BirConstNode.Enum { def, variant, fields } && def == m.enums[0].def && variant == "Full" && fields[0].value == 2
+    assert m.baked[2] is compiler.BirConstNode.Struct { def, fields } && def == m.structs[0].def && fields[1].value == 1
+    assert m.baked[1] is compiler.BirConstNode.Scalar { bits } && bits == 42
+    let crow = m.consts[0].def
+    assert m.refs[crow.to_u64()] is compiler.BirRef.Callee { sym } && sym == compiler.symbol_hash(compiler.public_symbol("link.const.$crow"))
+    assert m.refs[m.structs[0].def.to_u64()] is compiler.BirRef.Layout
+    let permuted = c.clone()
+    permuted.refs = [c.refs[1].clone(), c.refs[0].clone()]
+    permuted.nodes = [c.nodes[1].clone(), c.nodes[0].clone(),
+        compiler.BirConstNode.Struct { def: 0, fields: [compiler.BirConstField { name: "a", value: 1 }, compiler.BirConstField { name: "b", value: 0 }] },
+        compiler.BirConstNode.Enum { def: 1, variant: "Full", fields: [compiler.BirConstField { name: "value", value: 2 }] }]
+    assert const_nominal_wire(permuted)? == bytes
+}
+
+/// Match the typed link rule, not a rendered diagnostic or a coincidental emitter refusal.
+priv fn const_nominal_gap(c: stelc.Baked, expected: LinkStop) -> bool {
+    try { const_nominal_wire(c)?; false } catch {
+        stelc.Unsupported { feature, site, .. } => feature is .Link(stop) && stop == expected && site is .Whole
+        std.Malformed { .. } => false
+        compiler.InvalidBir { .. } => false
+        compiler.BodyGap { .. } => false
+        RtMissing { .. } => false
+    }
+}
+
+test "nominal baked refs must close to the declared instance even for a fieldless variant" {
+    let c = const_nominal_example()
+    c.nodes = [compiler.BirConstNode.Enum { def: 0, variant: "Empty", fields: [] }]
+    c.root = 0
+    assert const_nominal_wire(c)?.len() > 0
+    c.refs[0] = const_slot(0, [nominal_u8_tree()])
+    assert const_nominal_gap(c, .ConstRefMismatch)
+}
+
+test "nominal baked fields must match materialized type order and arity" {
+    let c = const_nominal_example()
+    c.nodes[2] = compiler.BirConstNode.Struct { def: 1, fields: [] }
+    assert const_nominal_gap(c, .ConstFields)
+    c.nodes[2] = compiler.BirConstNode.Struct { def: 1, fields: [compiler.BirConstField { name: "b", value: 0 }, compiler.BirConstField { name: "a", value: 1 }] }
+    assert const_nominal_gap(c, .ConstFields)
+    let bad = const_nominal_example()
+    bad.nodes[1] = compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U32, bits: 42 }
+    assert const_nominal_gap(bad, .ConstScalarOverflow)
+    bad.nodes[1] = compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: 256 }
+    assert const_nominal_gap(bad, .ConstScalarOverflow)
+}
+
+test "nominal baked enum payloads are checked and never inferred from summaries" {
+    let c = const_nominal_example()
+    c.nodes[3] = compiler.BirConstNode.Enum { def: 0, variant: "NoSuchVariant", fields: [] }
+    assert const_nominal_gap(c, .ConstBadVariant)
+    c.nodes[3] = compiler.BirConstNode.Enum { def: 0, variant: "Full", fields: [compiler.BirConstField { name: "other", value: 2 }] }
+    assert const_nominal_gap(c, .ConstFields)
+    c.nodes[3] = compiler.BirConstNode.VariantSummary { tag: "Full" }
+    assert const_nominal_gap(c, .ConstUnsupported)
+}
+
+test "nominal baked child ids cannot refer to themselves or later values" {
+    let c = const_nominal_example()
+    c.nodes[3] = compiler.BirConstNode.Enum { def: 0, variant: "Full", fields: [compiler.BirConstField { name: "value", value: 3 }] }
+    assert const_nominal_gap(c, .ConstPool)
+    let fwd = const_nominal_example()
+    fwd.nodes[2] = compiler.BirConstNode.Struct { def: 1, fields: [compiler.BirConstField { name: "a", value: 3 }, compiler.BirConstField { name: "b", value: 1 }] }
+    assert const_nominal_gap(fwd, .ConstPool)
+}
+
+/// The const refuses before any result table is built, so the catch only ever sees the
+/// constant's own `ConstUnsupported` stop.
+test "nominal baked Vec holds a full buf of structs and rejects a length summary" {
+    let c = const_nominal_example()
+    let all = const_nominal_env()
+    all.sigs[2] = nominal_vec_sig()
+    c.nodes[3] = compiler.BirConstNode.Array { items: [2, 2] }
+    c.nodes.push(compiler.BirConstNode.Struct { def: 0, fields: [compiler.BirConstField { name: "items", value: 3 }] })
+    c.root = 4
+    let m = const_nominal_tables(c.clone(), all)?
+    let root = m.consts[0].value ?? fail link_stop(.BadGroupMember)
+    assert m.baked[root.to_u64()] is compiler.BirConstNode.Struct { fields } && fields[0].name == "items" && fields[0].value == 3
+    assert m.baked[3] is compiler.BirConstNode.Array { items } && items == [2u32, 2]
+    let baker = compiler.const_baker(m, compiler.static_strings())
+    let layout = compiler.abi_memo(m)
+    let ty = m.consts[0].ty
+    let sa = compiler.type_layout(m, mut layout, ty) ?? fail link_stop(.BadGroupMember)
+    let blob = compiler.bake(mut baker, mut layout, root, ty, sa.size) ?? fail link_stop(.BadGroupMember)
+    assert blob.ptrs.len() == 1
+    c.nodes[3] = compiler.BirConstNode.BufSummary { len: 2 }
+    assert const_nominal_unsupported(move c, all)
+}
+
+priv fn const_nominal_tables(move c: stelc.Baked, all: stelc.Sigs)
+    -> compiler.BirModule fails { stelc.Unsupported } {
+    let m = compiler.empty_module()
+    let hashes = hash_table([])
+    let rows = hash_rows(all.defs)
+    complete_value_tables([], [c], all, mut rows, .Reject, mut m, mut hashes)?
+    m
+}
+
+priv fn const_nominal_unsupported(move c: stelc.Baked, all: stelc.Sigs) -> bool {
+    (try const_nominal_tables(move c, all)) is .Err(gap) && link_stop_is(gap, .ConstUnsupported)
+}
+
+@derive(Copy)
+priv enum ConstRejectedPair { Union, InteriorMut }
+
+priv fn const_nominal_rejects_struct(kind: ConstRejectedPair)
+    needs { std.test.Asserts } fails { stelc.Unsupported } {
+    let origin = stelc.NominalOrigin { a: 1, b: 0 }
+    let fields: Vec<stelc.SigField> = [nominal_field("a"), nominal_field("b")]
+    let node = match kind {
+        .Union => stelc.SigNode.Struct { origin, fields, ownership: .Copy, repr: .Union }
+        .InteriorMut => stelc.SigNode.Struct {
+            origin, fields, ownership: .Affine, interior_mut: true,
+        }
+    }
+    let all = const_nominal_env()
+    all.sigs[3] = nominal_sig(node)
+    std.test.assert_msg(const_nominal_unsupported(const_nominal_example(), all), "nested")
+    let empty = const_nominal_example()
+    empty.nodes = [.Enum { def: 0, variant: "Empty", fields: [] }]
+    empty.root = 0
+    let em = const_nominal_tables(move empty, all)?
+    let eroot = em.consts[0].value ?? fail link_stop(.BadGroupMember)
+    std.test.assert_msg(eroot == 0, "empty")
+    let direct = const_nominal_example()
+    direct.refs = [const_slot(1, [])]
+    let _ = direct.nodes.pop() ?? fail link_stop(.BadGroupMember)
+    let .Struct { fields: pf, .. } = direct.nodes[2].clone()
+        else { fail link_stop(.BadGroupMember) }
+    direct.nodes[2] = .Struct { def: 0, fields: pf }
+    direct.ty.root = stelc.Ordinal.of(0)
+    direct.root = 2
+    all.sigs[1].node = .Const { origin, ty: direct.ty.root }
+    std.test.assert_msg(const_nominal_unsupported(move direct, all), "direct")
+}
+
+test "nominal baked union structs are rejected directly and inside enums" {
+    const_nominal_rejects_struct(.Union)?
+}
+
+test "nominal baked interior_mut structs are rejected directly and inside enums" {
+    const_nominal_rejects_struct(.InteriorMut)?
+}

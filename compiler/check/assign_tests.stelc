@@ -1,0 +1,552 @@
+/// Assignment specs use hostile arenas and decoded golden rows, not parser normalization.
+namespace stelc.check;
+
+pub fn assign_fx_env(nodes: Vec<std.meta.ExprNode>) -> Env {
+    fx_env(nodes, fx_sig([], stelc.SigNode.Test { params: [] }))
+}
+
+pub fn assign_fx_root() -> Request { Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, stelc.Site.Whole) } }
+
+pub fn assign_fx_param(mut s: State, t: stelc.TyId, binder: stelc.Binder) {
+    let _ = new_local(mut s, t, binder)
+    s.param_count = s.param_count + 1
+    s.b.g.header.param_count = s.param_count
+}
+
+pub fn assign_fx_pair() -> stelc.Sig {
+    fx_sig([stelc.TyNode.Int { signed: false, bits: 8 }], stelc.SigNode.Struct {
+        origin: stelc.NominalOrigin { a: 6, b: 6 }, ownership: stelc.DeclOwnership.Affine,
+        fields: [stelc.SigField { name: "n", ty: stelc.Ordinal.of(0), has_default: false, private: false }] })
+}
+
+/// Use the generics family's pinned nominal identity, never a name or a field-name guess.
+pub fn assign_fx_vec() -> stelc.Sig {
+    let sig = fx_sig([stelc.TyNode.Param { index: 0 }, stelc.TyNode.Buf { elem: stelc.Ordinal.of(0) }],
+        stelc.SigNode.Struct { origin: stelc.STD_VEC_ORIGIN, ownership: stelc.DeclOwnership.Affine,
+            fields: [stelc.SigField { name: "items", ty: stelc.Ordinal.of(1), has_default: false, private: false }] })
+    sig.generics = [stelc.SigGeneric { bounds: [] }]
+    sig
+}
+
+pub fn assign_fx_code(env: Env, mut s: State, r: Request, code: stelc.Code, blame: u32) -> bool {
+    try { expr(env, mut s, r)?; false } catch {
+        stelc.Rejected { diags } => diags.len() == 1 && diags[0].code.name() == code.name() && fx_site_is(diags[0].site, blame)
+        stelc.Unsupported { .. } => false
+    }
+}
+
+test "checker assign accepts mutable and owned parameters without reading the target" {
+    let env = assign_fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(2) },
+        std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 7 } }])
+    for binder in [stelc.Binder.Mut, stelc.Binder.Move] {
+        let s = fx_state(env)
+        s.b.g.types.nodes = [stelc.TyNode.Int { signed: false, bits: 8 }]
+        assign_fx_param(mut s, stelc.Ordinal.of(0), binder)
+        let n = expr(env, mut s, assign_fx_root())?
+        let stelc.cfg.Op.Fill { dst, src } = assign_fx_fill(s)? else { fail missing(stelc.Site.Whole, stelc.Construct.Malformed) }
+        let place = s.b.g.place(dst)
+        assert assign_fx_rooted(place, 0) && place.steps.len() == 0
+        assert stelc.Ordinal.index(s.b.g.temp_ty(src)) == 0
+        assert assign_fx_reads(s) == 0
+        assert s.b.g.types.nodes[stelc.Ordinal.index(v_ty(s, n))] is stelc.TyNode.Unit
+        for seen in s.seen { assert seen }
+    }
+}
+
+test "checker assign refuses only a View parameter not a View local" {
+    let env = assign_fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(2) },
+        std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Bool { value: true }])
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Bool]
+    assign_fx_param(mut s, stelc.Ordinal.of(0), stelc.Binder.View)
+    assert assign_fx_code(env, mut s, assign_fx_root(), stelc.Code.CannotMutateImmutableBorrow, 1)
+    env.d.exprs[1] = std.meta.ExprNode.Local { name: "x" }
+    let other = fx_state(env)
+    other.b.g.types.nodes = [stelc.TyNode.Bool]
+    assign_fx_param(mut other, stelc.Ordinal.of(0), stelc.Binder.View)
+    let id = new_view_local(mut other, stelc.Ordinal.of(0))
+    let r = assign_fx_root()
+    r.scope = [Binding { name: "x", local: 0 }, Binding { name: "x", local: id }]
+    let _ = expr(env, mut other, r)?
+    assert assign_fx_rooted(assign_fx_place(other)?, id)
+}
+
+test "checker assign names the owned-copy edit for a view local" {
+    let env = assign_fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(2) },
+        std.meta.ExprNode.Local { name: "item" }, std.meta.ExprNode.Bool { value: true }])
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Bool]
+    let id = new_view_local(mut s, stelc.Ordinal.of(0))
+    let r = assign_fx_root()
+    r.scope = [Binding { name: "item", local: id, binder: stelc.Binder.View }]
+    let got = try { let _ = expr(env, mut s, r)?; "no refusal" } catch {
+        stelc.Rejected { diags } => if diags.len() == 1 && diags[0].code is stelc.Code.CannotMutateImmutableBorrow {
+            match diags[0].args[0].clone() { stelc.DiagArg.Word { text } => text.clone(), _ => "no word" }
+        } else { "wrong code" }
+        stelc.Unsupported { .. } => "unsupported"
+    }
+    assert got.contains("is a view") && got.contains("borrow it `mut`") && !got.contains("declare it `mut`") && got.contains("`mut item: T`") && got.contains("`for item in mut xs`") && got.contains("if cloneable") && got.contains("`let owned = item.clone()`")
+}
+
+priv fn assign_view_reject(env: Env, mut s: State, local: u32) -> stelc.Diag fails { stelc.Unsupported } {
+    let r = assign_fx_root()
+    r.scope = [Binding { name: "v1", local, binder: stelc.Binder.View }]
+    try { let _ = expr(env, mut s, r)?; fail missing(stelc.Site.Whole, stelc.Construct.Malformed) } catch {
+        stelc.Rejected { diags } => {
+            if diags.len() != 1 { fail missing(stelc.Site.Whole, stelc.Construct.Malformed) }
+            diags[0].clone()
+        }
+        _ => ?
+    }
+}
+
+test "checker assign names a view local through the presentation, not its canonical spelling" {
+    let env = assign_fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(2) },
+        std.meta.ExprNode.Local { name: "v1" }, std.meta.ExprNode.Bool { value: true }])
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Bool]
+    // Offset raw local id (1) from presentation slot (2) so the two indices cannot be confused.
+    let _ = new_local(mut s, stelc.Ordinal.of(0), stelc.Binder.Move)
+    let id = new_user_view_local(mut s, stelc.Ordinal.of(0), Option.Some(2))
+    let d = assign_view_reject(env, mut s, id)?
+    assert d.code is stelc.Code.CannotMutateImmutableBorrow && fx_site_is(d.site, 1)
+    assert d.args.len() == 1 && d.args[0] is stelc.DiagArg.Num { n: 2 }
+    let pres = stelc.Presentation { name: "app.f", docs: "", locals: ["a", "b", "total"], slots: [] }
+    let names = stelc.drive_core.slot_names_of(Option.Some { value: pres })
+    assert stelc.drive_core.diag_fix_text_named(d, names) == ""
+    let row = stelc.drive_core.diag_row(stelc.drive.Why.Rejected { diags: [d.clone()] }, names)
+    assert stelc.drive_core.diag_row_message(row) == "rejected cannot_mutate_immutable_borrow: cannot mutate local `total` through an immutable borrow — bind a mutable owner or `.clone()` it"
+    assert row.fix is Option.None
+    let no_pres = stelc.drive_core.diag_row(stelc.drive.Why.Rejected { diags: [d] }, stelc.drive_core.slot_names_of(Option.None))
+    assert stelc.drive_core.diag_row_message(no_pres) == "rejected cannot_mutate_immutable_borrow: cannot mutate local `v2` through an immutable borrow — bind a mutable owner or `.clone()` it"
+    assert no_pres.fix is Option.None
+
+    // Explicit fn parameter carries the "param" tag; LayerOp implicit state/ctor local does not.
+    let sp = fx_state(env)
+    sp.b.g.types.nodes = [stelc.TyNode.Bool]
+    let pid = new_user_view_local(mut sp, stelc.Ordinal.of(0), Option.Some(2))
+    stage_params(mut sp, 1)
+    let dp = assign_view_reject(env, mut sp, pid)?
+    assert dp.args.len() == 3 && dp.args[0] is stelc.DiagArg.Num { n: 2 } && dp.args[1] is stelc.DiagArg.Word { text: "param" } && dp.args[2] is stelc.DiagArg.Num { n: 2 }
+
+    let layer_env = env_child_own(env.clone(), fx_sig([stelc.TyNode.Bool], stelc.SigNode.Fn { params: [stelc.SigParam { binder: stelc.Binder.View, ty: stelc.Ordinal.of(0) }], ret: stelc.Ordinal.of(0), needs: [], fails: [], has_requires: false, intrinsic: Option.None, inline: false, budget: Option.None, from: [] }), SubjectKind.LayerOp)
+    let sl = fx_state(layer_env)
+    sl.b.g.types.nodes = [stelc.TyNode.Bool]
+    let l_explicit = new_user_view_local(mut sl, stelc.Ordinal.of(0), Option.Some(1))
+    let _ = new_user_view_local(mut sl, stelc.Ordinal.of(0), Option.Some(2))
+    stage_params(mut sl, 2)
+    let de = assign_view_reject(layer_env, mut sl, l_explicit)?
+    assert de.args.len() == 3 && de.args[0] is stelc.DiagArg.Num { n: 1 } && de.args[1] is stelc.DiagArg.Word { text: "param" } && de.args[2] is stelc.DiagArg.Num { n: 1 }
+    let sl2 = fx_state(layer_env)
+    sl2.b.g.types.nodes = [stelc.TyNode.Bool]
+    let _ = new_user_view_local(mut sl2, stelc.Ordinal.of(0), Option.Some(1))
+    let l_implicit2 = new_user_view_local(mut sl2, stelc.Ordinal.of(0), Option.Some(2))
+    stage_params(mut sl2, 2)
+    let dl = assign_view_reject(layer_env, mut sl2, l_implicit2)?
+    assert dl.args.len() == 1 && dl.args[0] is stelc.DiagArg.Num { n: 2 }
+}
+
+test "checker assign checks let locals and loop state through their actual binders" {
+    let env = assign_fx_env([std.meta.ExprNode.Let { name: "x", ty: std.meta.Ty { id: 0 }, value: fx_e(1), body: fx_e(2) },
+        std.meta.ExprNode.Bool { value: false }, std.meta.ExprNode.Assign { place: fx_e(3), value: fx_e(4) },
+        std.meta.ExprNode.Local { name: "x" }, std.meta.ExprNode.Bool { value: true }])
+    env.d.types = [std.meta.TyNode.Bool]
+    let s = fx_state(env)
+    let n = expr(env, mut s, assign_fx_root())?
+    assert assign_fx_rooted(assign_fx_place(s)?, 0)
+    assert s.b.g.locals.rows[0].binder is stelc.Binder.View
+    assert s.b.g.types.nodes[stelc.Ordinal.index(v_ty(s, n))] is stelc.TyNode.Unit
+    env.d.exprs = [std.meta.ExprNode.TailLoop { inits: [std.meta.LoopInit { name: "x", ty: std.meta.Ty { id: 0 }, value: fx_e(1) }], body: fx_e(2) },
+        std.meta.ExprNode.Bool { value: false }, std.meta.ExprNode.Block { stmts: [fx_e(3)], has_tail: true, tail: fx_e(6) },
+        std.meta.ExprNode.Assign { place: fx_e(4), value: fx_e(5) }, std.meta.ExprNode.Local { name: "x" },
+        std.meta.ExprNode.Bool { value: true }, std.meta.ExprNode.Break { value: fx_e(7) }, std.meta.ExprNode.Unit]
+    let loop_state = fx_state(env)
+    let m = expr(env, mut loop_state, assign_fx_root())?
+    assert (for b in loop_state.b.blocks { if b.loop_head is Option.Some(0) { break true } } else { false })
+    assert assign_fx_rooted(assign_fx_place(loop_state)?, 0)
+    assert loop_state.b.g.types.nodes[stelc.Ordinal.index(v_ty(loop_state, m))] is stelc.TyNode.Unit
+    assert loop_state.b.g.locals.rows[0].binder is stelc.Binder.View
+    for seen in loop_state.seen { assert seen }
+}
+
+test "checker assign extends array and slice places by typed index and field steps" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(5) },
+        std.meta.ExprNode.Field { base: fx_e(2), field: "n" }, std.meta.ExprNode.Index { base: fx_e(3), index: fx_e(4) },
+        std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Param { index: 1 },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 9 } }], assign_fx_pair())
+    let pair: stelc.TyId = stelc.Ordinal.of(0)
+    for base in [stelc.TyNode.Array { len: 3, elem: pair }, stelc.TyNode.Slice { elem: pair }] {
+        let s = fx_state(env)
+        s.b.g.types.nodes = [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }, base.clone(), stelc.TyNode.Int { signed: false, bits: 64 }]
+        assign_fx_param(mut s, stelc.Ordinal.of(1), stelc.Binder.Mut)
+        assign_fx_param(mut s, stelc.Ordinal.of(2), stelc.Binder.View)
+        let bad = s.clone()
+        bad.b.g.types.nodes[2] = stelc.TyNode.Int { signed: true, bits: 32 }
+        assert assign_fx_code(env, mut bad, assign_fx_root(), stelc.Code.InvalidIndexType, 4)
+        let wide = fx_state(env)
+        wide.b.g.types.nodes = s.b.g.types.nodes.clone()
+        wide.b.g.types.nodes[2] = stelc.TyNode.Int { signed: false, bits: 16 }
+        assign_fx_param(mut wide, stelc.Ordinal.of(1), stelc.Binder.Mut)
+        assign_fx_param(mut wide, stelc.Ordinal.of(2), stelc.Binder.View)
+        let _ = expr(env, mut wide, assign_fx_root())?
+        let wide_place = assign_fx_place(wide)?
+        assert match wide_place.steps[0] {
+            stelc.cfg.Step.Element { at } => for op in wide.b.g.ops.rows {
+                if op is stelc.cfg.Op.Intrinsic { dst, row, args } && dst == at && args.len() == 1 && stelc.is_idx_int(wide.b.g.types.nodes[stelc.Ordinal.index(wide.b.g.temp_ty(dst))]) && (stelc.intrinsics.id_of("cast") == Option.Some(row)) { break true }
+            } else { false }
+            _ => false
+        }
+        let _ = expr(env, mut s, assign_fx_root())?
+        let place = assign_fx_place(s)?
+        assert assign_fx_rooted(place, 0) && place.steps.len() == 2
+        assert match (place.steps[0], place.steps[1]) {
+            (stelc.cfg.Step.Element { at }, stelc.cfg.Step.Field { index }) => (assign_fx_origin(s.b.g, at) == Option.Some(4u32)) && index == 0
+            _ => false
+        }
+        assert place.up is Option.Some(up) && stelc.Ordinal.index(s.b.g.place(up).ty) == 0
+        assert s.b.g.types.nodes[stelc.Ordinal.index(place.ty)] is stelc.TyNode.Int { bits: 8, signed: false }
+        let reads = assign_fx_reads(s)
+        assert reads == 1
+        for seen in s.seen { assert seen }
+    }
+}
+
+test "checker assign retains field paths and rejects writes through a borrowed root" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(3) },
+        std.meta.ExprNode.Field { base: fx_e(2), field: "n" }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value: 9 } }], assign_fx_pair())
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }]
+    assign_fx_param(mut s, stelc.Ordinal.of(0), stelc.Binder.View)
+    assert assign_fx_code(env, mut s, assign_fx_root(), stelc.Code.CannotMutateImmutableBorrow, 2)
+    let good = fx_state(env)
+    good.b.g.types.nodes = s.b.g.types.nodes
+    assign_fx_param(mut good, stelc.Ordinal.of(0), stelc.Binder.Mut)
+    let _ = expr(env, mut good, assign_fx_root())?
+    let place = assign_fx_place(good)?
+    assert assign_fx_rooted(place, 0) && place.steps.len() == 1
+    assert place.steps[0] is stelc.cfg.Step.Field { index: 0 }
+}
+
+test "checker assign rebases nested field types and keeps the original root" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(4) },
+        std.meta.ExprNode.Field { base: fx_e(2), field: "n" }, std.meta.ExprNode.Field { base: fx_e(3), field: "pair" },
+        std.meta.ExprNode.Local { name: "x" },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value: 9 } }], assign_fx_pair())
+    env.d.slots.push(fx_slot(3))
+    let nested = fx_sig([stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }], stelc.SigNode.Struct {
+        origin: stelc.NominalOrigin { a: 8, b: 8 }, ownership: stelc.DeclOwnership.Affine,
+        fields: [stelc.SigField { name: "pair", ty: stelc.Ordinal.of(0), has_default: false, private: false }] })
+    env.sigs.slot.push(1)
+    stelc.Sigs.push_instance(mut env.sigs, fx_hash(3), nested, [Option.Some(0)])
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] }]
+    let l = new_view_local(mut s, stelc.Ordinal.of(0))
+    let r = assign_fx_root()
+    r.scope = [Binding { name: "x", local: l }]
+    let _ = expr(env, mut s, r)?
+    let place = assign_fx_place(s)?
+    assert assign_fx_rooted(place, l) && place.steps == [stelc.cfg.Step.Field { index: 0 }, stelc.cfg.Step.Field { index: 0 }]
+    let up = place.up ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed)
+    assert s.b.g.types.nodes[stelc.Ordinal.index(s.b.g.place(up).ty)] is stelc.TyNode.Named { slot } && slot.slots == [0u16]
+}
+
+test "checker assign substitutes a generic struct field from its actual type" {
+    let dep = fx_sig([stelc.TyNode.Param { index: 0 }], stelc.SigNode.Struct { origin: stelc.NominalOrigin { a: 9, b: 9 }, ownership: stelc.DeclOwnership.Affine,
+        fields: [stelc.SigField { name: "n", ty: stelc.Ordinal.of(0), has_default: false, private: false }] })
+    dep.generics = [stelc.SigGeneric { bounds: [] }]
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(3) },
+        std.meta.ExprNode.Field { base: fx_e(2), field: "n" }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 7 } }], dep)
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Int { signed: false, bits: 8 }, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(0)] }]
+    assign_fx_param(mut s, stelc.Ordinal.of(1), stelc.Binder.Mut)
+    let _ = expr(env, mut s, assign_fx_root())?
+    assert match assign_fx_fill(s)? {
+        stelc.cfg.Op.Fill { dst, src } => stelc.Ordinal.index(s.b.g.place(dst).ty) == 0 && stelc.Ordinal.index(s.b.g.temp_ty(src)) == 0
+        _ => false
+    }
+}
+
+test "checker assign rejects nonplaces without evaluating them as reads" {
+    let env = assign_fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(2) },
+        std.meta.ExprNode.Bool { value: false }, std.meta.ExprNode.Bool { value: true }])
+    let s = fx_state(env)
+    assert assign_fx_code(env, mut s, assign_fx_root(), stelc.Code.InvalidPlace, 1)
+    assert s.b.g.ops.rows.len() == 0
+    env.d.exprs[1] = std.meta.ExprNode.Field { base: fx_e(3), field: "n" }
+    env.d.exprs.push(std.meta.ExprNode.StructInit { ty: std.meta.Def { id: 0 }, type_args: [], fields: [] })
+    let bad = fx_state(env)
+    assert assign_fx_code(env, mut bad, assign_fx_root(), stelc.Code.InvalidPlace, 3)
+}
+
+priv fn assign_fx_invalid_place_word(env: Env, mut s: State, blame: u32) -> Option<str> {
+    try { expr(env, mut s, assign_fx_root())?; .None } catch {
+        stelc.Rejected { diags } => {
+            if diags.len() != 1 || !(diags[0].code is .InvalidPlace) { return .None }
+            if !fx_site_is(diags[0].site, blame) { return .None }
+            if diags[0].args.len() == 0 { return .Some("") }
+            if diags[0].args.len() != 1 { return .None }
+            match diags[0].args[0] { .Word { text } => .Some(text.clone()), _ => .None }
+        }
+        stelc.Unsupported => .None
+    }
+}
+
+test "checker assign rejects tuple targets with swap and per-part guidance" {
+    let env = assign_fx_env([
+        .Assign { place: fx_e(1), value: fx_e(2) },
+        .Tuple { items: [fx_e(3), fx_e(4)] },
+        .Tuple { items: [fx_e(4), fx_e(3)] },
+        .Param { index: 0 },
+        .Param { index: 1 },
+    ])
+    let s2 = fx_state(env)
+    let pair = assign_fx_invalid_place_word(env, mut s2, 1) ?? "missing"
+    assert pair.starts_with("a tuple can't be assigned to:")
+    assert pair.contains("`std.mem.swap(mut a, mut b)`")
+    assert pair.contains("`let (x, y) = ...`")
+    assert s2.b.g.ops.rows.len() == 0
+
+    env.d.exprs[1] = .Tuple { items: [fx_e(3), fx_e(4), fx_e(3)] }
+    let s3 = fx_state(env)
+    let triple = assign_fx_invalid_place_word(env, mut s3, 1) ?? "missing"
+    assert triple.starts_with("a tuple can't be assigned to:")
+    assert triple.contains("assign each part separately")
+    assert !triple.contains("std.mem.swap")
+    assert s3.b.g.ops.rows.len() == 0
+
+    env.d.exprs[1] = .Tuple { items: [] }
+    let s0 = fx_state(env)
+    assert assign_fx_invalid_place_word(env, mut s0, 1) == .Some("")
+
+    env.d.exprs[1] = .Field { base: fx_e(5), field: "0" }
+    env.d.exprs.push(.Tuple { items: [fx_e(3), fx_e(4)] })
+    let sf = fx_state(env)
+    assert assign_fx_invalid_place_word(env, mut sf, 5) == .Some("")
+}
+
+test "checker assign diagnoses unlike values at the value rather than the target" {
+    let env = assign_fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(2) },
+        std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value: 1 } }])
+    for lit in [std.meta.Literal.U8 { value: 1 }, std.meta.Literal.Int { high: 0, low: 1 },
+        std.meta.Literal.Float { bits: 0 }, std.meta.Literal.Char { code: 65 }] {
+        env.d.exprs[2] = std.meta.ExprNode.Lit { lit: lit.clone() }
+        let s = fx_state(env)
+        s.b.g.types.nodes = [stelc.TyNode.Bool]
+        assign_fx_param(mut s, stelc.Ordinal.of(0), stelc.Binder.Mut)
+        assert assign_fx_code(env, mut s, assign_fx_root(), stelc.Code.TypeMismatch, 2)
+    }
+}
+
+test "checker assign rejects indexing a noncollection and an unknown field" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(4) },
+        std.meta.ExprNode.Index { base: fx_e(2), index: fx_e(3) }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.LitU64 { value: 0 }, std.meta.ExprNode.Bool { value: true }], assign_fx_pair())
+    for base in [stelc.TyNode.Bool, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }] {
+        let s = fx_state(env)
+        s.b.g.types.nodes = [base.clone()]
+        assign_fx_param(mut s, stelc.Ordinal.of(0), stelc.Binder.Mut)
+        assert assign_fx_code(env, mut s, assign_fx_root(), stelc.Code.TypeMismatch, 1)
+    }
+    env.d.exprs[1] = std.meta.ExprNode.Field { base: fx_e(2), field: "absent" }
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [] }]
+    assign_fx_param(mut s, stelc.Ordinal.of(0), stelc.Binder.Mut)
+    assert assign_fx_code(env, mut s, assign_fx_root(), stelc.Code.UnknownField, 1)
+}
+
+test "checker assign never guesses the identity of a generic collection" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(4) },
+        std.meta.ExprNode.Index { base: fx_e(2), index: fx_e(3) }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.LitU64 { value: 0 }, std.meta.ExprNode.Bool { value: true }], assign_fx_pair())
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Bool, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(0)] }]
+    assign_fx_param(mut s, stelc.Ordinal.of(1), stelc.Binder.Mut)
+    assert try { expr(env, mut s, assign_fx_root())?; false } catch {
+        stelc.Rejected { diags } => diags[0].code is stelc.Code.TypeMismatch
+            && fx_site_is(diags[0].site, 1)
+            && diags[0].args.len() == 2
+            && diags[0].args[0] is stelc.DiagArg.Word { text } && text.contains("cannot index this type with `[]`")
+            && diags[0].args[1] is stelc.DiagArg.Ty
+        _ => ?
+    }
+}
+
+test "checker assign refuses std.Map indexing with Map methods" {
+    let map_sig = stelc.Sig {
+        hash: stelc.zero_hash()
+        generics: [stelc.SigGeneric { bounds: [] }, stelc.SigGeneric { bounds: [] }]
+        types: stelc.Types { nodes: [] }
+        node: stelc.SigNode.Struct {
+            origin: sn_origin(stelc.resolve.origin("std", "Map", 0))
+            fields: []
+            ownership: stelc.DeclOwnership.Affine
+        }
+    }
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(4) },
+        std.meta.ExprNode.Index { base: fx_e(2), index: fx_e(3) }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.LitU64 { value: 0 }, std.meta.ExprNode.Bool { value: true }], map_sig)
+    let s = fx_state(env)
+    s.b.g.types.nodes = [stelc.TyNode.Bool, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [stelc.Ordinal.of(0), stelc.Ordinal.of(0)] }]
+    assign_fx_param(mut s, stelc.Ordinal.of(1), stelc.Binder.Mut)
+    assert try { expr(env, mut s, assign_fx_root())?; false } catch {
+        stelc.Rejected { diags } => diags[0].code is stelc.Code.TypeMismatch
+            && fx_site_is(diags[0].site, 1)
+            && diags[0].args.len() == 2
+            && diags[0].args[0] is stelc.DiagArg.Word { text }
+                && text.contains("`std.Map` does not support `[]` indexing")
+                && text.contains("m.get(k)")
+                && text.contains("m.get_view(k)")
+                && text.contains("m.insert(k, v)")
+            && diags[0].args[1] is stelc.DiagArg.Ty
+        _ => ?
+    }
+}
+
+test "checker assign replaces whole Vec and buf elements without treating them as places" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(4) },
+        std.meta.ExprNode.Index { base: fx_e(2), index: fx_e(3) }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.Param { index: 1 }, std.meta.ExprNode.Lit { lit: std.meta.Literal.Int { high: 0, low: 9 } }], assign_fx_vec())
+    fx_vouch_std(mut env, [0])?
+    let elem: stelc.TyId = stelc.Ordinal.of(0)
+    for base in [stelc.TyNode.Buf { elem }, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [elem] }] {
+        let s = fx_state(env)
+        s.b.g.types.nodes = [stelc.TyNode.Int { signed: false, bits: 8 }, base.clone(), stelc.TyNode.Int { signed: false, bits: 64 }]
+        assign_fx_param(mut s, stelc.Ordinal.of(1), stelc.Binder.Mut)
+        assign_fx_param(mut s, stelc.Ordinal.of(2), stelc.Binder.View)
+        let n = expr(env, mut s, assign_fx_root())?
+        assert s.b.g.types.nodes[stelc.Ordinal.index(v_ty(s, n))] is stelc.TyNode.Unit
+        assert (for op in s.b.g.ops.rows {
+            if op is stelc.cfg.Op.Intrinsic { row, args } && (stelc.intrinsics.id_of("buf_set") == Option.Some(row)) {
+                break args.len() == 3 && match args[0] {
+                    stelc.cfg.Arg.Site { site } => {
+                        let place = s.b.g.place(s.b.uses[stelc.Ordinal.index(site)].place)
+                        assign_fx_rooted(place, 0) && place.steps.len() == if base is stelc.TyNode.Buf { 0u64 } else { 1u64 }
+                    }
+                    _ => false
+                }
+            }
+        } else { false })
+        let reads = assign_fx_reads(s)
+        assert reads == 2
+        assert assign_fx_local_reads(s, 1) == 1
+        assert assign_fx_local_reads(s, 0) == 1
+        for op in s.b.g.ops.rows {
+            if op is stelc.cfg.Op.Read { site } {
+                let place = s.b.g.place(s.b.uses[stelc.Ordinal.index(site)].place)
+                assert !place.indexes()
+            }
+        }
+        for seen in s.seen { assert seen }
+    }
+}
+
+test "checker assign projects nested indices and a field through Vec and buf storage" {
+    let env = fx_env([std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(7) },
+        std.meta.ExprNode.Field { base: fx_e(2), field: "n" }, std.meta.ExprNode.Index { base: fx_e(3), index: fx_e(6) },
+        std.meta.ExprNode.Index { base: fx_e(4), index: fx_e(5) }, std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.Param { index: 1 }, std.meta.ExprNode.Param { index: 2 },
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U8 { value: 9 } }], assign_fx_vec())
+    fx_vouch_std(mut env, [0])?
+    env.d.slots.push(fx_slot(3))
+    env.sigs.slot.push(1)
+    stelc.Sigs.push_instance(mut env.sigs, fx_hash(3), assign_fx_pair(), [])
+    let pair: stelc.TyId = stelc.Ordinal.of(0)
+    let elem: stelc.TyId = stelc.Ordinal.of(1)
+    let word: stelc.TyId = stelc.Ordinal.of(3)
+    let typo = env.clone()
+    typo.d.exprs[1] = std.meta.ExprNode.Field { base: fx_e(2), field: "absent" }
+    for base in [stelc.TyNode.Buf { elem }, stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [elem] }] {
+        let s = fx_state(env)
+        s.b.g.types.nodes = [stelc.TyNode.Named { slot: stelc.SlotPath { slots: [1] }, args: [] },
+            stelc.TyNode.Named { slot: stelc.SlotPath { slots: [0] }, args: [pair] }, base.clone(), stelc.TyNode.Int { signed: false, bits: 64 }]
+        assign_fx_param(mut s, stelc.Ordinal.of(2), stelc.Binder.Mut)
+        assign_fx_param(mut s, word, stelc.Binder.View)
+        assign_fx_param(mut s, word, stelc.Binder.View)
+        let borrowed = s.clone()
+        let row = borrowed.b.g.locals.rows[0]
+        stelc.put(mut borrowed.b.g.locals, stelc.Ordinal.of(0), stelc.cfg.CfgLocal { binder: stelc.Binder.View, ..row })?
+        assert assign_fx_code(env, mut borrowed, assign_fx_root(), stelc.Code.CannotMutateImmutableBorrow, 4)
+        let bad = s.clone()
+        bad.b.g.types.nodes[3] = stelc.TyNode.Bool
+        assert assign_fx_code(env, mut bad, assign_fx_root(), stelc.Code.InvalidIndexType, 5)
+        let unknown = s.clone()
+        assert assign_fx_code(typo, mut unknown, assign_fx_root(), stelc.Code.UnknownField, 1)
+        let _ = expr(env, mut s, assign_fx_root())?
+        let skip = if base is stelc.TyNode.Buf { 0u64 } else { 1u64 }
+        let place = assign_fx_place(s)?
+        assert assign_fx_rooted(place, 0) && place.steps.len() == skip + 4
+        assert match (place.steps[skip], place.steps[skip + 2]) {
+            (stelc.cfg.Step.Element { at: i }, stelc.cfg.Step.Element { at: j }) =>
+                (assign_fx_origin(s.b.g, i) == Option.Some(5u32)) && (assign_fx_origin(s.b.g, j) == Option.Some(6u32))
+            _ => false
+        }
+        assert place.steps[skip + 1] is stelc.cfg.Step.Field && place.steps[skip + 3] is stelc.cfg.Step.Field
+        let pair_place = s.b.g.place(place.up ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed))
+        let buffer_place = s.b.g.place(pair_place.up ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed))
+        let elem_place = s.b.g.place(buffer_place.up ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed))
+        assert pair_place.ty == pair && elem_place.ty == elem
+        let reads = assign_fx_reads(s)
+        assert reads == 2
+        for seen in s.seen { assert seen }
+    }
+}
+
+/// Golden d7338384a7b6 writes a Mut u64 parameter with a call result. Its callee takes
+/// (mut [u8], u64, u64) -> u64; the body is deliberately unavailable to the checker.
+test "checker assign checks a real golden assignment from the bucket list" {
+    let bytes = stelc.codec.proof_hex("0000000000000003000000010502000102030002030000000000000000000000000000000000000601010000000e008ac549d57ddc9b8c7ba00c370bb9d94e6dcc0a60d96b2c1940cd6376518e646d00000000000300000001010000000000010100000000010200000000")?
+    let d = stelc.codec.decode(bytes.view_of())?
+    let word: stelc.TyId = stelc.Ordinal.of(2)
+    let dep = fx_sig([stelc.TyNode.Int { signed: false, bits: 8 }, stelc.TyNode.Slice { elem: stelc.Ordinal.of(0) }, stelc.TyNode.Int { signed: false, bits: 64 }],
+        stelc.SigNode.Fn { params: [stelc.SigParam { binder: stelc.Binder.Mut, ty: stelc.Ordinal.of(1) },
+            stelc.SigParam { binder: stelc.Binder.View, ty: word }, stelc.SigParam { binder: stelc.Binder.View, ty: word }], ret: word,
+            needs: [], fails: [], has_requires: false, intrinsic: Option.None, inline: false, budget: Option.None, from: [] })
+    let deps = stelc.Sigs { slot: [0], defs: [d.slots[0].target], sigs: [dep], edges: [[]] }
+    let checked = check(stelc.Draft { def: d, open: [] }, deps)?
+    let g = checked.cfg
+    assert g.types.nodes[stelc.Ordinal.index(g.header.ret)] is stelc.TyNode.Unit
+    assert (for op in g.ops.rows {
+        if op is stelc.cfg.Op.Fill { dst, src } {
+            let place = g.place(dst)
+            if assign_fx_rooted(place, 1) && place.steps.len() == 0 {
+                break for call in g.ops.rows { if call is stelc.cfg.Op.Call { dst: result } && result == src { break true } } else { false }
+            }
+        }
+    } else { false })
+}
+
+priv fn assign_fx_fill(s: State) -> stelc.cfg.Op fails { stelc.Unsupported } {
+    let out: Option<stelc.cfg.Op> = Option.None
+    for op in s.b.g.ops.rows { if op is stelc.cfg.Op.Fill { out = Option.Some(op.clone()) } }
+    out ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed)
+}
+
+priv fn assign_fx_place(s: State) -> stelc.cfg.Place fails { stelc.Unsupported } {
+    let stelc.cfg.Op.Fill { dst } = assign_fx_fill(s)? else { fail missing(stelc.Site.Whole, stelc.Construct.Malformed) }
+    s.b.g.place(dst)
+}
+
+priv fn assign_fx_rooted(p: stelc.cfg.Place, local: u32) -> bool {
+    p.root is stelc.cfg.Root.Local { local: id } && stelc.Ordinal.index(id) == local.to_u64()
+}
+
+priv fn assign_fx_reads(s: State) -> u64 {
+    [1u8 for op in s.b.g.ops.rows if op is stelc.cfg.Op.Read].len()
+}
+
+priv fn assign_fx_origin(g: stelc.cfg.Cfg, temp: stelc.cfg.TempId) -> Option<u32> {
+    for i in 0..g.ops.rows.len() {
+        if (stelc.cfg.op_defines(g.ops.rows[i]) == Option.Some(temp)) { return g.op_span(stelc.Ordinal.of(i)) }
+    }
+    Option.None
+}
+
+priv fn assign_fx_local_reads(s: State, local: u32) -> u64 {
+    let count: u64 = 0
+    for op in s.b.g.ops.rows {
+        if op is stelc.cfg.Op.Read { site } && assign_fx_rooted(s.b.g.place(s.b.uses[stelc.Ordinal.index(site)].place), local) { count += 1 }
+    }
+    count
+}

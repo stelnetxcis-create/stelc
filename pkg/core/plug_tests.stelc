@@ -1,0 +1,129 @@
+/// A one-fact source, recording query engine and generic stage. Uses only the public API.
+namespace stelc_core.plug
+
+priv struct Store {
+    priv fence: stelc_core.PublishFence
+    priv key: stelc_core.InputKey
+    priv bytes: Vec<u8>
+    priv stability: stelc_core.Stability = .Sealed
+}
+
+impl stelc_core.SnapshotSource for Store {
+    fn pin(s: Self, base: Option<stelc_core.SnapshotId>) -> stelc_core.SnapshotView fails { stelc_core.SourceFault } {
+        let delta: stelc_core.Delta = if base == .Some(s.fence.head) {
+            .Changes { base: s.fence.head, touched: [], events: [] }
+        } else { .Reconcile }
+        stelc_core.SnapshotView { fence: s.fence, delta }
+    }
+    fn keys(s: Self, at: stelc_core.SnapshotId) -> Vec<stelc_core.InputKey> fails { stelc_core.SourceFault } {
+        if at != s.fence.head { fail stelc_core.SourceFault.Superseded }
+        [s.key]
+    }
+    fn fetch(s: Self, at: stelc_core.SnapshotId, key: stelc_core.InputKey) -> stelc_core.Input fails { stelc_core.SourceFault } {
+        if at != s.fence.head { fail stelc_core.SourceFault.Superseded }
+        if key == s.key { return stelc_core.Input { bytes: .Some(s.bytes.view_of()), stability: s.stability } }
+        stelc_core.Input { bytes: .None, stability: .Sealed }
+    }
+}
+
+priv struct Tape {
+    priv facts: Map<stelc_core.InputKey, Vec<u8>>
+    priv unsealed: Set<stelc_core.InputKey>
+    priv reads: Vec<stelc_core.Read>
+    priv peers: Vec<stelc_core.OutputKey>
+    priv gap: Option<stelc_core.Gap> = .None
+}
+
+impl stelc_core.Reads for Tape {
+    fn observe(mut ctx: Self, selector: stelc_core.Selector) -> Option<stelc_core.Answer> fails { stelc_core.ReadFault } {
+        let k = match selector {
+            stelc_core.Selector.Input(id) => id
+            stelc_core.Selector.Output(out) => { fail stelc_core.ReadFault.Need(out.provider) }
+        }
+        if ctx.unsealed.contains(k) { stelc_core.Reads.untracked(mut ctx, .Unsealed) }
+        if ctx.facts.get_view(k) is .Some(v) {
+            ctx.reads.push(stelc_core.Read { selector, seen: .Present(stelc_core.input_digest(v.view_of())) })
+            return .Some(.Ready(v.to_owned()))
+        }
+        ctx.reads.push(stelc_core.Read { selector, seen: .Absent })
+        .None
+    }
+    fn peer(mut ctx: Self, target: stelc_core.OutputKey) { ctx.peers.push(target) }
+    fn untracked(mut ctx: Self, reason: stelc_core.Gap) {
+        if !(ctx.gap is .Some(.UnknownReach)) { ctx.gap = .Some(reason) }
+    }
+}
+
+@derive(Copy)
+priv struct Echo<R> {}
+
+impl<R: stelc_core.Reads> stelc_core.Stage<R> for Echo<R> {
+    fn produce(_stage: Self, mut ctx: R, product: stelc_core.Product) -> Vec<stelc_core.Output> fails { stelc_core.ReadFault } {
+        let asset = product.subject is .Asset(_)
+        let kind: stelc_core.InputKind = if asset { .AssetBytes } else { .Form }
+        let k = stelc_core.InputKey { subject: product.subject, kind }
+        let value = stelc_core.Reads.observe(mut ctx, .Input(k))?
+        let answer = value ?? stelc_core.Answer.Rejected([])
+        let facet: stelc_core.Facet = if asset { .BakedValue } else { .CheckedUnit }
+        [stelc_core.Output { facet, answer }]
+    }
+}
+
+@derive(Copy)
+priv struct Engine<S, T> { priv base: Option<stelc_core.SnapshotId> = .None }
+
+impl<S: stelc_core.SnapshotSource, T: stelc_core.Stage<Tape>> stelc_core.Query<S, T> for Engine<S, T> {
+    fn evaluate(mut engine: Self, source: S, stage: T, probe: stelc_core.Probe)
+        -> stelc_core.Proposal fails { stelc_core.SourceFault, stelc_core.ReadFault } {
+        let pin = stelc_core.SnapshotSource.pin(source, engine.base)?
+        let ctx = Tape { facts: [], unsealed: [], reads: [], peers: [] }
+        let at = pin.fence.head
+        for k in stelc_core.SnapshotSource.keys(source, at)? {
+            let input = stelc_core.SnapshotSource.fetch(source, at, k)?
+            if input.stability is .HostVolatile { let _ = ctx.unsealed.insert(k) }
+            if input.bytes is .Some(v) { ctx.facts.insert(k, v.to_vec()) }
+        }
+        let outputs = stelc_core.Stage.produce(stage, mut ctx, probe.product)?
+        engine.base = .Some(at)
+        if ctx.gap is .Some(reason) { return stelc_core.Proposal { fence: pin.fence, outputs, evidence: .RunOnly(reason) } }
+        let key = stelc_core.cache_key(probe, move ctx.reads)?
+        let entry = stelc_core.CacheEntry { key, peers: ctx.peers, outputs: [stelc_core.projection(o) for o in outputs] }
+        stelc_core.Proposal { fence: pin.fence, outputs, evidence: .Tracked(entry) }
+    }
+}
+
+priv fn compose() -> bool {
+    let h = stelc_core.digest("plug", b"one")
+    let space = stelc_core.CacheSpace { toolchain: h, format: stelc_core.CACHE_FORMAT }
+    let fence = stelc_core.PublishFence { scope: h, head: stelc_core.SnapshotId { root: h }, generation: stelc_core.CheckoutGen { value: 1 }, exact: h }
+    let key = stelc_core.InputKey { subject: .Member(stelc_core.DefId { hi: 8, lo: 3 }), kind: .Form }
+    let body = stelc_core.DefContent { form: b"body", slots: [] }
+    let store = Store { fence, key, bytes: stelc_core.packed(body) }
+    let engine = Engine<Store, Echo<Tape>> {}
+    let probe = stelc_core.Probe { domain: stelc_core.domain(space, h, h, h), product: stelc_core.Product { subject: key.subject, phase: .Check } }
+    let a = stelc_core.Query.evaluate(mut engine, store, Echo<Tape> {}, probe) ?? return false
+    let .Tracked(first) = a.evidence else { return false }
+    if first.key.reads.len() != 1 || first.key.reads[0].selector != .Input(key) { return false }
+    store.fence.head = stelc_core.SnapshotId { root: stelc_core.digest("plug", b"two") }
+    store.fence.generation.value += 1
+    let b = stelc_core.Query.evaluate(mut engine, store, Echo<Tape> {}, probe) ?? return false
+    let .Tracked(second) = b.evidence else { return false }
+    if first != second { return false }
+    a.fence != b.fence
+}
+
+test "a stage observes one form; identical evidence survives a new pin but the fence changes" {
+    assert compose()
+}
+
+test "a pending peer cannot masquerade as absence and lost reach dominates run-only" {
+    let ctx = Tape { facts: [], unsealed: [], reads: [], peers: [] }
+    let p = stelc_core.Product { subject: .Member(stelc_core.DefId { hi: 1, lo: 2 }), phase: .Behavior }
+    let peer = stelc_core.OutputKey { provider: p, facet: .Behavior }
+    assert (try stelc_core.Reads.observe(mut ctx, .Output(peer))) is .Err(.Need(_))
+    assert ctx.reads.len() == 0
+    stelc_core.Reads.peer(mut ctx, peer)
+    stelc_core.Reads.untracked(mut ctx, .UnknownReach)
+    stelc_core.Reads.untracked(mut ctx, .Unsealed)
+    assert ctx.peers.len() == 1 && ctx.gap is .Some(.UnknownReach)
+}

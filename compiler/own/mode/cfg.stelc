@@ -1,0 +1,503 @@
+/// RPO/SCC CFG construction (`mode_graph`, `mode_cyclic`), critical-edge splitting,
+/// call-argument and mutable sub-slice rewrites, and place predicates for `mode.stelc`.
+namespace stelc.own;
+
+priv fn mode_graph(g: stelc.cfg.Cfg) -> RpoCfg {
+    let n = g.blocks.rows.len()
+    let preds: Vec<Vec<stelc.cfg.BlockId>> = Vec.filled(n, Vec.new<stelc.cfg.BlockId>())
+    let succs: Vec<Vec<stelc.cfg.BlockId>> = []
+    let op_block: Vec<stelc.cfg.BlockId> = Vec.filled(g.ops.rows.len(), g.entry)
+    for b in 0..n {
+        let id: stelc.cfg.BlockId = stelc.Ordinal.of(b)
+        let next = stelc.cfg.term_targets(g.blocks.rows[b].term)
+        for s in next { preds[stelc.Ordinal.index(s)].push(id) }
+        for op in g.blocks.rows[b].ops { op_block[stelc.Ordinal.index(op)] = id }
+        succs.push(next)
+    }
+    let reached = Vec.filled(n, false)
+    let tin = Vec.filled(n, std.u32.MAX)
+    let stack: Vec<stelc.cfg.BlockId> = [g.entry]
+    let cursor: Vec<u64> = [0]
+    let post: Vec<stelc.cfg.BlockId> = []
+    let entry_i = stelc.Ordinal.index(g.entry)
+    reached[entry_i] = true
+    tin[entry_i] = 0u32
+    let clock = 1u32
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let at = stelc.Ordinal.index(stack[top])
+        if cursor[top] < succs[at].len() {
+            let s = succs[at][cursor[top]]
+            cursor[top] = cursor[top] + 1
+            let si = stelc.Ordinal.index(s)
+            if !reached[si] {
+                reached[si] = true
+                tin[si] = clock
+                clock += 1u32
+                stack.push(s)
+                cursor.push(0)
+            }
+        } else {
+            post.push(stack[top])
+            let _ = stack.pop() ?? break; let _ = cursor.pop() ?? break
+        }
+    }
+    let order: Vec<stelc.cfg.BlockId> = []
+    let rpo_index = Vec.filled(n, std.u32.MAX)
+    let i = post.len()
+    while i > 0 {
+        i = i - 1
+        rpo_index[stelc.Ordinal.index(post[i])] = order.len().to_u32()
+        order.push(post[i])
+    }
+    RpoCfg {
+        order, rpo_index, tin, reached, preds, succs, op_block, use_consumer: g.use_consumers(),
+    }
+}
+
+/// Cyclic-block flags, dense 1-based ids for terminal (sink) cyclic SCCs, and the optional
+/// loop-contiguous solve order (empty when no multi-block SCC exists).
+priv struct ModeCycles {
+    priv cyclic: Vec<bool>
+    priv sink_scc: Vec<u32>
+    priv scc_order: Vec<stelc.cfg.BlockId>
+    priv scc_index: Vec<u32>
+}
+
+/// Block visit order for forward fixpoints: `mode.scc_order` when a multi-block SCC exists, else
+/// `mode.rpo.order`.
+@inline
+priv fn mode_solve_order(mode: ModeResult) -> [stelc.cfg.BlockId] {
+    if mode.scc_order.len() > 0 { mode.scc_order.view_of() } else { mode.rpo.order.view_of() }
+}
+
+/// Inverse of `mode_solve_order`, indexed by `BlockId` (`std.u32.MAX` when unreachable).
+@inline
+priv fn mode_solve_index(mode: ModeResult) -> [u32] {
+    if mode.scc_index.len() > 0 { mode.scc_index.view_of() } else { mode.rpo.rpo_index.view_of() }
+}
+
+/// Disjoint-set and worklist state for `mode_loop_order`.
+priv struct LoopForest {
+    priv uf: Vec<u32>
+    priv parent: Vec<u32>
+    priv work: Vec<u32>
+    /// Lazily allocated only on irreducible CFGs (never on structured reducible code).
+    priv extra: Vec<Vec<u32>> = []
+    priv extra_seen: Vec<u32> = []
+    priv irred_budget: u64 = 0u64
+    priv irred_dropped: bool = false
+}
+
+@inline
+priv fn mode_uf_find(mut uf: Vec<u32>, start: u64) -> u64 {
+    let x = start
+    while uf[x].to_u64() != x {
+        let p = uf[x].to_u64()
+        uf[x] = uf[p]
+        x = uf[x].to_u64()
+    }
+    x
+}
+
+/// Whether `h` is an ancestor of `x` in `mode_graph`'s DFS tree (`tin[h] <= tin[x]` and
+/// `tout[h] >= tout[x]`, i.e. `rpo_index[h] <= rpo_index[x]`).
+@inline
+priv fn mode_is_dfs_anc(rpo: RpoCfg, h: u64, x: u64) -> bool {
+    rpo.tin[h] <= rpo.tin[x] && rpo.rpo_index[h] <= rpo.rpo_index[x]
+}
+
+priv fn mode_loop_visit_pred(rpo: RpoCfg, h: u64, pi: u64, mut lf: LoopForest) {
+    if !rpo.reached[pi] { return }
+    let rp = mode_uf_find(mut lf.uf, pi)
+    if rp == h { return }
+    if mode_is_dfs_anc(rpo, h, rp) {
+        lf.parent[rp] = h.to_u32()
+        lf.uf[rp] = h.to_u32()
+        lf.work.push(rp.to_u32())
+        return
+    }
+    // Irreducible entry into `h`'s body from outside `h`'s DFS subtree: forward to `h` so an
+    // enclosing loop still pulls `rp` in, capped at `4 * E + 64` for synthetic irreducible CFGs.
+    if lf.extra.len() == 0 {
+        let n = rpo.reached.len()
+        let edges: u64 = 0u64
+        for b in rpo.order { edges += rpo.preds[stelc.Ordinal.index(b)].len() }
+        lf.extra = Vec.filled(n, Vec.new<u32>())
+        lf.extra_seen = Vec.filled(n, std.u32.MAX)
+        lf.irred_budget = edges * 4u64 + 64u64
+    }
+    if lf.extra_seen[rp] != h.to_u32() {
+        if lf.irred_budget > 0u64 {
+            lf.extra_seen[rp] = h.to_u32()
+            lf.irred_budget -= 1u64
+            lf.extra[h].push(rp.to_u32())
+        } else {
+            lf.irred_dropped = true
+        }
+    }
+}
+
+/// Iterative Havlak loop-nesting forest flattened in pre-order with each header's direct children
+/// in ascending `rpo_index` (no recursion, no nesting-depth cutoff, no sort). Processing headers
+/// in reverse RPO collapses each inner loop into its header before enclosing loops run, so on
+/// reducible CFGs every edge is scanned at most twice (`O((V + E) log V)` with path-halving
+/// union-find) and every loop settles before its exit at arbitrary depth.
+priv fn mode_loop_order(
+    rpo: RpoCfg, scc: Vec<u32>, scc_count: u32,
+) -> (Vec<stelc.cfg.BlockId>, Vec<u32>) {
+    let n = rpo.reached.len()
+    let rlen = rpo.order.len()
+    let lf = LoopForest {
+        uf: [i.to_u32() for i in 0..n],
+        parent: Vec.filled(n, std.u32.MAX),
+        work: [],
+    }
+    for k in 0..rlen {
+        let h = stelc.Ordinal.index(rpo.order[rlen - 1 - k])
+        for p in rpo.preds[h] {
+            let pi = stelc.Ordinal.index(p)
+            if pi != h && rpo.reached[pi] && mode_is_dfs_anc(rpo, h, pi) {
+                mode_loop_visit_pred(rpo, h, pi, mut lf)
+            }
+        }
+        loop {
+            let x = (lf.work.pop() ?? break).to_u64()
+            for p in rpo.preds[x] {
+                mode_loop_visit_pred(rpo, h, stelc.Ordinal.index(p), mut lf)
+            }
+            if lf.extra.len() > 0 && lf.extra[x].len() > 0 {
+                let ex = std.mem.replace<Vec<u32>>(mut lf.extra[x], [])
+                for pu in ex { mode_loop_visit_pred(rpo, h, pu.to_u64(), mut lf) }
+            }
+        }
+    }
+    // Prepend in reverse RPO so each header's child list stays in ascending `rpo_index`.
+    let first_child = Vec.filled(n + 1, std.u32.MAX)
+    let next_sib = Vec.filled(n, std.u32.MAX)
+    for k in 0..rlen {
+        let bi = stelc.Ordinal.index(rpo.order[rlen - 1 - k])
+        let pi = if lf.parent[bi] == std.u32.MAX { n } else { lf.parent[bi].to_u64() }
+        next_sib[bi] = first_child[pi]
+        first_child[pi] = bi.to_u32()
+    }
+    let order: Vec<stelc.cfg.BlockId> = Vec.with_capacity(rlen)
+    let index = Vec.filled(n, std.u32.MAX)
+    if first_child[n] != std.u32.MAX { lf.work.push(first_child[n]) }
+    loop {
+        let bi = (lf.work.pop() ?? break).to_u64()
+        index[bi] = order.len().to_u32()
+        order.push(stelc.Ordinal.of(bi))
+        if next_sib[bi] != std.u32.MAX { lf.work.push(next_sib[bi]) }
+        if first_child[bi] != std.u32.MAX { lf.work.push(first_child[bi]) }
+    }
+    // When the irreducible-edge budget runs out, an enclosing loop may miss a forwarded entry;
+    // stably regroup by Kosaraju's topological SCC ids (1..=scc_count) so top-level SCCs remain
+    // contiguous and topological while preserving the forest order inside each SCC.
+    if lf.irred_dropped {
+        let ns = scc_count.to_u64()
+        let off = Vec.filled(ns, 0u64)
+        for b in order { off[scc[stelc.Ordinal.index(b)].to_u64() - 1u64] += 1u64 }
+        let cur = 0u64
+        for i in 0..ns {
+            let c = off[i]
+            off[i] = cur
+            cur += c
+        }
+        let grouped = Vec.filled(rlen, rpo.order[0])
+        for b in order {
+            let bi = stelc.Ordinal.index(b)
+            let si = scc[bi].to_u64() - 1u64
+            let pos = off[si]
+            off[si] = pos + 1u64
+            grouped[pos] = b
+            index[bi] = pos.to_u32()
+        }
+        order = move grouped
+    }
+    (order, index)
+}
+
+/// The graph is already in reverse postorder. Walking its transpose in that
+/// order visits one strongly connected component at a time (Kosaraju).
+/// A loop's exit can precede its latch in RPO without belonging to the loop.
+/// `sink_scc` stays empty unless a cyclic SCC has no edge leaving it;
+/// `scc_order` and `scc_index` stay empty when no multi-block SCC exists.
+priv fn mode_cyclic(rpo: RpoCfg) -> ModeCycles {
+    let n = rpo.reached.len()
+    let cyclic = Vec.filled(n, false)
+    let scc = Vec.filled(n, 0u32)
+    let sink_scc: Vec<u32> = []
+    let stack: Vec<stelc.cfg.BlockId> = []
+    let members: Vec<u64> = []
+    let next_scc = 0u32
+    let next_sink = 0u32
+    let has_multi = false
+    for root in rpo.order {
+        let ri = stelc.Ordinal.index(root)
+        if scc[ri] != 0u32 { continue }
+        next_scc += 1u32
+        let id = next_scc
+        scc[ri] = id
+        members.clear()
+        stack.push(root)
+        loop {
+            let b = stack.pop() ?? break
+            let bi = stelc.Ordinal.index(b)
+            members.push(bi)
+            for p in rpo.preds[bi] {
+                let pi = stelc.Ordinal.index(p)
+                // An edge back to the root also covers a singleton self-loop.
+                if p == root { cyclic[ri] = true }
+                if !rpo.reached[pi] || scc[pi] != 0u32 { continue }
+                scc[pi] = id
+                cyclic[pi] = true
+                stack.push(p)
+            }
+        }
+        if !cyclic[ri] { continue }
+        if members.len() > 1 { has_multi = true }
+        let is_sink = true
+        for m in members {
+            for s in rpo.succs[m] {
+                if scc[stelc.Ordinal.index(s)] != id { is_sink = false; break }
+            }
+            if !is_sink { break }
+        }
+        if is_sink {
+            if sink_scc.len() == 0 { sink_scc = Vec.filled(n, 0u32) }
+            next_sink += 1u32
+            for m in members { sink_scc[m] = next_sink }
+        }
+    }
+    let (scc_order, scc_index) = if has_multi && rpo.tin.len() == n {
+        mode_loop_order(rpo, scc, next_scc)
+    } else { (Vec.new<stelc.cfg.BlockId>(), Vec.new<u32>()) }
+    ModeCycles { cyclic, sink_scc, scc_order, scc_index }
+}
+
+priv fn block_with(src: stelc.cfg.Block, move ops: Vec<stelc.cfg.OpId>, move term: stelc.cfg.Term, move edge_args: Vec<stelc.cfg.EdgeArgs>) -> stelc.cfg.Block {
+    stelc.cfg.Block { ops, term, loop_head: src.loop_head, term_span: src.term_span, params: src.params.clone(), edge_args }
+}
+
+priv fn split_critical_edges(mut g: stelc.cfg.Cfg) fails { stelc.Unsupported } {
+    let r = mode_graph(g)
+    let n = g.blocks.rows.len()
+    for b in 0..n {
+        if r.succs[b].len() <= 1 { continue }
+        let split = false
+        let term = Option<stelc.cfg.Term>.None
+        let edges: Vec<stelc.cfg.EdgeArgs> = []
+        let rev_span = Option<u32>.None
+        let last_span = Option<u32>.None
+        for e in 0..r.succs[b].len() {
+            let to = r.succs[b][e]
+            if r.preds[stelc.Ordinal.index(to)].len() <= 1 { continue }
+            if !split {
+                rev_span = own_block_span(g, b, SpanDir.Reverse)
+                if g.blocks.rows[b].edge_args.len() > 0 { edges = g.blocks.rows[b].edge_args.clone() }
+                split = true
+            }
+            let bridge: stelc.cfg.BlockId = stelc.Ordinal.of(g.blocks.rows.len())
+            let args: Vec<stelc.cfg.EdgeArgs> = []
+            if edges.len() > 0 {
+                let kept: Vec<stelc.cfg.EdgeArgs> = []
+                for row in move edges {
+                    if row.edge.to_u64() == e { args.push(stelc.cfg.EdgeArgs { edge: 0, args: row.args }) }
+                    else { kept.push(move row) }
+                }
+                edges = kept
+            }
+            let bspan = match rev_span { Option.Some(value) => Option<u32>.Some(value), Option.None => own_block_span(g, stelc.Ordinal.index(to), SpanDir.Forward) }
+            g.blocks.append(stelc.cfg.Block { ops: [], term: stelc.cfg.Term.Goto { to }, loop_head: Option<u32>.None, term_span: bspan, edge_args: args })
+            let retargeted = match term {
+                Option.Some(value) => stelc.cfg.term_retarget(value, e, bridge)
+                Option.None => stelc.cfg.term_retarget(g.blocks.rows[b].term, e, bridge)
+            }
+            if retargeted is Option.Some(value) { term = Option<stelc.cfg.Term>.Some(value) }
+            last_span = bspan
+        }
+        if split {
+            let final_term = match move term {
+                Option.Some(value) => value
+                Option.None => g.blocks.rows[b].term.clone()
+            }
+            let block = block_with(g.blocks.rows[b], g.blocks.rows[b].ops.clone(), move final_term, move edges)
+            own_put(mut g.blocks, stelc.Ordinal.of(b), move block, own_span_site(last_span))?
+        }
+    }
+    own_backfill_spans(mut g)?
+}
+
+/// A plain-bits element passed as a `view` argument beside a `mut` argument of the same root is
+/// copied out first (W2's `call_arg_copied`): the callee gets its own copy, so what it writes
+/// through the `mut` one (`vb_set_reg_bool(mut env, dst, env.reg_bool[src])`) can neither alias
+/// nor move it. The element's site becomes a written copy into a fresh temp just before the call.
+/// Says whether anything changed: the caller's domains are stale then.
+priv fn copy_element_args(mut g: stelc.cfg.Cfg, own: Vec<TypeOwn>) -> bool fails { stelc.Unsupported } {
+    let any_needed = false
+    for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is stelc.cfg.Op.Call { args, conventions, .. } {
+            for i in 0..args.len() {
+                if copy_element_arg(g, own, args, conventions, i) { any_needed = true; break }
+            }
+            if any_needed { break }
+        }
+    }
+    if !any_needed { return false }
+    let changed = false
+    for b in 0..g.blocks.rows.len() {
+        let nops = g.blocks.rows[b].ops.len()
+        let ops: Vec<stelc.cfg.OpId> = []
+        let moved = false
+        for k in 0..nops {
+            let id = g.blocks.rows[b].ops[k]
+            let first: Option<u64> = match g.op_view(id) {
+                stelc.cfg.Op.Call { args, conventions, .. } => for i in 0..args.len() {
+                    if copy_element_arg(g, own, args, conventions, i) { break Option<u64>.Some(i) }
+                } else { Option<u64>.None }
+                _ => Option<u64>.None
+            }
+            if first is Option.Some(start) {
+                let sp = own_op_fallback_span(g, id)
+                let call_changed = false
+                let raw = g.op(id)
+                match move raw {
+                    stelc.cfg.Op.Call { dst, callee, args, type_args, evidence, conventions } => {
+                        for i in start..args.len() {
+                            if i != start && !copy_element_arg(g, own, args, conventions, i) { continue }
+                            let stelc.cfg.Arg.Site { site } = args[i] else { continue }
+                            let us = g.use_site(site)
+                            let temp: stelc.cfg.TempId = stelc.Ordinal.of(g.temps.rows.len())
+                            g.temps.append(g.place_view(us.place).ty)
+                            let read: stelc.cfg.OpId = stelc.cfg.cfg_append_op(mut g, stelc.cfg.Op.Read { dst: temp, site }, sp)
+                            own_put(mut g.uses, site, stelc.cfg.UseSite { place: us.place, how: stelc.cfg.Use.Copy, op: read }, own_span_site(sp))?
+                            if !moved {
+                                ops = Vec.with_capacity(nops + 1)
+                                for prev in 0..k { ops.push(g.blocks.rows[b].ops[prev]) }
+                                moved = true
+                            }
+                            ops.push(read)
+                            args[i] = stelc.cfg.Arg.Temp { temp }
+                            call_changed = true
+                        }
+                        if call_changed {
+                            let call = stelc.cfg.Op.Call { dst, callee, args, type_args, evidence, conventions }
+                            own_put(mut g.ops, id, move call, own_span_site(g.op_span(id)))?
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            if moved { ops.push(id) }
+        }
+        if moved {
+            changed = true
+            let bsite = own_span_site(g.blocks.rows[b].term_span)
+            let block = block_with(g.blocks.rows[b], move ops, g.blocks.rows[b].term.clone(), g.blocks.rows[b].edge_args.clone())
+            own_put(mut g.blocks, stelc.Ordinal.of(b), move block, bsite)?
+        }
+    }
+    changed
+}
+/// A sub-slice cut for a `mut` argument (`f(mut xs[lo..hi])`) writes `xs`'s elements, so the
+/// read of `xs` it is cut from is a `mut` use: `xs` must be writable, no other borrow of it may
+/// overlap the call, and the cut lends `mut` (`flow_loans`). The borrow ends with the call's
+/// temp, so a loop cuts and drops one per iteration. A `copy` read is a `mut` use too: a value
+/// copied only to be cut is still the place it was copied from, and a read-only one is refused
+/// by the loans it carries (`let s = RO; f(mut s[0..1])`). Says whether anything changed.
+priv fn mut_slice_args(mut g: stelc.cfg.Cfg) -> bool fails { stelc.Unsupported } {
+    let def = Vec.filled(g.temps.rows.len(), Option<stelc.cfg.OpId>.None)
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            stelc.cfg.Op.Read { dst, .. } | stelc.cfg.Op.Intrinsic { dst, .. } => def[stelc.Ordinal.index(dst)] = Option.Some(stelc.Ordinal.of(oi))
+            _ => ()
+        }
+    }
+    let changed = false
+    for oi in 0..g.ops.rows.len() {
+        let stelc.cfg.Op.Call { args, conventions, .. } = g.ops.rows[oi] else { continue }
+        for i in 0..args.len() {
+            if i >= conventions.len() || conventions[i] != stelc.Binder.Mut { continue }
+            let stelc.cfg.Arg.Temp { temp } = args[i] else { continue }
+            let site = mode_cut_source(g, def, temp) ?? continue
+            let us = g.use_site(site)
+            if !(us.how is stelc.cfg.Use.Value || us.how is stelc.cfg.Use.View || us.how is stelc.cfg.Use.Copy) { continue }
+            own_put(mut g.uses, site, stelc.cfg.UseSite { place: us.place, how: stelc.cfg.Use.Mut, op: us.op }, own_span_site(own_op_fallback_span(g, stelc.Ordinal.of(oi))))?
+            changed = true
+        }
+    }
+    changed
+}
+/// The use a `slice_sub` result `temp` was cut from, through a chain of cuts (`xs[a..b][c..d]`):
+/// the first cut's first argument's site, or the site of the read that made that argument.
+priv fn mode_cut_source(g: stelc.cfg.Cfg, def: Vec<Option<stelc.cfg.OpId>>, temp: stelc.cfg.TempId) -> Option<stelc.cfg.UseId> {
+    let cut = temp
+    for _ in 0..MODE_CUT_DEPTH {
+        let .Some(at) = def[stelc.Ordinal.index(cut)] else { return Option.None }
+        let stelc.cfg.Op.Intrinsic { row: stelc.intrinsics.IntrinsicId.SliceSub, args, .. } = g.ops.rows[stelc.Ordinal.index(at)] else { return Option.None }
+        if args.len() == 0 { return Option.None }
+        let src = match args[0] {
+            stelc.cfg.Arg.Site { site } => return Option.Some(site)
+            stelc.cfg.Arg.Temp { temp: src } => src
+        }
+        let .Some(rd) = def[stelc.Ordinal.index(src)] else { return Option.None }
+        match g.ops.rows[stelc.Ordinal.index(rd)] {
+            stelc.cfg.Op.Read { site, .. } => return Option.Some(site)
+            stelc.cfg.Op.Intrinsic { row: stelc.intrinsics.IntrinsicId.SliceSub, .. } => cut = src
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+/// Policy helper: a cleanly classified non-linear closure-bearing type stays on the `Lent`
+/// mode/return path (preserving the borrow-only and `Vec`-plus-closure contract).
+@inline
+priv fn own_closure_lent(own: TypeOwn) -> bool {
+    own.kind_refused is Option.None && own.has_closure && !own.linear
+}
+
+/// A value that goes into an owning sink (a built part, a filled field or local, a moved argument)
+/// is taken, not read, unless it is only borrows: a borrow inside an owner, a linear value or a
+/// `mut` handle does not exempt it, since read twice it is two owners. A
+/// value of views and slices alone (`Bits`, not linear) is read, so one `[u8]` fills many rows.
+priv fn needs_owned_move(own: TypeOwn) -> bool { !own.holds_ref || (!own_kind_bits(own) && !own_closure_lent(own)) }
+
+@inline
+priv fn own_place_indexes(g: stelc.cfg.Cfg, pid: stelc.cfg.PlaceId) -> bool {
+    let pi = stelc.Ordinal.index(pid)
+    let slen = g.places.rows[pi].steps.len()
+    for k in 0..slen {
+        if g.places.rows[pi].steps[k] is stelc.cfg.Step.Element { return true }
+    }
+    false
+}
+@inline
+priv fn own_place_derefs(g: stelc.cfg.Cfg, pid: stelc.cfg.PlaceId) -> bool {
+    let pi = stelc.Ordinal.index(pid)
+    let slen = g.places.rows[pi].steps.len()
+    for k in 0..slen {
+        if g.places.rows[pi].steps[k] is stelc.cfg.Step.Deref { return true }
+    }
+    false
+}
+priv fn copy_element_arg(g: stelc.cfg.Cfg, own: Vec<TypeOwn>, args: Vec<stelc.cfg.Arg>, conventions: Vec<stelc.Binder>, i: u64) -> bool {
+    if i >= conventions.len() || conventions[i] != stelc.Binder.View { return false }
+    let stelc.cfg.Arg.Site { site } = args[i] else { return false }
+    let pid = g.use_site(site).place
+    let pi = stelc.Ordinal.index(pid)
+    if g.places.rows[pi].steps.len() == 0 || !own_place_indexes(g, pid) { return false }
+    let ti = stelc.Ordinal.index(g.places.rows[pi].ty)
+    if ti >= own.len() { return false }
+    let t = own[ti]
+    if !t.implicit_copy || t.kind_refused is Option.Some || t.holds_ref || t.linear { return false }
+    let proot = g.places.rows[pi].root
+    for j in 0..args.len() {
+        if j == i || j >= conventions.len() || conventions[j] != stelc.Binder.Mut { continue }
+        if args[j] is stelc.cfg.Arg.Site { site: other } {
+            let opid = g.use_site(other).place
+            if g.place_view(opid).root == proot { return true }
+        }
+    }
+    false
+}

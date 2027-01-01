@@ -1,0 +1,179 @@
+namespace stelc.diag;
+
+test "one fault shows each borrow or move label once per expression in first-seen order" {
+    let first = stelc.ingest.ExprSpan { rel_lo: 0, len: 1 }
+    let ctx = Option.Some(DiagSpanContext.Store { ctx: StoreSpanContext {
+        path: "f.stelc", item_text: "x y", anchor: .None,
+        pres: stelc.Presentation { name: "f", docs: "", locals: [], slots: [] },
+        smap: stelc.ingest.SourceMap {
+            text_key: stelc.zero_hash(), prefix_bytes: 0, docs_len: 0, locals: [], type_params: [],
+            expr_spans: [first, first, stelc.ingest.ExprSpan { rel_lo: 2, len: 1 }],
+        },
+    } })
+    let escape = stelc.Diag {
+        code: .ViewEscapes, site: .Expr { id: 2 },
+        args: [stelc.DiagArg.Word { text: "borrow_expr" }, stelc.DiagArg.Num { n: 0 }],
+    }
+    let moves = [stelc.Diag {
+        code: .UseAfterMove, site: .Expr { id: 2 },
+        args: [stelc.DiagArg.Word { text: "move_expr" }, stelc.DiagArg.Num { n: id }],
+    } for id in 0..3]
+    let f = stelc.drive_core.Fault.rejected(.Access, "f", [
+        escape.clone(), escape, moves[0].clone(), moves[0].clone(), moves[1].clone(), moves[2].clone(),
+    ])
+    let notes = rt_hydrate_fault(f, ctx, 0).notes
+    assert notes.len() == 4
+    assert notes[0].contains("borrowed here") && notes[0].contains("f.stelc:1:1 (expr 0)")
+    assert notes[1].contains("moved here") && notes[1].contains("f.stelc:1:1 (expr 0)")
+    assert notes[2].contains("moved here") && notes[2].contains("f.stelc:1:1 (expr 1)")
+    assert notes[3].contains("moved here") && notes[3].contains("f.stelc:1:3 (expr 2)")
+    let compact = render_fault_with_context(f, ctx, .Compact)
+    assert compact.split("(expr 0): borrowed here").len() == 2
+    assert compact.split("(expr 0): moved here").len() == 2
+    let tty = render_fault_with_context(f, ctx, .Tty)
+    assert tty.split("f.stelc:1:1 (expr 0)").len() == 3
+}
+
+test "access groups keep repeated loans at one escape site and isolate unrelated errors" {
+    let escape = stelc.Diag {
+        code: .ViewEscapes, site: .Expr { id: 2 },
+        args: [stelc.DiagArg.Word { text: "borrow_expr" }, stelc.DiagArg.Num { n: 0 }],
+    }
+    let moved = stelc.Diag {
+        code: .UseAfterMove, site: .Expr { id: 2 },
+        args: [stelc.DiagArg.Word { text: "move_expr" }, stelc.DiagArg.Num { n: 1 }],
+    }
+    let fault = stelc.drive_core.Fault.rejected(.Access, "f", [moved, escape.clone(), escape])
+    let groups = diagnostic_groups(move fault)
+    assert groups.len() == 2
+    let moves = fault_causal_spans(groups[0].why, .None)
+    let borrows = fault_causal_spans(groups[1].why, .None)
+    assert moves.len() == 1 && moves[0].role == "moved"
+    assert borrows.len() == 1 && borrows[0].role == "borrowed"
+}
+
+test "causal span dedup keeps first occurrence order and distinguishes every site variant" {
+    let spans: Vec<CausalSpan> = [
+        CausalSpan { role: "borrowed", message: "borrowed here", site: stelc.Site.Expr { id: 1u32 } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Text { lo: 2u32, hi: 5u32 } },
+        CausalSpan { role: "borrowed", message: "borrowed here", site: stelc.Site.Expr { id: 1u32 } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Whole },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Text { lo: 2u32, hi: 5u32 } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Decl { part: stelc.DeclSitePart.Header } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Decl { part: stelc.DeclSitePart.StructField { index: 1u64 } } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Decl { part: stelc.DeclSitePart.EnumVariant { index: 1u64, field: Option.None } } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Decl { part: stelc.DeclSitePart.EnumVariant { index: 1u64, field: Option.Some(0u64) } } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Decl { part: stelc.DeclSitePart.Op { index: 1u64 } } },
+        CausalSpan { role: "moved", message: "other message", site: stelc.Site.Decl { part: stelc.DeclSitePart.Header } },
+        CausalSpan { role: "moved", message: "borrowed here", site: stelc.Site.Decl { part: stelc.DeclSitePart.Header } },
+    ]
+    let out = dedup_causal_spans(move spans)
+    assert out.len() == 9u64
+    assert out[0].site == stelc.Site.Expr { id: 1u32 }
+    assert out[1].site == stelc.Site.Text { lo: 2u32, hi: 5u32 }
+    assert out[2].site == stelc.Site.Whole
+    assert out[3].site == stelc.Site.Decl { part: stelc.DeclSitePart.Header } && out[3].message == "borrowed here"
+    assert out[4].site == stelc.Site.Decl { part: stelc.DeclSitePart.StructField { index: 1u64 } }
+    assert out[5].site == stelc.Site.Decl { part: stelc.DeclSitePart.EnumVariant { index: 1u64, field: Option.None } }
+    assert out[6].site == stelc.Site.Decl { part: stelc.DeclSitePart.EnumVariant { index: 1u64, field: Option.Some(0u64) } }
+    assert out[7].site == stelc.Site.Decl { part: stelc.DeclSitePart.Op { index: 1u64 } }
+    assert out[8].message == "other message" && out[8].site == stelc.Site.Decl { part: stelc.DeclSitePart.Header }
+    let many: Vec<CausalSpan> = []
+    for i in 0..500u64 {
+        many.push(CausalSpan { role: "moved", message: "same message", site: stelc.Site.Expr { id: i.to_u32() } })
+    }
+    let many_out = dedup_causal_spans(move many)
+    assert many_out.len() == 500u64
+    assert many_out[0].site == stelc.Site.Expr { id: 0u32 }
+    assert many_out[499].site == stelc.Site.Expr { id: 499u32 }
+}
+
+test "fault_causal_spans deduplicates repeated diagnostic causal sites in first-seen order" {
+    let escape = stelc.Diag {
+        code: .ViewEscapes, site: .Expr { id: 2 },
+        args: [stelc.DiagArg.Word { text: "borrow_expr" }, stelc.DiagArg.Num { n: 0 }],
+    }
+    let moves = [stelc.Diag {
+        code: .UseAfterMove, site: .Expr { id: 2 },
+        args: [stelc.DiagArg.Word { text: "move_expr" }, stelc.DiagArg.Num { n: id }],
+    } for id in 0..3]
+    let why = stelc.drive.Why.Rejected { diags: [
+        escape.clone(), escape, moves[0].clone(), moves[0].clone(), moves[1].clone(), moves[2].clone(),
+    ] }
+    let spans = fault_causal_spans(why, Option<stelc.Presentation>.None)
+    assert spans.len() == 4u64
+    assert spans[0].message == "borrowed here" && spans[0].site == stelc.Site.Expr { id: 0u32 }
+    assert spans[1].message == "moved here" && spans[1].site == stelc.Site.Expr { id: 0u32 }
+    assert spans[2].message == "moved here" && spans[2].site == stelc.Site.Expr { id: 1u32 }
+    assert spans[3].message == "moved here" && spans[3].site == stelc.Site.Expr { id: 2u32 }
+}
+
+test "dup_token_len_in_ctx strips sourcemap prefix_bytes before measuring the duplicate token" {
+    let text = "namespace w;\nfn run() -> u64 { 1 }\n"
+    let ctx = DiagSpanContext.Store { ctx: StoreSpanContext {
+        path: "src/run.stelc",
+        item_text: text,
+        smap: stelc.ingest.SourceMap { text_key: stelc.zero_hash(), prefix_bytes: 13u32, docs_len: 0u32, expr_spans: [], locals: [], type_params: [] },
+        anchor: Option.Some { value: stelc.ingest.ItemAnchor { lineage: stelc.ingest.Lineage { hi: 0u64, lo: 1u64 }, file_byte_lo: 0u32, start_line: 1u32, start_col: 1u32 } },
+        pres: stelc.Presentation { name: "w.run", docs: "", locals: [], slots: [] },
+    } }
+    assert dup_token_len_in_ctx(ctx, 3u64) == 3u64
+    let d = stelc.Diag {
+        code: stelc.Code.DuplicateDefinition,
+        site: stelc.Site.Text { lo: 3u32, hi: 3u32 },
+        args: [stelc.DiagArg.Word { text: "w.run" }, stelc.DiagArg.Num { n: 3u64 }, stelc.DiagArg.Num { n: 3u64 }],
+    }
+    let spans = dup_prior_spans(d, ctx, "w.run", Map.new<str, DiagSpanContext>())
+    assert spans.len() == 1u64
+    assert span_text(spans[0].source, spans[0].span.start, spans[0].span.end) == "run"
+}
+
+test "dup_prior_spans treats normalized equivalent paths as the same file" {
+    let source = "namespace demo;\nfn helper() -> u64 { 1 }\n"
+    let ctx = DiagSpanContext.Text { path: "src/foo.stelc", source }
+    let sites = stelc.DeclarationSites { label: "demo.helper", first: "./src/foo.stelc", second: "src/foo.stelc" }
+    let d = sites.diagnostic(stelc.Site.Text { lo: 999u32, hi: 999u32 })
+    let spans = dup_prior_spans(d, ctx, "demo.helper", Map.new<str, DiagSpanContext>())
+    assert spans.len() == 1u64
+    assert span_text(spans[0].source, spans[0].span.start, spans[0].span.end) == "fn helper"
+}
+
+test "diagnostic_groups splits check faults one per entry in order" {
+    let fault = stelc.drive_core.Fault.rejected(.Check, "errs.main", [
+        stelc.Diag {
+            code: .TypeMismatch,
+            site: .Expr { id: 1 },
+            args: [.Word { text: "u64" }, .Word { text: "str" }],
+        },
+        stelc.Diag {
+            code: .TypeMismatch,
+            site: .Expr { id: 3 },
+            args: [.Word { text: "u64" }, .Word { text: "str" }],
+        },
+        stelc.Diag {
+            code: .DotCall,
+            site: .Expr { id: 5 },
+            args: [.Word { text: "len" }, .Word { text: "str" }],
+        },
+        stelc.Diag {
+            code: .TypedHole,
+            site: .Expr { id: 7 },
+            args: [.Word { text: "todo" }, .Word { text: "u64" }],
+        },
+        stelc.Diag {
+            code: .TypedHole,
+            site: .Expr { id: 7 },
+            args: [.Word { text: "todo" }, .Word { text: "u64" }],
+        },
+    ])
+    let groups = diagnostic_groups(move fault)
+    assert groups.len() == 5
+    let want_ids: [u32; 5] = [1, 3, 5, 7, 7]
+    for i in 0..5 {
+        assert groups[i].stage is .Check
+        assert groups[i].item == "errs.main"
+        assert groups[i].why is .Rejected { diags }
+            && diags.len() == 1
+            && diags[0].site == stelc.Site.Expr { id: want_ids[i] }
+    }
+}

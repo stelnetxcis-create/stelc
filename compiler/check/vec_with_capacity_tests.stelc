@@ -1,0 +1,303 @@
+namespace stelc.check;
+
+priv fn vwc_item_name(s: stelc.Surface, i: u64) -> str {
+    let item = s.items[i]
+    let space = if item.ns.len != 0 { item.ns.clone() } else { s.ns.clone() }
+    if item.name.len == 0 { "" } else { stelc.declared_full(item, space, item.name) }
+}
+
+priv fn vwc_slots(env: stelc.Sigs, d: stelc.Def) -> Vec<u32> fails { stelc.Unsupported } {
+    let out: Vec<u32> = []
+    for sl in d.slots {
+        if sl.target == stelc.zero_hash() { out.push(std.u32.MAX) }
+        else {
+            let row = env.defs.index_of(sl.target) ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed)
+            out.push(row.to_u32())
+        }
+    }
+    out
+}
+
+priv fn vwc_check_full(std_src: str, app_src: str, trust: Option<(stelc.PackageId, stelc.PackageTrust)>) -> (stelc.Checked, stelc.Sigs, Vec<stelc.PackageId>, Vec<stelc.PackageTrust>) fails { stelc.Rejected, stelc.Unsupported } {
+    let names = stelc.Names { bindings: Map.new(), by_hash: Map.new(), prelude: stelc.resolve.std_prelude() }
+    let env = stelc.Sigs.empty()
+    let row_pkgs: Vec<stelc.PackageId> = []
+    let row_trusts: Vec<stelc.PackageTrust> = []
+    let app_pkg = stelc.PackageId.of_root("apps/demo")
+    let std_tree = stelc.parse(std_src)?
+    let std_ids: Vec<u32> = [i.to_u32() for i in 0..std_tree.items.len()]
+    let std_rows = stelc.resolve.resolve_items_at(std_tree, std_ids, names, "std/vwc_probe.stelc")?
+    for i in 0..std_rows.len() {
+        let d = std_rows[i].draft.def
+        env.slot = vwc_slots(env, d)?
+        let edges: Vec<Option<u32>> = [if row == std.u32.MAX { .None } else { .Some(row) } for row in env.slot]
+        let sig = sig_of(d, env)?
+        let h = stelc.resolve.group_plain_hash(d, std_tree.items[i].span)?
+        let nm = vwc_item_name(std_tree, i)
+        stelc.Sigs.push_instance(mut env, h, sig, edges)
+        env.names.push(nm.clone())
+        if trust is .Some((std_pkg, std_trust)) {
+            row_pkgs.push(std_pkg)
+            row_trusts.push(std_trust)
+        }
+        if nm != "" { stelc.Names.bind(mut names, nm, h) }
+    }
+    let app_tree = stelc.parse(app_src)?
+    let app_ids: Vec<u32> = [i.to_u32() for i in 0..app_tree.items.len()]
+    let app_rows = stelc.resolve.resolve_items_at(app_tree, app_ids, names, "app/vwc_probe.stelc")?
+    let last = app_rows.len() - 1
+    for i in 0..last {
+        let d = app_rows[i].draft.def
+        env.slot = vwc_slots(env, d)?
+        let edges: Vec<Option<u32>> = [if row == std.u32.MAX { .None } else { .Some(row) } for row in env.slot]
+        let sig = sig_of(d, env)?
+        let h = stelc.resolve.group_plain_hash(d, app_tree.items[i].span)?
+        stelc.Sigs.push_instance(mut env, h, sig, edges)
+        env.names.push(vwc_item_name(app_tree, i))
+        if trust is .Some(_) {
+            row_pkgs.push(app_pkg)
+            row_trusts.push(.User)
+        }
+    }
+    let sd = app_rows[last].draft.clone()
+    env.slot = vwc_slots(env, sd.def)?
+    let checked = if trust is .Some(_) {
+        let own_sig = sig_of(sd.def, env)?
+        let full = fill_restore_dot_slots(sd, env)
+        let (c, _) = fx_check_outcome(check_subject_with_sig(
+            move sd,
+            move full,
+            .None,
+            own_sig,
+            "",
+            "app/vwc_probe.stelc",
+            .Some(.User),
+            .None,
+            .Some(app_pkg),
+            row_pkgs.clone(),
+            row_trusts.clone(),
+            .None,
+            [],
+            .Public,
+            move [],
+        ))?
+        c
+    } else {
+        check_draft(sd, fill_restore_dot_slots(sd, env))?
+    }
+    checked.cfg.validate()?
+    (checked, env, row_pkgs, row_trusts)
+}
+
+priv fn vwc_check_impl(std_src: str, app_src: str, trust: Option<(stelc.PackageId, stelc.PackageTrust)>) -> stelc.cfg.Cfg fails { stelc.Rejected, stelc.Unsupported } {
+    vwc_check_full(std_src, app_src, trust)?.0.cfg
+}
+
+priv fn vwc_check(std_src: str, app_src: str) -> stelc.cfg.Cfg fails { stelc.Rejected, stelc.Unsupported } {
+    vwc_check_trust(std_src, app_src, "std", .Std)?
+}
+
+priv fn vwc_check_trust(std_src: str, app_src: str, std_root: str, std_trust: stelc.PackageTrust) -> stelc.cfg.Cfg fails { stelc.Rejected, stelc.Unsupported } {
+    vwc_check_impl(std_src, app_src, .Some((stelc.PackageId.of_root(std_root), std_trust)))?
+}
+
+priv fn vwc_calls(g: stelc.cfg.Cfg) -> u64 {
+    let n: u64 = 0
+    for op in g.ops.rows { if op is stelc.cfg.Op.Call { n += 1 } }
+    n
+}
+
+priv fn vwc_intrinsics(g: stelc.cfg.Cfg, want: stelc.intrinsics.IntrinsicId) -> u64 {
+    let n: u64 = 0
+    for op in g.ops.rows { if op is stelc.cfg.Op.Intrinsic { row, .. } && row == want { n += 1 } }
+    n
+}
+
+test "std.Vec.with_capacity skips buf_grow_u8 lowering for refined-u8 and generic element types" {
+    let std_src = "namespace std;\ntrait Discard {}\ntrait Storable {}\nfn std.buf.new<T: ?Discard>() -> buf<T> = @intrinsic(\"buf_new\")\nstruct Vec<T> { items: buf<T> }\nfn Vec.with_capacity<T: ?Discard>(cap: u64) -> Vec<T> { let _ = cap; Vec { items: std.buf.new<T>() } }\n"
+    let grow = stelc.intrinsics.IntrinsicId.BufGrowU8
+
+    // Direct and transitive refinements over u8 erase to BirScalar.U8 and must stay Op.Call.
+    let g_ref = vwc_check(std_src, "namespace app;\ntype Small = u8 where self <= 3u8\nfn f(n: u64) -> std.Vec<Small> { std.Vec.with_capacity<Small>(n) }")?
+    assert vwc_calls(g_ref) == 1 && vwc_intrinsics(g_ref, grow) == 0
+
+    let g_nested = vwc_check(std_src, "namespace app;\ntype Small = u8 where self <= 3u8\ntype Tiny = Small where self <= 1u8\nfn f(n: u64) -> std.Vec<Tiny> { std.Vec.with_capacity<Tiny>(n) }")?
+    assert vwc_calls(g_nested) == 1 && vwc_intrinsics(g_nested, grow) == 0
+
+    // Inferred element type from the return annotation still skips lowering for refined u8.
+    let g_infer = vwc_check(std_src, "namespace app;\ntype Small = u8 where self <= 3u8\nfn f(n: u64) -> std.Vec<Small> { std.Vec.with_capacity(n) }")?
+    assert vwc_calls(g_infer) == 1 && vwc_intrinsics(g_infer, grow) == 0
+
+    // Generic type parameter (may instantiate to u8 at monomorphization) must stay Op.Call.
+    let g_param = vwc_check(std_src, "namespace app;\nfn f<T: std.Storable>(n: u64) -> std.Vec<T> { std.Vec.with_capacity<T>(n) }")?
+    assert vwc_calls(g_param) == 1 && vwc_intrinsics(g_param, grow) == 0
+
+    // Refinement over a concrete non-u8 scalar still lowers to BufGrowU8 without changing its base.
+    let g_u64 = vwc_check(std_src, "namespace app;\ntype Pos = u64 where self > 0u64\nfn f(n: u64) -> std.Vec<Pos> { std.Vec.with_capacity<Pos>(n) }")?
+    assert vwc_calls(g_u64) == 0 && vwc_intrinsics(g_u64, grow) == 1
+
+    // Full 32-hop (`SIG_WF_NOMINAL_HOPS`) refinement chains remain accepted without failing checking.
+    let chain_u64 = "namespace app;\ntype W0 = u64 where self >= 0u64\n"
+    let chain_u8 = "namespace app;\ntype B0 = u8 where self >= 0u8\n"
+    for k in 1..SIG_WF_NOMINAL_HOPS {
+        chain_u64 = "${chain_u64}type W${k} = W${k - 1} where self >= 0u64\n"
+        chain_u8 = "${chain_u8}type B${k} = B${k - 1} where self >= 0u8\n"
+    }
+    chain_u64 = "${chain_u64}fn f(n: u64) -> std.Vec<W31> { std.Vec.with_capacity<W31>(n) }\n"
+    chain_u8 = "${chain_u8}fn f(n: u64) -> std.Vec<B31> { std.Vec.with_capacity<B31>(n) }\n"
+    let g_w31 = vwc_check(std_src, chain_u64)?
+    assert vwc_calls(g_w31) == 0 && vwc_intrinsics(g_w31, grow) == 1
+    let g_b31 = vwc_check(std_src, chain_u8)?
+    assert vwc_calls(g_b31) == 1 && vwc_intrinsics(g_b31, grow) == 0
+}
+
+type VwcSmallByte = u8 where self <= 3u8
+type VwcTinyByte = VwcSmallByte where self <= 1u8
+type VwcPosWord = u64 where self > 0u64
+
+priv fn vwc_alloc_generic<T: std.Storable>(n: u64) -> Vec<T> {
+    Vec.with_capacity<T>(n)
+}
+
+test "Vec.with_capacity returns len 0 for refined-u8 and generic-at-u8 allocations" {
+    let a: Vec<VwcSmallByte> = Vec.with_capacity(64u64)
+    let b: Vec<VwcTinyByte> = Vec.with_capacity(64u64)
+    let c: Vec<u8> = vwc_alloc_generic<u8>(64u64)
+    let d: Vec<VwcSmallByte> = vwc_alloc_generic<VwcSmallByte>(64u64)
+    let e: Vec<VwcPosWord> = Vec.with_capacity(16u64)
+    let f: Vec<u64> = vwc_alloc_generic<u64>(16u64)
+    assert a.len() == 0u64 && b.len() == 0u64 && c.len() == 0u64 && d.len() == 0u64
+    assert e.len() == 0u64 && f.len() == 0u64
+}
+
+priv fn vwc_comp_std() -> str {
+    """
+namespace std;
+trait Discard {}
+trait Storable {}
+fn std.buf.new<T: ?Discard>() -> buf<T> = @intrinsic("buf_new")
+fn std.buf.push<T: ?Discard>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+struct Vec<T> { items: buf<T> }
+fn Vec.new<T: ?Discard>() -> Vec<T> { Vec { items: std.buf.new<T>() } }
+fn Vec.push<T: ?Discard>(mut v: Vec<T>, move x: T) { std.buf.push<T>(mut v.items, move x) }
+"""
+}
+
+priv fn vwc_check_and_recheck(std_src: str, app_src: str) -> (u64, u64, u64, u64) fails { stelc.Rejected, stelc.Unsupported, stelc.codec.Unsupported, std.Malformed } {
+    let std_pkg = stelc.PackageId.of_root("std")
+    let app_pkg = stelc.PackageId.of_root("apps/demo")
+    let (draft_c, env, row_pkgs, row_trusts) = vwc_check_full(std_src, app_src, .Some((std_pkg, .Std)))?
+    let bytes = stelc.codec.encode(draft_c.def)?
+    let decoded = stelc.codec.decode(bytes.view_of())?
+    let reenv = seal_relink_slots(env, decoded)?
+    let re_sig = sig_of(decoded, reenv)?
+    let (seal_c, _) = fx_check_outcome(check_subject_with_sig(
+        stelc.Draft { def: decoded, open: [] }, reenv, .None, re_sig, "", "app/vwc_probe.stelc",
+        .Some(.User), .None, .Some(app_pkg), move row_pkgs, move row_trusts,
+        .None, [], .Public, move [],
+    ))?
+    let grow = stelc.intrinsics.IntrinsicId.BufGrowU8
+    (draft_c.cfg.ops.rows.len(), seal_c.cfg.ops.rows.len(), vwc_intrinsics(draft_c.cfg, grow), vwc_intrinsics(seal_c.cfg, grow))
+}
+
+test "total exact-length counted Vec loops emit preheader BufGrowU8" {
+    let std_src = vwc_comp_std()
+    let grow = stelc.intrinsics.IntrinsicId.BufGrowU8
+
+    // Positive: slice, struct-field projection, Vec, move Vec, fixed array, 0..n, a..b, if/else,
+    // wrapping arithmetic, nested (inner loop only), refined u64, branching source, late-inferred.
+    let positives: Vec<(str, u64)> = [
+        ("namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { [x ^ 1 for x in xs] }", 1u64),
+        ("namespace app;\n@derive(Copy) struct Pair { a: u64, b: u64 }\nfn f(xs: [Pair]) -> std.Vec<u64> { [x.a for x in xs] }", 1u64),
+        ("namespace app;\nfn f(xs: std.Vec<u64>) -> std.Vec<u64> { [x for x in xs] }", 1u64),
+        ("namespace app;\nfn f(move xs: std.Vec<u64>) -> std.Vec<u64> { [x for x in move xs] }", 1u64),
+        ("namespace app;\nfn f(xs: [u64; 4]) -> std.Vec<u64> { [x for x in xs] }", 1u64),
+        ("namespace app;\nfn f(n: u64) -> std.Vec<std.Vec<u64>> { [std.Vec.new<u64>() for _ in 0..n] }", 1u64),
+        ("namespace app;\nfn f(a: u64, b: u64) -> std.Vec<u64> { [i for i in a..b] }", 1u64),
+        ("namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { [if x > 0 { x } else { 1u64 } for x in xs] }", 1u64),
+        ("namespace app;\n@overflow(wrap) fn f(n: u64) -> std.Vec<u64> { [i * 3 + 1 for i in 0..n] }", 1u64),
+        ("namespace app;\nfn f(n: u64, m: u64) -> std.Vec<std.Vec<u64>> { [[j for j in 0..m] for _ in 0..n] }", 1u64),
+        ("namespace app;\ntype Pos = u64 where self > 0u64\nfn f(xs: [Pos]) -> std.Vec<Pos> { [x for x in xs] }", 1u64),
+        ("namespace app;\nfn f(c: bool, a: [u64], b: [u64]) -> std.Vec<u64> { [x for x in (if c { a } else { b })] }", 1u64),
+        ("namespace app;\nfn f(n: u64) -> std.Vec<u64> { let v = [0 for _ in 0..n]; v }", 1u64),
+    ]
+    for (src, want) in positives {
+        let g = vwc_check(std_src, src)?
+        assert vwc_intrinsics(g, grow) == want
+    }
+    let g_cl = vwc_check(std_src, "namespace app;\nfn apply(k: u64, mk: |u64| -> std.Vec<u64>) -> std.Vec<u64> { mk(k) }\nfn f(n: u64) -> std.Vec<u64> { apply(n, |k: u64| -> std.Vec<u64> { [i for i in 0..k] }) }")?
+    assert g_cl.closures.rows.len() == 1 && vwc_intrinsics(g_cl.closures.rows[0].body, grow) == 1
+
+    // Negative: u8, refined u8, generic T, filtered, fallible, break/continue/return, unit- or
+    // value-returning calls (including non-returning exit-shaped calls on huge ranges), trapping
+    // arithmetic, user indexing, inner loops, reused/pre-pushed/aliased/double-pushed Vec, non-u64,
+    // borrow-bearing elements, inline block literals, and untrusted std.Vec.
+    let negatives: Vec<str> = [
+        "namespace app;\nfn f(xs: [u8]) -> std.Vec<u8> { [x for x in xs] }",
+        "namespace app;\ntype Small = u8 where self <= 3u8\nfn f(xs: [Small]) -> std.Vec<Small> { [x for x in xs] }",
+        "namespace app;\nfn f<T: std.Storable>(move xs: std.Vec<T>) -> std.Vec<T> { [x for x in move xs] }",
+        "namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { [x for x in xs if x > 0] }",
+        "namespace app;\nstruct Boom {}\nfn step(x: u64) -> u64 fails { Boom } { x }\nfn f(xs: [u64]) -> std.Vec<u64> fails { Boom } { [step(x)? for x in xs] }",
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for i in 0..n { if i == 3 { break }; std.Vec.push(mut v, i) }; v }",
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for i in 0..n { if i == 3 { continue }; std.Vec.push(mut v, i) }; v }",
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { [if i == 3 { return std.Vec.new() } else { i } for i in 0..n] }",
+        "namespace app;\nservice Proc { fn exit(code: u8); }\nfn f() -> std.Vec<u64> needs { Proc } { let v: std.Vec<u64> = std.Vec.new(); for i in 0u64..18446744073709551615u64 { if i == 3 { Proc.exit(0u8) }; std.Vec.push(mut v, i) }; v }",
+        "namespace app;\nservice Proc { fn exit(code: u8); }\nfn item(i: u64) -> u64 needs { Proc } { i }\nfn f() -> std.Vec<u64> needs { Proc } { [item(i) for i in 0u64..281474976710656u64] }",
+        "namespace app;\nfn item(i: u64) -> u64 { i }\nfn f(n: u64) -> std.Vec<u64> { [item(i) for i in 0..n] }",
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { [i + 1 for i in 0..n] }",
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { [1u64 / i for i in 0..n] }",
+        "namespace app;\nfn f(xs: [u64], n: u64) -> std.Vec<u64> { [xs[i] for i in 0..n] }",
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for i in 0..n { while i == 0 {}; std.Vec.push(mut v, i) }; v }",
+        "namespace app;\nfn f(k: u64, xs: [u64]) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for _ in 0..k { for x in xs { std.Vec.push(mut v, x) } }; v }",
+        "namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); std.Vec.push(mut v, 9u64); for x in xs { std.Vec.push(mut v, x) }; v }",
+        "namespace app;\nfn f() -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for x in v { std.Vec.push(mut v, x) }; v }",
+        "namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for x in xs { std.Vec.push(mut v, x); std.Vec.push(mut v, x) }; v }",
+        "namespace app;\nfn f(n: u32) -> std.Vec<u32> { [i for i: u32 in 0u32..n] }",
+        "namespace app;\nfn f(xs: [view str]) -> std.Vec<view str> { [x for x in xs] }",
+        "namespace app;\n@inline fn run_blk(b: || -> ()) { b() }\nfn f(n: u64) -> std.Vec<u64> { let v: std.Vec<u64> = std.Vec.new(); for i in 0..n { run_blk(|| { let _ = i }); std.Vec.push(mut v, i) }; v }",
+    ]
+    for src in negatives {
+        let g = vwc_check(std_src, src)?
+        assert vwc_intrinsics(g, grow) == 0
+    }
+    let g_untrusted = vwc_check_trust(std_src, "namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { [x for x in xs] }", "apps/fake_std", .User)?
+    assert vwc_intrinsics(g_untrusted, grow) == 0
+
+    // Draft and sealed re-check produce identical op counts and BufGrowU8 counts, including when
+    // the comprehension element type is inferred late from the return type.
+    for src in [
+        "namespace app;\nfn f(n: u64) -> std.Vec<u64> { let v = [0 for _ in 0..n]; v }",
+        "namespace app;\nfn f(a: u64, b: u64) -> std.Vec<u64> { [i for i in a..b] }",
+        "namespace app;\nfn f(xs: [u64]) -> std.Vec<u64> { [x ^ 1 for x in xs] }",
+    ] {
+        let (d_ops, s_ops, d_grow, s_grow) = vwc_check_and_recheck(std_src, src)?
+        assert d_grow == 1 && s_grow == 1 && d_ops == s_ops
+    }
+}
+
+/// Without pre-sizing, 1,024 pushes perform repeated growth allocations and trap this budget.
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn vwc_comp_one_alloc(n: u64) -> Vec<u64> {
+    [i for i in 0..n]
+}
+
+test "pre-sized Vec comprehensions allocate once and preserve runtime values" {
+    let big = vwc_comp_one_alloc(1024u64)
+    assert big.len() == 1024 && big[0] == 0 && big[1023] == 1023
+    let empty_u64: Vec<u64> = [i for i in 0u64..0u64]
+    let inv_u64: Vec<u64> = [i for i in 10u64..3u64]
+    let eq_u64: Vec<u64> = [i for i in 5u64..5u64]
+    let sub_u64: Vec<u64> = [i for i in 3u64..7u64]
+    let zst: Vec<()> = [() for _ in 0u64..8u64]
+    let bytes: Vec<u8> = [b for b in [1u8, 2u8, 3u8]]
+    let small_in: [VwcSmallByte; 3] = [0u8, 1u8, 2u8]
+    let small: Vec<VwcSmallByte> = [b for b in small_in]
+    let early: Vec<u64> = Vec.new()
+    for i in 0u64..std.u64.MAX {
+        if i == 3 { break }
+        early.push(i)
+    }
+    assert empty_u64.len() == 0 && inv_u64.len() == 0 && eq_u64.len() == 0
+    assert sub_u64 == [3u64, 4u64, 5u64, 6u64] && early == [0u64, 1u64, 2u64]
+    assert zst.len() == 8 && bytes == [1u8, 2u8, 3u8] && small.len() == 3
+}

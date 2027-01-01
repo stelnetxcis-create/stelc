@@ -1,0 +1,34 @@
+/// Checkout-owned sealed digest and cache-environment helpers shared by lint, b2b, and test planning.
+namespace stelc.drive;
+
+/// Sealed file digests from the accepted `k2-cache` checkout state when it matches `fence`.
+priv fn k2_sealed_checkout_digests(
+    db: str,
+    fence: stelc_core.PublishFence,
+    head: stelc.store_v2.HeadId = .Default,
+) -> Option<Vec<stelc_core.ContentDigest>> needs { std.sys.Fs } {
+    if db == "" { return .None }
+    let cache_dir = head_cache_dir(db, head)
+    for kind in [stelc.query.IndexKind.BranchGreen, stelc.query.IndexKind.Selection] {
+        let .Some(seal) = (try stelc.query.read_index(cache_dir, kind)).ok() else { continue }
+        if seal.pin.fence != fence { continue }
+        let .Some(held) = seal.checkout else { continue }
+        if qv2_checkout_files(cache_dir, held) is .Some(files) { return .Some(files) }
+    }
+    .None
+}
+
+priv fn k2_sealed_checkout_map(digests: Option<Vec<stelc_core.ContentDigest>>, program: stelc.drive_core.PkgProgram) -> Option<Map<str, stelc_core.ContentDigest>> {
+    let .Some(vec) = digests else { return .None }
+    if vec.len() != program.files.len() { return .None }
+    let out = Map.with_capacity<str, stelc_core.ContentDigest>(vec.len())
+    for i in 0..vec.len() { out.insert(program.files[i].path.clone(), vec[i]) }
+    .Some(move out)
+}
+
+priv fn k2_cache_env_ok() -> bool needs { std.os.Libc } {
+    !stelc.drive_core.env_is_one("STELC_RT_NOCACHE") &&
+        !stelc.drive_core.env_is_one("STELC_NO_VERDICT_CACHE") &&
+        !stelc.drive_core.env_is_one("STELC_QUERY_V2_COLD") &&
+        stelc.drive_core.VerifyMode.from_env() is .Remember
+}

@@ -1,0 +1,214 @@
+/// Post-instantiation bulk-copy lowering for root-vouched `std.slice.to_vec<T>`.
+namespace stelc.link
+
+/// One-block CFG emitter keeping `UseSite.op` and `spans` aligned with `ops`.
+priv struct SliceToVecEmit {
+    priv g: stelc.cfg.Cfg
+    priv ops: Vec<stelc.cfg.OpId>
+    priv uses: Vec<stelc.cfg.UseSite>
+    priv span: Option<u32>
+}
+
+priv fn SliceToVecEmit.temp(mut e: SliceToVecEmit, ty: stelc.TyId) -> stelc.cfg.TempId {
+    stelc.push_id(mut e.g.temps, ty)
+}
+
+priv fn SliceToVecEmit.site(
+    mut e: SliceToVecEmit, place: stelc.cfg.PlaceId, how: stelc.cfg.Use,
+) -> stelc.cfg.UseId {
+    let id: stelc.cfg.UseId = stelc.Ordinal.of(e.uses.len())
+    let op: stelc.cfg.OpId = stelc.Ordinal.of(e.g.ops.rows.len())
+    e.uses.push(stelc.cfg.UseSite { place, how, op })
+    id
+}
+
+priv fn SliceToVecEmit.emit(mut e: SliceToVecEmit, move op: stelc.cfg.Op) {
+    e.ops.push(stelc.cfg.cfg_append_op(mut e.g, move op, e.span))
+}
+
+priv fn SliceToVecEmit.read(
+    mut e: SliceToVecEmit, place: stelc.cfg.PlaceId, how: stelc.cfg.Use, ty: stelc.TyId,
+) -> stelc.cfg.TempId {
+    let dst = e.temp(ty)
+    let site = e.site(place, how)
+    e.emit(.Read { dst, site })
+    dst
+}
+
+priv fn SliceToVecEmit.intrinsic(
+    mut e: SliceToVecEmit,
+    ty: stelc.TyId,
+    row: stelc.intrinsics.IntrinsicId,
+    move args: Vec<stelc.cfg.Arg>,
+    move type_args: Vec<stelc.TyId>,
+) -> stelc.cfg.TempId {
+    let dst = e.temp(ty)
+    e.emit(.Intrinsic { dst, row, args, type_args })
+    dst
+}
+
+/// Whether `ret` is `std.Vec<elem>` with its single `buf<T>` field and default non-linear layout.
+priv fn is_std_vec_of(
+    env: stelc.Sigs, types: stelc.Types, ret: stelc.TyId, elem: stelc.TyId,
+) -> bool {
+    let ri = stelc.Ordinal.index(ret)
+    if ri >= types.nodes.len() { return false }
+    let .Named { slot, args } = types.nodes[ri] else { return false }
+    if args.len() != 1 || args[0] != elem { return false }
+    let .Some(row) = stelc.row_at(env, slot) else { return false }
+    is_std_vec_sig(env.sig_view(row.to_u64()))
+}
+
+/// Whether `sig` is `std.Vec<T>` with its single `buf<T>` field and default non-linear layout.
+pub fn is_std_vec_sig(sig: stelc.Sig) -> bool {
+    if sig.generics.len() != 1 { return false }
+    let .Struct { origin, fields, ownership, repr, interior_mut, .. } = sig.node else {
+        return false
+    }
+    if origin != stelc.STD_VEC_ORIGIN || ownership.is_linear() || interior_mut { return false }
+    if !(repr is .Default) || fields.len() != 1 { return false }
+    let fi = stelc.Ordinal.index(fields[0].ty)
+    if fi >= sig.types.nodes.len() { return false }
+    let .Buf { elem: field_elem } = sig.types.nodes[fi] else { return false }
+    let pi = stelc.Ordinal.index(field_elem)
+    pi < sig.types.nodes.len() && sig.types.nodes[pi] is .Param { index: 0 }
+}
+
+/// Returns the concrete plain-bits element type when `input` matches an unbudgeted, contract-free,
+/// infallible `fn<T>(xs: [T]) -> std.Vec<T>` instance of `key.def`.
+priv fn slice_to_vec_elem(
+    input: InstanceInput, own: u32, key: CanonInstKey,
+) -> Option<stelc.TyId> {
+    if !(key.op is .None) || key.args.len() != 1 || !(key.def is .Definition) { return .None }
+    if input.args.len() != 1 { return .None }
+    let env = input.env
+    let own_ix = own.to_u64()
+    if own_ix >= env.sig_count() || own_ix >= env.lineages.len() { return .None }
+    if env.lineages[own_ix] != key.def { return .None }
+    let own_sig = env.sig_view(own_ix)
+    if own_sig.generics.len() != 1 || own_sig.generics[0].linear { return .None }
+    let .Fn {
+        params,
+        needs,
+        fails: errors,
+        has_requires: false,
+        intrinsic: .None,
+        budget: .None,
+        from,
+        export_name: .None,
+        inline_uses,
+        forwards_fails: false,
+        ..
+    } = own_sig.node else { return .None }
+    if params.len() != 1 || !(params[0].binder is .View) { return .None }
+    if needs.len() != 0 || errors.len() != 0 || from.len() != 0 || inline_uses.len() != 0 {
+        return .None
+    }
+    let g = input.cfg
+    let h = g.header
+    if h.param_count != 1 || h.needs.len() != 0 || h.fails.len() != 0 || h.holes != 0 {
+        return .None
+    }
+    if !(h.budget is .None) || !(h.export_name is .None) || h.signal_safe || h.lifted {
+        return .None
+    }
+    if h.linear_params.len() != 0 || h.from.len() != 0 || !(h.self_formals is .None) {
+        return .None
+    }
+    if !(h.adapter is .None) || !(h.publish_local is .None) { return .None }
+    if g.locals.rows.len() == 0 || g.blocks.rows.len() == 0 { return .None }
+    let xs = g.locals.rows[0]
+    if !(xs.binder is .View) || !(xs.role is .User) { return .None }
+    if g.blocks.rows.any({ blk => stelc.cfg.term_is_contract_trap(blk.term) }) { return .None }
+    if g.types.nodes.any({ node => node is .Param | .Infer }) { return .None }
+    let xi = stelc.Ordinal.index(xs.ty)
+    if xi >= g.types.nodes.len() { return .None }
+    let .Slice { elem } = g.types.nodes[xi] else { return .None }
+    if !is_std_vec_of(env, g.types, h.ret, elem) { return .None }
+    if !stelc.check.sn_type_is_plain_bits(g.types, env, elem) { return .None }
+    .Some(elem)
+}
+
+/// Replaces a concrete, root-vouched `std.slice.to_vec<T>` instance body with a single-block bulk
+/// copy (`SliceLen`, `BufNew`, `BufGrowU8`, `BufTruncate(0)` when `T` may lower to
+/// `BirScalar.U8`, then `BufCopyBytes`) when `T` is plain bits
+/// (`stelc.check.sn_type_is_plain_bits`).
+///
+/// The caller must first verify `key.def` is the public `std.slice.to_vec` binding in a
+/// `PackageTrust.Std` `std` package. Returns `true` when `input.cfg` was replaced, or `false` with
+/// `input` untouched when the signature, header, return layout, or element type is ineligible.
+pub fn lower_slice_to_vec(
+    mut input: InstanceInput, own: u32, key: CanonInstKey,
+) -> bool fails { stelc.Unsupported } {
+    let .Some(elem) = slice_to_vec_elem(input, own, key) else { return false }
+    let may_be_u8 = stelc.check.elem_may_be_u8(input.env, input.cfg.types, elem)
+    let xs_local = input.cfg.locals.rows[0]
+    let xs_ty = xs_local.ty
+    let ret_ty = input.cfg.header.ret
+    let span: Option<u32> = for s in input.cfg.spans.rows {
+        if s is .Some { break s }
+    } else { .None }
+    let types = input.cfg.types.clone()
+    let word_ty = stelc.check.sig_type_intern(mut types, stelc.idx_int())?
+    let buf_ty = stelc.check.sig_type_intern(mut types, .Buf { elem })?
+    let unit_ty = stelc.check.sig_type_intern(mut types, .Unit)?
+    let locals = stelc.Column.from_rows<stelc.LocalId, stelc.cfg.CfgLocal>([
+        xs_local,
+        stelc.cfg.CfgLocal { ty: buf_ty, binder: .View },
+    ])
+    let header = input.cfg.header.clone()
+    header.hash = stelc.zero_hash()
+    let g = stelc.cfg.Cfg { header, types, locals, entry: stelc.Ordinal.of(0) }
+    let place_ix = stelc.cfg.PlaceIndex {}
+    let xs_place = place_ix.root(mut g, .Local { local: stelc.Ordinal.of(0) }, xs_ty)
+    let buf_place = place_ix.root(mut g, .Local { local: stelc.Ordinal.of(1) }, buf_ty)
+    let e = SliceToVecEmit {
+        g, ops: Vec.with_capacity(10), uses: Vec.with_capacity(6), span,
+    }
+    let len_site = e.site(xs_place, .View)
+    let len = e.intrinsic(word_ty, .SliceLen, [.Site { site: len_site }], [])
+    let empty = e.intrinsic(buf_ty, .BufNew, [], [elem])
+    e.emit(.Fill { dst: buf_place, src: empty })
+    let zero = e.temp(word_ty)
+    e.emit(.Pure { dst: zero, scalar: .Lit { bits: 0 }, args: [], traps: false })
+    let grow_site = e.site(buf_place, .Mut)
+    let _ = e.intrinsic(
+        unit_ty, .BufGrowU8,
+        [.Site { site: grow_site }, .Temp { temp: zero }, .Temp { temp: len }],
+        [elem],
+    )
+    if may_be_u8 {
+        // Trim byte-mode spare length to 0 before copying (matching `Vec.with_capacity`) so
+        // `BufCopyBytes` yields `len` directly without a post-merge clamp on the empty path.
+        let trunc_site = e.site(buf_place, .Mut)
+        let _ = e.intrinsic(
+            unit_ty, .BufTruncate,
+            [.Site { site: trunc_site }, .Temp { temp: zero }],
+            [elem],
+        )
+    }
+    // `BufCopyBytes` lowers its source operand via `write_arg`, so it must be `Arg.Temp`.
+    let xs_temp = e.read(xs_place, .View, xs_ty)
+    let copy_site = e.site(buf_place, .Mut)
+    let _ = e.intrinsic(
+        unit_ty, .BufCopyBytes,
+        [
+            .Site { site: copy_site }, .Temp { temp: zero }, .Temp { temp: xs_temp },
+            .Temp { temp: zero }, .Temp { temp: len },
+        ],
+        [elem],
+    )
+    let moved = e.read(buf_place, .Move, buf_ty)
+    let out = e.temp(ret_ty)
+    e.emit(.Make { dst: out, shape: .Struct, parts: [moved] })
+    let SliceToVecEmit { g: built, ops, uses, .. } = move e
+    let block = stelc.cfg.Block {
+        ops, term: .Return { value: out }, loop_head: .None, term_span: span,
+    }
+    stelc.cfg.seal(mut built, [move block], move uses)
+    built.validate()?
+    if !stelc.cfg.planned_graph(built) { fail stelc.cfg.cfg_malformed() }
+    built.header.hash = instance_hash(built.compute_hash(), stelc.DefSubject.id(key.def))
+    input.cfg = move built
+    true
+}

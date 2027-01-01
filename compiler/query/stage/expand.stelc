@@ -1,0 +1,1338 @@
+namespace stelc.query
+
+// Stratum 0 of the query spine: `@derive` expansion, the deriver program a trait publishes, and
+// the two membership questions. A producer observes its own `Binding` and `Form` first, on this
+// attempt; only then may `attached_target` name a second form. Every other definition is read
+// through a summary facet (`Signature`, `Effects`) or an exact candidate bucket, never a form.
+
+/// The linked program a trait forwards under Behavior, including BIR for its reachable helpers.
+@derive(Eq, bind.Pack)
+pub struct DeriverProgram {
+    label: str
+    wire: Vec<u8>
+}
+
+/// Sorted, deduplicated non-vouched-`std` `DefName.pkg` names contributing to a `@deriver`'s
+/// transitive compile-time execution cone (walked units, inherited default-method owners, `@inline`
+/// spliced receivers, `Check`-time folded owners, transitive `const` initializers, and
+/// `derived_primary` chains). Published
+/// under `(.Behavior, .Effects)` unfiltered by `is_external` so downstream `pkg_meta` reads track
+/// workspace-to-external transitions and cut off when a body edit keeps the same package set.
+@derive(Eq, bind.Pack)
+priv struct DeriverProvenance {
+    priv pkgs: Vec<str>
+}
+
+/// Expand, Behavior and Members are questions about one member.
+priv fn expand_member(product: stelc_core.Product) -> stelc_core.DefId fails { stelc_core.ReadFault } {
+    let .Member(id) = product.subject else { fail stelc_core.ReadFault.Inconsistent }
+    id
+}
+
+/// A member's own `Binding` then `Form`, decoded into one `MemberInput`, beside the exact
+/// semantic bucket ids the blob names (the buckets live in the blob, not a second read).
+priv fn expand_own<R: stelc_core.Reads>(mut ctx: R, id: stelc_core.DefId) -> (MemberInput, Vec<stelc_core.ContentDigest>) from {} fails { stelc_core.ReadFault } {
+    let label = required(mut ctx, .Input(stelc.store_v2.member(id, .Binding)))?
+    let raw = required(mut ctx, .Input(stelc.store_v2.member(id, .Form)))?
+    let name = decode_answer<stelc_core.DefName>(label)?
+    let content = decode_answer<stelc_core.DefContent>(raw)?
+    decode_form_with_buckets(move name, content)?
+}
+
+/// Hydrate the member's own admitted blob. A blob this binding cannot resolve is a refusal, never
+/// an inconsistent read: the caller reports it at `Expand` with the stub's own label.
+fn expand_hydrate(m: MemberInput) -> Option<stelc.Def> {
+    try { Option.Some(stelc.ingest.hydrate_slot_def(m.form, m.targets)?) } catch {
+        stelc.drive_core.Corrupt { .. } => Option.None
+        stelc.Unsupported { .. } => Option.None
+    }
+}
+
+/// The member id a definition's own reference names through its own slot list.
+priv fn expand_ref_id(d: stelc.Def, r: std.meta.Def, targets: Vec<stelc.ingest.Target>) -> Option<stelc_core.DefId> {
+    if r.id >= d.refs.len() { return .None }
+    let .External { slot } = d.refs[r.id] else { return .None }
+    let .Some(.Follow { lineage }) = targets.get_cloned(slot.to_u64()) else { return .None }
+    .Some(as_id(lineage))
+}
+
+/// The trait a `@derive` stub names, or none when the member is a written impl or a plain item.
+priv fn expand_stub_trait(d: stelc.Def) -> Option<std.meta.Def> {
+    let stelc.DefKind.Impl { target, ops, derive_site, .. } = d.kind else { return .None }
+    if ops.len() != 0 || derive_site is .None { return .None }
+    .Some(target)
+}
+
+/// Returns the trait `DefId` of a non-companion primary derive stub via
+/// `stelc.ingest.derive_trait_edge`, `.None` for non-derive definitions and companion placeholders,
+/// and `ReadFault.Inconsistent` when a non-companion derive stub has a missing or non-lineage trait
+/// edge (never classifying a malformed stub as handwritten).
+priv fn primary_derive_trait_of(def: stelc.Def) -> Option<stelc_core.DefId> fails { stelc_core.ReadFault } {
+    let .Impl { derive_site: .Some(site), .. } = def.kind else { return .None }
+    if stelc.ingest.derive_site_is_companion(site) { return .None }
+    let .Some(trait_lineage) = stelc.ingest.derive_trait_edge(def) else {
+        fail stelc_core.ReadFault.Inconsistent
+    }
+    .Some(as_id(trait_lineage))
+}
+
+/// Whether any declaration (public or private) is admitted under any `(ns, label)` fold of `full` in `pkg`.
+priv fn expand_has_pkg_decl<R: stelc_core.Reads>(mut ctx: R, pkg: str, full: str) -> bool fails { stelc_core.ReadFault } {
+    loop (cur: stelc_core.DefName = companion_owner(pkg, full)) {
+        match stelc_core.Reads.observe(mut ctx, .Input(stelc.store_v2.candidate(cur)))? {
+            .Some(.Ready(_)) => break true
+            .None => ()
+            _ => fail stelc_core.ReadFault.Inconsistent
+        }
+        let .Some(next) = companion_owner_fold(cur) else { break false }
+        continue(next)
+    }
+}
+
+/// The impl head a candidate bucket is keyed by: the trait and the self type, never a body.
+priv fn expand_candidates<R: stelc_core.Reads + FrontReads>(mut ctx: R, trait_origin: stelc.NominalOrigin, head: stelc_core.ContentDigest) -> Vec<stelc_core.DefId> fails { stelc_core.ReadFault } {
+    FrontReads.candidates(mut ctx, CandidateBucket.Impl { trait_origin, head })?
+}
+
+/// The program a trait's stubs run, published by that trait's own `Behavior` product.
+priv fn expand_program<R: stelc_core.Reads>(mut ctx: R, trait_id: stelc_core.DefId) -> Option<DeriverProgram> fails { stelc_core.ReadFault } {
+    let key = output_key(stelc_core.Product { subject: .Member(trait_id), phase: .Behavior }, .Behavior)
+    let .Some(answer) = stelc_core.Reads.observe(mut ctx, .Output(key))? else { return .None }
+    let .Ready(bytes) = answer else { return .None }
+    .Some(decode_answer<DeriverProgram>(bytes)?)
+}
+
+/// Whether `pkg` is the root-vouched, non-external, dependency-free `std` package (whose
+/// `std.front` seed omits `(.Behavior, .Effects)` and whose cone cannot reach external packages).
+priv fn is_vouched_std_meta(pkg: str, meta: Option<stelc.PkgMeta>) -> bool {
+    pkg == "std" && meta is .Some(m) && m.trust is .Std && !m.is_external && m.deps.len() == 0
+}
+
+priv fn is_vouched_std_pkg<R: stelc_core.Reads + FrontReads>(mut ctx: R, pkg: str) -> bool fails { stelc_core.ReadFault } {
+    pkg == "std" && is_vouched_std_meta(pkg, FrontReads.pkg_meta(mut ctx, pkg)?)
+}
+
+/// Reads and decodes a non-vouched-`std` deriver's `(.Behavior, .Effects)` provenance, failing
+/// closed with `ReadFault.Inconsistent` when the facet is absent or not `.Ready`.
+priv fn expand_provenance_required<R: stelc_core.Reads>(mut ctx: R, id: stelc_core.DefId) -> DeriverProvenance fails { stelc_core.ReadFault } {
+    let key = output_key(member_product(id, .Behavior), .Effects)
+    decode_answer<DeriverProvenance>(required(mut ctx, .Output(key))?)?
+}
+
+/// Derivation reflects every reachable Contract signature, so a settled absence in that walk is a
+/// fault rather than a reason to skip the definition.
+priv fn expand_signature<R: stelc_core.Reads + FrontReads>(mut ctx: R, id: stelc_core.DefId) -> FrontSigRow fails { stelc_core.ReadFault } {
+    let .Some(shell) = FrontReads.signature(mut ctx, id)? else { fail stelc_core.ReadFault.Inconsistent }
+    if shell.facts is .Some(_) { SigsView.require_fields(mut ctx, id, shell.row)? } else { move shell.row }
+}
+
+/// A refusal at `Expand`, routed through the shared `expand_fault_to_fault` builder so
+/// `Refused` keeps separate `[field, reason]` args and `Trap` carries `trap_name(kind)`.
+priv fn expand_refuse_why(label: str, move why: ExpandWhy) -> Vec<stelc_core.Output> {
+    let fault = expand_fault_to_fault(ExpandFault { item: label.clone(), why })
+    [stelc_core.Output { facet: .Diagnostics, answer: .Rejected(stelc_core.packed(fault)) }]
+}
+
+/// A refusal at `Expand`: the stub's own label and the structured `@derive` code.
+priv fn expand_refuse(label: str, why: str) -> Vec<stelc_core.Output> {
+    expand_refuse_why(label, .EvalGap { what: why.clone() })
+}
+
+/// A member with no `@derive` claim expands to nothing and says so with an empty fault list, so a
+/// reader can tell "generated nothing" from "never asked".
+priv fn expand_nothing() -> Vec<stelc_core.Output> {
+    let faults: Vec<stelc.drive_core.Fault> = []
+    [stelc_core.Output { facet: .Diagnostics, answer: .Ready(stelc_core.packed(faults)) }]
+}
+
+/// A reflection dependency is a declaration with closed references and the
+/// documentation exposed by `std.meta.Schema`. It does not include a K2 blob,
+/// source text, or executable bodies.
+@derive(bind.Pack)
+priv struct Reflection {
+    priv name: str
+    priv declaration: Vec<u8>
+    priv names: Vec<u8>
+    priv doc: str = ""
+    priv member_docs: Vec<stelc.eval.MemberDoc> = []
+}
+
+/// Decoded form of [[Reflection]] shared by `reflect_read`, `reflect_into`,
+/// and the per-lane reflection decode cache in `recorder.stelc`.
+priv struct DecodedReflection {
+    priv name: str
+    priv def: stelc.Def
+    priv names: Vec<u8>
+    priv doc: str = ""
+    priv member_docs: Vec<stelc.eval.MemberDoc> = []
+}
+
+priv fn reflect_param_names(existing: Vec<Vec<str>>, index: u64, count: u64) -> Vec<str> {
+    if index < existing.len() && existing[index].len() == count { return existing[index].clone() }
+    ["p$i" for i in 0..count]
+}
+
+priv fn reflect_op_headers(move ops: Vec<stelc.DefOp>, existing: Vec<Vec<str>>, offset: u64, end: std.meta.Expr, mut out_params: Vec<Vec<str>>) -> Vec<stelc.DefOp> {
+    let headers: Vec<stelc.DefOp> = []
+    let i: u64 = 0
+    for op in move ops {
+        out_params.push(reflect_param_names(existing, offset + i, op.func.params.len()))
+        let func = stelc.DefFn { body: end, post: [], pre: [], ..move op.func }
+        headers.push(stelc.DefOp { name: move op.name, func })
+        i += 1
+    }
+    headers
+}
+
+fn reflect_declaration(own: MemberInput, move def: stelc.Def) -> Reflection fails { stelc.eval.Gap } {
+    reflect_declaration_in(own, move def, .Dependency)?
+}
+
+priv fn reflect_declaration_in(
+    own: MemberInput,
+    move def: stelc.Def,
+    scope: MemberDocScope,
+) -> Reflection fails { stelc.eval.Gap } {
+    let end = std.meta.Expr { id: def.exprs.len() }
+    def.exprs.push(.Lit { lit: .Unit })
+    let params = own.sidecar.op_params.clone()
+    let next: stelc.DefKind = match move def.kind {
+        .Fn { func } => {
+            if params.len() == 0 { params.push(["p$i" for i in 0..func.params.len()]) }
+            let no_body = stelc.DefFn { body: end, post: [], pre: [], ..move func }
+            .Fn { func: no_body }
+        }
+        .Impl { type_params, target, args, self_type, ops, derive_site } => {
+            let resolved: Vec<Vec<str>> = []
+            let headers = reflect_op_headers(move ops, own.sidecar.op_params, 0, end, mut resolved)
+            params = resolved
+            .Impl {
+                type_params, target, args, self_type
+                ops: headers, derive_site
+            }
+        }
+        // Reflection keeps a layer's declaration interface (targets, self type, params,
+        // step shapes, required services, fails row, forwarding flag, and op headers)
+        // while stripping step initializers, cleanup actions, and op bodies.
+        .Layer { targets, self_type, params: layer_params, steps, services, ops, fails, rest } => {
+            let resolved: Vec<Vec<str>> = [reflect_param_names(own.sidecar.op_params, 0, layer_params.len())]
+            let kept_steps: Vec<stelc.LayerStep> = []
+            for step in move steps {
+                match move step {
+                    .Let { state } => kept_steps.push(.Let { state: stelc.StateLet { name: state.name, ty: state.ty, value: end } })
+                    .Cleanup { kind, .. } => kept_steps.push(.Cleanup { kind, action: end })
+                }
+            }
+            let headers = reflect_op_headers(move ops, own.sidecar.op_params, 1, end, mut resolved)
+            params = resolved
+            .Layer {
+                targets, self_type, params: layer_params, steps: kept_steps
+                services, ops: headers, fails, rest
+            }
+        }
+        .Const { origin, ty, budget, export_name, .. } => .Const { origin, ty, budget, value: end, export_name }
+        // Reflection sees a service's interface, never its method bodies.
+        .Service { origin, ops, shareable, sealed, default_layer, defaults: .Some(_), attrs } => {
+            .Service { origin, ops, shareable, sealed, default_layer, defaults: .None, attrs }
+        }
+        .Trait { origin, type_params, ops, deriver_fn, attrs, uses, outputs, forward_derives, attr_owner, expand_derives, defaults: .Some(_), sealed } => {
+            .Trait {
+                origin, type_params, ops, deriver_fn, attrs,
+                uses, outputs, forward_derives,
+                attr_owner, expand_derives, defaults: .None, sealed,
+            }
+        }
+        other => {
+            if other is .Trait { .. } || other is .Struct { .. } || other is .Enum { .. } || other is .Service { .. } || other is .Refined { .. } || other is .Bundle { .. } {
+                other
+            } else {
+                fail stelc.eval.Gap { what: "declaration is not reflectable" }
+            }
+        }
+    }
+    def.kind = next
+    let declaration = stelc.eval.encoded(def)?
+    // `FormSidecar.docs` is already stripped once at ingest (`stelc.ingest.sourcemap_docs`).
+    let doc = if def.kind is .Impl { "" } else { own.sidecar.docs.clone() }
+    let member_docs = reflect_docs(own, def, scope)
+    let (names, _) = stelc.eval.names_encode_keep(move def, .Some(stelc.eval.schema_short(own.name.label)), move params)?
+    Reflection { name: display_name(own.name), declaration, names, doc, member_docs }
+}
+
+priv fn reflect_decode_def(declaration: [u8]) -> stelc.Def from {} fails { stelc_core.ReadFault } {
+    stelc.codec.decode_patched(declaration) ?? fail stelc_core.ReadFault.Inconsistent
+}
+
+priv fn reflect_decode(move header: Reflection) -> DecodedReflection fails { stelc_core.ReadFault } {
+    let def = reflect_decode_def(header.declaration.view_of())?
+    DecodedReflection {
+        name: move header.name, def: move def, names: move header.names
+        doc: move header.doc, member_docs: move header.member_docs
+    }
+}
+
+priv fn reflect_decode_bytes(raw: [u8]) -> DecodedReflection fails { stelc_core.ReadFault } {
+    reflect_decode(decode_answer<Reflection>(raw)?)?
+}
+
+priv fn reflect_insert(mut world: stelc.eval.World, h: stelc.Hash, move entry: DecodedReflection) {
+    world.defs.insert(h, move entry.def)
+    world.blobs.insert(h, move entry.names)
+    world.names.by_hash.insert(h, [move entry.name])
+    if entry.doc.len() != 0 { world.docs.insert(h, move entry.doc) } else { let _ = world.docs.remove(h) }
+    if entry.member_docs.len() != 0 { world.member_docs.insert(h, move entry.member_docs) } else { let _ = world.member_docs.remove(h) }
+}
+
+fn reflect_into(mut world: stelc.eval.World, h: stelc.Hash, move header: Reflection) fails { stelc_core.ReadFault } {
+    reflect_insert(mut world, h, reflect_decode(move header)?)
+}
+
+/// Reads and decodes `id`'s body-stripped `(.Emit, .Behavior)` reflection without reading another
+/// member's `.Form` (forbidden by `allows_form`).
+priv fn reflect_read<R: stelc_core.Reads>(
+    mut ctx: R,
+    id: stelc_core.DefId,
+) -> DecodedReflection fails { stelc_core.ReadFault } {
+    let key = output_key(member_product(id, .Emit), .Behavior)
+    let raw = required(mut ctx, .Output(key))?
+    reflect_decode_bytes(raw.view_of())?
+}
+
+priv fn reflect_member<R: stelc_core.Reads>(mut ctx: R, mut world: stelc.eval.World, id: stelc_core.DefId) fails { stelc_core.ReadFault } {
+    let h = sig_identity(id)
+    if world.defs.contains(h) { return }
+    reflect_insert(mut world, h, reflect_read(mut ctx, id)?)
+}
+
+/// Like `reflect_member`, reusing the lane's bounded decode cache when the ordinary observed
+/// `Emit`/`Behavior` read matches the active pin, recorded witness, and exact payload bytes.
+priv fn reflect_member_cached<R: stelc_core.Reads + FrontReads>(mut ctx: R, mut world: stelc.eval.World, id: stelc_core.DefId) fails { stelc_core.ReadFault } {
+    let h = sig_identity(id)
+    if world.defs.contains(h) { return }
+    FrontReads.reflection(mut ctx, id, h, mut world)?
+}
+
+@derive(Copy)
+priv enum MemberDocScope { Dependency, Target }
+
+@derive(Copy)
+priv enum MemberDocKind { Struct, Enum, Service }
+
+/// Member docs observed by `std.meta.Schema`, under the same field/variant/op
+/// keys as the canonical printer. Only non-union structs, enums, and the derive
+/// target's own service expose member docs; keys are sorted and empty entries
+/// skipped so packed `Reflection` bytes stay canonical.
+priv fn reflect_docs(own: MemberInput, d: stelc.Def, scope: MemberDocScope) -> Vec<stelc.eval.MemberDoc> {
+    if own.sidecar.member_docs.len() == 0 { return [] }
+    let kind: MemberDocKind = match d.kind {
+        .Struct { repr, .. } => match repr {
+            .Union => return []
+            .Default | .C | .Transparent => .Struct
+        }
+        .Enum => .Enum
+        .Service => match scope {
+            .Target => .Service
+            .Dependency => return []
+        }
+        .Fn | .Test | .Const | .Refined | .Trait | .Impl | .Layer | .Bundle | .Unsupported => return []
+    }
+    let keys = own.sidecar.member_docs.keys()
+    keys.sort_unstable()
+    let out: Vec<stelc.eval.MemberDoc> = Vec.with_capacity(keys.len())
+    for name in move keys {
+        let text = own.sidecar.member_docs.get_cloned(name) ?? continue
+        if text.len() == 0 { continue }
+        let member: stelc.eval.DocMember = match kind {
+            .Service => .Op { name }
+            .Enum => {
+                let parts = name.split(".")
+                if parts.len() == 1 { .Variant { name } }
+                else { .Field { variant: .Some(parts[0].clone()), name: parts[1].clone() } }
+            }
+            .Struct => .Field { variant: .None, name }
+        }
+        out.push(stelc.eval.MemberDoc { member, text })
+    }
+    out
+}
+
+priv fn generated_def_content(visibility: Visibility, trust: stelc.PackageTrust, batch: FormBatch, owner: ImplOwnership, move derived: stelc.eval.Derived, move buckets: Vec<stelc_core.ContentDigest>) -> stelc_core.DefContent fails { stelc_core.ReadFault } {
+    let shown = stelc.eval.names_decode(derived.def, derived.names) ?? fail stelc_core.ReadFault.Inconsistent
+    let sealed = stelc.ingest.seal_bound_draft(stelc.Draft { def: derived.def, open: [] }) ?? fail stelc_core.ReadFault.Inconsistent
+    let slots: Vec<stelc_core.DefId> = []
+    let kinds: Vec<SlotKind> = []
+    for slot in sealed.targets {
+        match slot {
+            .Follow { lineage } => { slots.push(as_id(lineage)); kinds.push(.Follow) }
+            // Refined-type `holds` rules stay pinned by hash (`qt_rule_slots` resolves them
+            // to the refined definition's own executable graph rather than minting a second
+            // K2 member with V1's `SynthSlot.RefinedRule`).
+            .Pinned { def } => kinds.push(.Pinned(def))
+        }
+    }
+    let sidecar = FormSidecar {
+        owner, kinds, locals: shown.locals, type_params: shown.type_params, op_params: shown.params
+    }
+    let encoded = encode_form(visibility, trust, batch, sealed.slot_form, sidecar) ?? fail stelc_core.ReadFault.Inconsistent
+    let form = stelc.store_v2.indexed_form(move encoded, move buckets) ?? fail stelc_core.ReadFault.Inconsistent
+    stelc_core.DefContent { form, slots }
+}
+
+priv fn generated_content(stub: MemberInput, move derived: stelc.eval.Derived, move buckets: Vec<stelc_core.ContentDigest>) -> Vec<u8> fails { stelc_core.ReadFault } {
+    stelc_core.packed(generated_def_content(stub.visibility, stub.trust, stub.batch, stub.sidecar.owner, move derived, move buckets)?)
+}
+
+priv fn expand_ref_hash(d: stelc.Def, own_h: stelc.Hash, r: std.meta.Def) -> Option<stelc.Hash> {
+    if r.id >= d.refs.len() { return .None }
+    match d.refs[r.id] {
+        .SelfRef => .Some(own_h)
+        .External { slot } if slot.to_u64() < d.slots.len() => .Some(d.slots[slot.to_u64()].target)
+        _ => .None
+    }
+}
+
+priv fn expand_remap_slots(mut d: stelc.Def, from: Vec<stelc.Hash>, to: Vec<stelc.Hash>) {
+    for slot in mut d.slots {
+        let h = slot.target
+        for k in 0..from.len() {
+            if h == from[k] {
+                slot.target = to[k]
+                break
+            }
+        }
+    }
+}
+
+priv fn expand_set_nominal_origin(mut d: stelc.Def, origin: [u8; 16]) {
+    match move d.kind {
+        .Struct { type_params, ownership, fields, repr, align, interior_mut, sealed, attrs, .. } =>
+            d.kind = .Struct { origin, type_params, ownership, fields, repr, align, interior_mut, sealed, attrs }
+        .Enum { type_params, ownership, variants, repr, align, attrs, .. } =>
+            d.kind = .Enum { origin, type_params, ownership, variants, repr, align, attrs }
+        other => d.kind = other
+    }
+}
+
+priv fn expand_has_named_output(outputs: Vec<stelc.DeriveOutSpec>) -> bool {
+    for spec in outputs { if spec is stelc.DeriveOutSpec.Named { .. } { return true } }
+    false
+}
+
+priv fn expand_primary_slot_id(ps: stelc.ingest.PrimaryOutputsSite, stub: MemberInput, out_idx: u64) -> Option<stelc_core.DefId> {
+    for p in ps.companions {
+        if p.0 == out_idx {
+            let .Some(.Follow { lineage }) = stub.targets.get_cloned(p.1) else { return .None }
+            return .Some(as_id(lineage))
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum ExpandTargetKind { Type, Fn, Service }
+
+priv enum ExpandOutSpec {
+    Default
+    Named { kind: stelc.OutKind, expanded: str, trait_def: Option<std.meta.Def> }
+}
+
+priv fn expand_pack_batch<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    primary_id: stelc_core.DefId,
+    stub: MemberInput,
+    move buckets: Vec<stelc_core.ContentDigest>,
+    ps: stelc.ingest.PrimaryOutputsSite,
+    trait_def: stelc.Def,
+    trait_h: stelc.Hash,
+    target_h: stelc.Hash,
+    target_short: str,
+    target_kind: ExpandTargetKind,
+    target_ops: Option<Vec<str>>,
+    outputs: Vec<stelc.DeriveOutSpec>,
+    move batch: stelc.eval.DerivedBatch,
+    target_private: bool = false,
+) -> Vec<stelc_core.Output> fails { stelc_core.ReadFault } {
+    let exp_specs: Vec<ExpandOutSpec> = Vec.with_capacity<ExpandOutSpec>(outputs.len())
+    for spec in outputs {
+        match spec {
+            stelc.DeriveOutSpec.Default => exp_specs.push(ExpandOutSpec.Default)
+            stelc.DeriveOutSpec.Named { kind, pattern, trait_def: spec_tr } => {
+                let names = try { stelc.eval.plan_expand_out_list(pattern, target_short, target_ops)? } catch {
+                    stelc.eval.Gap { what } => return expand_refuse(stub.name.label, what)
+                }
+                for expanded in move names {
+                    exp_specs.push(ExpandOutSpec.Named { kind, expanded, trait_def: spec_tr })
+                }
+            }
+        }
+    }
+    if ps.total != exp_specs.len() {
+        return expand_refuse(stub.name.label, "expanded @deriver output count mismatch (${ps.total} planned, ${exp_specs.len()} resolved)")
+    }
+    let n = batch.items.len()
+    if n == 0 && exp_specs.len() > 0 { return expand_refuse(stub.name.label, "derive produced no items") }
+    let matched_spec = Vec.filled(exp_specs.len(), false)
+    let is_default = Vec.filled(n, false)
+    let out_indices: Vec<u64> = Vec.filled(n, 0u64)
+    let slot_ids: Vec<stelc_core.DefId> = []
+    let from_hashes: Vec<stelc.Hash> = []
+    let emitted_names: Vec<str> = []
+    let stub_short = stelc.eval.schema_short(stub.name.label)
+    for i in 0..n {
+        let item = batch.items[i]
+        from_hashes.push(item.derived.hash)
+        emitted_names.push(item.name.clone())
+        let em_tr_h = stelc.zero_hash()
+        let em_self_h = stelc.zero_hash()
+        let em_self_short = ""
+        if item.out_kind is stelc.OutKind.Impl {
+            let stelc.DefKind.Impl { target: tr_r, self_type: st_r, .. } = item.derived.def.kind else {
+                return expand_refuse(stub.name.label, "emitted impl item is not an impl definition")
+            }
+            let .Some(th) = expand_ref_hash(item.derived.def, item.derived.hash, tr_r) else {
+                return expand_refuse(stub.name.label, "emitted impl item has unresolved trait reference")
+            }
+            em_tr_h = th
+            if st_r.id >= item.derived.def.types.len() {
+                return expand_refuse(stub.name.label, "emitted impl item has out-of-bounds self type")
+            }
+            let std.meta.TyNode.Named { def: sd_r, .. } = item.derived.def.types[st_r.id] else {
+                return expand_refuse(stub.name.label, "emitted impl item has non-named self type")
+            }
+            let .Some(sh) = expand_ref_hash(item.derived.def, item.derived.hash, sd_r) else {
+                return expand_refuse(stub.name.label, "emitted impl item has unresolved self type")
+            }
+            em_self_h = sh
+            if sh != target_h {
+                for k in 0..i {
+                    if from_hashes[k] == sh { em_self_short = emitted_names[k].clone(); break }
+                }
+            }
+        }
+        // Match declared `Named` outputs before `Default`, mirroring `plan_out_expects`.
+        let found: Option<u64> = .None
+        for j in 0..exp_specs.len() {
+            if matched_spec[j] { continue }
+            let ExpandOutSpec.Named { kind, expanded, trait_def: spec_tr } = exp_specs[j] else { continue }
+            if kind != item.out_kind { continue }
+            let ok = if kind is stelc.OutKind.Impl {
+                match spec_tr {
+                    .Some(str_ref) => match expand_ref_hash(trait_def, trait_h, str_ref) {
+                        .Some(sth) => sth == em_tr_h && expanded == (if em_self_h == target_h { target_short } else { em_self_short })
+                        .None => false
+                    }
+                    .None => false
+                }
+            } else {
+                expanded == item.name
+            }
+            if ok { found = .Some(j); break }
+        }
+        if found is .Some(j) {
+            matched_spec[j] = true
+            out_indices[i] = j
+            let .Some(cid) = expand_primary_slot_id(ps, stub, j) else {
+                return expand_refuse(stub.name.label, "missing companion stub slot for @deriver output $j")
+            }
+            slot_ids.push(cid)
+            continue
+        }
+        let found_def: Option<u64> = .None
+        for j in 0..exp_specs.len() {
+            if matched_spec[j] { continue }
+            if !(exp_specs[j] is ExpandOutSpec.Default) { continue }
+            let fn_match = item.out_kind is stelc.OutKind.Fn && (item.name == stub_short || item.name == stub.name.label)
+            let impl_match = item.out_kind is stelc.OutKind.Impl && em_tr_h == trait_h && em_self_h == target_h
+            // A service target accepts either a `Fn` default (matching `DerivePlan.Define` /
+            // `front_run_sig`) or an `Impl` default (matching `DerivePlan.Emit` / `plan_out_expects`).
+            let ok = match target_kind { .Fn => fn_match, .Service => fn_match || impl_match, .Type => impl_match }
+            if ok { found_def = .Some(j); break }
+        }
+        if found_def is .Some(j) {
+            matched_spec[j] = true
+            is_default[i] = true
+            out_indices[i] = j
+            slot_ids.push(primary_id)
+            continue
+        }
+        return expand_refuse(stub.name.label, "emitted item `${item.name}` does not match any declared @deriver output")
+    }
+    for j in 0..exp_specs.len() {
+        if !matched_spec[j] {
+            return expand_refuse(stub.name.label, "missing declared @deriver output at index $j")
+        }
+    }
+    // Fetch companion bindings in one pass so nominal origins match `MethodIndex.register` and
+    // generated enum variants can be checked for qualified declaration collisions.
+    let waiting: Option<stelc_core.ReadFault> = .None
+    let origins: Vec<Option<[u8; 16]>> = Vec.filled(n, Option<[u8; 16]>.None)
+    let enum_names: Vec<Option<stelc_core.DefName>> = Vec.filled(n, Option<stelc_core.DefName>.None)
+    for i in 0..n {
+        let is_enum = batch.items[i].out_kind is stelc.OutKind.Enum
+        let need_origin = !is_default[i] && (batch.items[i].out_kind is stelc.OutKind.Struct || is_enum)
+        if need_origin || is_enum {
+            try {
+                let cname = inst_binding(mut ctx, slot_ids[i])?
+                if need_origin { origins[i] = .Some(companion_origin_bytes(cname)) }
+                if is_enum { enum_names[i] = .Some(cname) }
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let variant_clash: Option<str> = .None
+    for i in 0..n {
+        let .Some(cname) = enum_names[i] else { continue }
+        let stelc.DefKind.Enum { variants, .. } = batch.items[i].derived.def.kind else { continue }
+        let base_lbl = stelc.ingest.vis_label(cname.label)
+        if base_lbl == "" { continue }
+        let is_priv = target_private || stelc.ingest.vis_is_private(cname.label)
+        let seen_v: Set<str> = Set.new()
+        for v in variants {
+            if v.name == "" || !seen_v.insert(v.name.clone()) { continue }
+            let v_lbl = "${base_lbl}.${v.name}"
+            let v_full = if cname.ns == "" { v_lbl } else { "${cname.ns}.${v_lbl}" }
+            try {
+                let hit_pkg = expand_has_pkg_decl(mut ctx, cname.pkg, v_full)?
+                let hit_pub = !hit_pkg && !is_priv && FrontReads.candidates(mut ctx, .PubMember { full: v_full.clone() })?.len() != 0
+                let hit_priv = !hit_pkg && !hit_pub && FrontReads.candidates(mut ctx, .PrivMember { pkg: cname.pkg.clone(), full: v_full.clone() })?.len() != 0
+                if (hit_pkg || hit_pub || hit_priv) && variant_clash is .None {
+                    variant_clash = .Some(v_full)
+                }
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    if variant_clash is .Some(clash) {
+        return expand_refuse(stub.name.label, "generated enum variant `${clash}` collides with an existing declaration")
+    }
+    let to_hashes: Vec<stelc.Hash> = [sig_identity(did) for did in slot_ids]
+    let primary: Option<stelc_core.DefContent> = .None
+    let entries: Vec<GeneratedEntry> = []
+    let i = n
+    while i > 0 {
+        i -= 1
+        let item = batch.items.pop() ?? break
+        let derived = item.derived
+        expand_remap_slots(mut derived.def, from_hashes, to_hashes)
+        if origins[i] is .Some(orig) { expand_set_nominal_origin(mut derived.def, orig) }
+        if is_default[i] {
+            let pb = std.mem.replace(mut buckets, [])
+            primary = .Some(generated_def_content(stub.visibility, stub.trust, stub.batch, stub.sidecar.owner, move derived, move pb)?)
+        } else {
+            let owner: ImplOwnership = if item.out_kind is stelc.OutKind.Impl { .Marker } else { .Ordinary }
+            let content = generated_def_content(stub.visibility, stub.trust, stub.batch, owner, move derived, [])?
+            entries.push(GeneratedEntry { index: out_indices[i], content })
+        }
+    }
+    if primary is .None && trait_def.kind is stelc.DefKind.Trait { ops, .. } && ops.len() > 0 {
+        return expand_refuse(stub.name.label, "@deriver trait with methods must include `default` in `outputs`")
+    }
+    entries.sort_unstable_by(|a: GeneratedEntry, b: GeneratedEntry| -> Ordering { a.index.cmp(b.index) })
+    let encoded = encode_generated_batch(GeneratedBatch { primary, entries })?
+    [stelc_core.Output { facet: .Generated, answer: .Ready(encoded) }]
+}
+
+/// Whether `Contract(stub)` reads `Expand(stub)` for a derive attached to `target`.
+/// Shared with `front_run_sig` so `derive_impl` never reads `Contract(stub)` back into a cycle.
+priv fn derive_contract_reads_expand(target: stelc.SigNode) -> bool {
+    target is .Fn | .Service
+}
+
+priv fn expand_shape_has_fields(shape: std.meta.DefShape) -> bool {
+    match shape {
+        .Struct { fields, .. } => fields.len() > 0
+        .Enum { variants, .. } => for v in variants {
+            if v.fields.len() > 0 { break true }
+        } else { false }
+        .Trait | .Fn | .Service | .Refined | .Other => false
+    }
+}
+
+priv fn expand_mark_fields(
+    env: stelc.Sigs,
+    row: u32,
+    mut query: stelc.own.TypeQuery,
+    mut params: stelc.Types,
+    sfields: Vec<stelc.SigField>,
+    mut fields: Vec<std.meta.Field>,
+) fails { stelc_core.ReadFault } {
+    if fields.len() != sfields.len() { fail stelc_core.ReadFault.Inconsistent }
+    for fi in 0..fields.len() {
+        fields[fi].may_borrow = stelc.own.TypeQuery.sig_may_borrow(mut query, mut params, env, row, sfields[fi].ty)
+    }
+}
+
+priv fn expand_mark_shape(
+    env: stelc.Sigs,
+    row: u32,
+    mut query: stelc.own.TypeQuery,
+    mut params: stelc.Types,
+    move shape: std.meta.DefShape,
+) -> std.meta.DefShape fails { stelc_core.ReadFault } {
+    let sig = env.sig_view(row.to_u64())
+    match move shape {
+        .Struct { linear, fields } => {
+            let .Struct { fields: sfields, .. } = sig.node else { fail stelc_core.ReadFault.Inconsistent }
+            expand_mark_fields(env, row, mut query, mut params, sfields, mut fields)?
+            .Struct { linear, fields }
+        }
+        .Enum { linear, variants } => {
+            let .Enum { variants: svariants, .. } = sig.node else { fail stelc_core.ReadFault.Inconsistent }
+            if variants.len() != svariants.len() { fail stelc_core.ReadFault.Inconsistent }
+            for vi in 0..variants.len() {
+                if variants[vi].fields.len() == 0 && svariants[vi].fields.len() == 0 { continue }
+                expand_mark_fields(env, row, mut query, mut params, svariants[vi].fields, mut variants[vi].fields)?
+            }
+            .Enum { linear, variants }
+        }
+        other => other
+    }
+}
+
+/// Populates `std.meta.Field.may_borrow` on every reflected struct and enum in `seal.schema.defs`
+/// from the already-recorded `FrontSigRow` closure via one shared `TypeQuery.sig_may_borrow` memo.
+priv fn expand_populate_may_borrow(
+    mut seal: stelc.eval.Sealed,
+    move sig_view: SigsView,
+    row_of: Map<stelc.Hash, u32>,
+) fails { stelc_core.ReadFault } {
+    if seal.defs.len() != seal.schema.defs.len() { fail stelc_core.ReadFault.Inconsistent }
+    let env = SigsView.finish(move sig_view)
+    let query = stelc.own.TypeQuery.new()
+    let params = stelc.Types { nodes: [] }
+    for i in 0..seal.schema.defs.len() {
+        if !expand_shape_has_fields(seal.schema.defs[i].shape) { continue }
+        let .Some(row) = row_of.get_cloned(seal.defs[i]) else { fail stelc_core.ReadFault.Inconsistent }
+        let shape = std.mem.replace(mut seal.schema.defs[i].shape, .Other)
+        seal.schema.defs[i].shape = expand_mark_shape(env, row, mut query, mut params, move shape)?
+    }
+}
+
+priv fn derive_impl<R: stelc_core.Reads + FrontReads>(mut ctx: R, id: stelc_core.DefId, stub: MemberInput, move self_def: stelc.Def, trait_id: stelc_core.DefId, target_id: stelc_core.DefId, move buckets: Vec<stelc_core.ContentDigest>) -> Vec<stelc_core.Output> fails { stelc_core.ReadFault } {
+    // The trait's contract, effects, the host target and the self type's binding and
+    // form are independent reads: ask for all of them before failing, so a cold stub settles its
+    // header in one retry. The program is only needed once the schema is ready.
+    let waiting: Option<stelc_core.ReadFault> = .None
+    let tr_got: Option<FrontSigRow> = .None
+    let host_got: Option<HostTriple> = .None
+    let label_got: Option<stelc_core.DefName> = .None
+    let raw: Vec<u8> = []
+    try { tr_got = .Some(inst_front_contract(mut ctx, trait_id)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    try { let _ = required(mut ctx, .Output(output_key(member_product(trait_id, .Contract), .Effects)))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    try { host_got = .Some(host_triple(mut ctx)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    try { label_got = .Some(inst_binding(mut ctx, target_id)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    try { raw = required(mut ctx, .Input(stelc.store_v2.member(target_id, .Form)))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    if waiting is .Some(fault) { fail fault }
+    let tr = tr_got ?? fail stelc_core.ReadFault.Inconsistent
+    let .Trait { origin, .. } = tr.sig.node else {
+        // A warm wave can schedule a memoized `Expand(stub)` eagerly (via `wave_roots` or
+        // `wake_task`) before `Check(stub)` demands `Contract(stub)`. Yield to a refused
+        // `Contract(stub)` instead of reporting a second `[expand]` error, except where
+        // `front_run_sig` reads `Expand(stub)` itself.
+        let target_row = inst_front_contract(mut ctx, target_id)?
+        if !derive_contract_reads_expand(target_row.sig.node) {
+            let _ = inst_front_contract(mut ctx, id)?
+        }
+        return expand_refuse(stub.name.label, "the derive claim does not name a trait")
+    }
+    let host = host_got ?? fail stelc_core.ReadFault.Inconsistent
+    let world = eval_world(host.triple)
+    let target_h = sig_identity(target_id)
+    let stub_h = sig_identity(id)
+    let label = label_got ?? fail stelc_core.ReadFault.Inconsistent
+    let target = decode_form(move label, decode_answer<stelc_core.DefContent>(raw)?)?
+    let def = expand_hydrate(target) ?? fail stelc_core.ReadFault.Inconsistent
+    if companion_stub_of(target, def) is .Some((_, comp_primary, comp_idx)) {
+        target = resolve_companion_member(mut ctx, move target, comp_primary, comp_idx)?
+        def = expand_hydrate(target) ?? fail stelc_core.ReadFault.Inconsistent
+    }
+    let target_private = target.visibility is .Private
+    let target_short = stelc.eval.schema_short(target.name.label)
+    let is_fn = def.kind is .Fn { .. }
+    let target_ops: Option<Vec<str>> = match def.kind {
+        .Service { ops, .. } => .Some([op.name.clone() for op in ops])
+        _ => .None
+    }
+    let target_kind: ExpandTargetKind = if is_fn { .Fn } else if target_ops is .Some { .Service } else { .Type }
+    let header: Option<stelc.eval.HeaderParams> = .None
+    if is_fn && target.sidecar.op_params.len() == 1 {
+        header = .Some(stelc.eval.HeaderParams { target: target_h, names: target.sidecar.op_params[0].clone() })
+    }
+    let primary_site: Option<stelc.ingest.PrimaryOutputsSite> = match self_def.kind {
+        .Impl { derive_site: .Some(site), .. } => stelc.ingest.parse_primary_derive_site(site)
+        _ => .None
+    }
+    let stub_bound_deps: Vec<stelc_core.DefId> = []
+    if self_def.kind is .Impl { type_params, .. } {
+        for tp in type_params {
+            for b in tp.bounds {
+                if b.args.len() == 0 && expand_ref_id(self_def, b.target, stub.targets) is .Some(dep) && dep != id {
+                    stub_bound_deps.push(dep)
+                }
+            }
+        }
+    }
+    let self_row = try { reflect_declaration(stub, move self_def)? }
+        catch { stelc.eval.Gap { what } => return expand_refuse(stub.name.label, what) }
+    reflect_into(mut world, stub_h, move self_row)?
+    let target_row = try { reflect_declaration_in(target, move def, .Target)? }
+        catch { stelc.eval.Gap { what } => return expand_refuse(stub.name.label, what) }
+    reflect_into(mut world, target_h, move target_row)?
+    try { reflect_member_cached(mut ctx, mut world, trait_id)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    let index = stelc.eval.ImplIndex {}
+    let todo: Vec<stelc_core.DefId> = [target_id, trait_id]
+    let seen = Set.new<stelc_core.DefId>()
+    let heads = Set.new<ImplHead>()
+    let candidates = Set.new<stelc_core.DefId>()
+    let sig_view = SigsView { dispatch_names: false }
+    let row_of = Map.new<stelc.Hash, u32>()
+    // Walk the whole nominal closure the rows already admitted name, asking for every contract
+    // and reflection on the way, and fail once at the end: each retry settles a whole frontier.
+    let cursor: u64 = 0
+    while cursor < todo.len() {
+        let current = todo[cursor]
+        cursor += 1
+        if !seen.insert(current) { continue }
+        let got: Option<FrontSigRow> = .None
+        try { got = .Some(expand_signature(mut ctx, current)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        let .Some(row) = got else { continue }
+        // Value paths can reach constants and tests. They are signature
+        // dependencies, not declarations in the schema (explicit `uses`
+        // entries are reflected below so `Schema.defs` receives their docs).
+        if row.sig.node is .Const | .Test {
+            try {
+                let name = inst_binding(mut ctx, current)?
+                world.names.by_hash.insert(sig_identity(current), [display_name(name)])
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+            continue
+        }
+        try { reflect_member_cached(mut ctx, mut world, current)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        collect_sig_heads(row.sig, mut heads)
+        for link in row.edges { if link is .Some(lin) { todo.push(as_id(lin)) } }
+        if as_id(row.lin) != current { fail stelc_core.ReadFault.Inconsistent }
+        let ri = sig_view.env.push_owned_row(row.def_hash, .Definition { hi: current.hi, lo: current.lo }, move row.sig, [])
+        let _ = sigs_view_place_row(mut sig_view, current, ri, .None, move row.edges)
+        row_of.insert(sig_identity(current), ri)
+    }
+    let trait_outputs: Vec<stelc.DeriveOutSpec> = []
+    let trait_deps: Vec<stelc_core.DefId> = []
+    let deriver_id: Option<stelc_core.DefId> = .None
+    if world.defs.get_view(sig_identity(trait_id)) is .Some(td)
+        && td.kind is stelc.DefKind.Trait { deriver_fn, outputs: outs, uses, .. }
+    {
+        trait_outputs = outs.clone()
+        if deriver_fn is .Some(df) {
+            if method_ref(td, df) is .Some(lin) { deriver_id = .Some(as_id(lin)) }
+        }
+        for spec in outs {
+            if spec is stelc.DeriveOutSpec.Named { trait_def: .Some(tr_ref), .. } {
+                if method_ref(td, tr_ref) is .Some(lin) { trait_deps.push(as_id(lin)) }
+            }
+        }
+        for u_ref in uses {
+            if method_ref(td, u_ref) is .Some(lin) { trait_deps.push(as_id(lin)) }
+        }
+    }
+    for dep in trait_deps {
+        if !world.defs.contains(sig_identity(dep)) {
+            try { reflect_member_cached(mut ctx, mut world, dep)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    if deriver_id is .Some(did) {
+        let dh = sig_identity(did)
+        if !world.names.by_hash.contains(dh) {
+            try {
+                if FrontReads.binding(mut ctx, did)? is .Some(name) {
+                    world.names.by_hash.insert(dh, [display_name(name)])
+                }
+            } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+    }
+    // Reflect only non-generic trait bounds so non-traits (e.g. tests) still reach Check for
+    // type_mismatch and generic traits stay out of world.defs (avoiding `generic instance` in
+    // schema_impl_ensure_state while failing closed symmetrically with Contract).
+    let seen_bounds = Set.new<stelc_core.DefId>()
+    for dep in stub_bound_deps {
+        if !seen_bounds.insert(dep) || world.defs.contains(sig_identity(dep)) { continue }
+        try {
+            let row = expand_signature(mut ctx, dep)?
+            if row.sig.node is .Trait && row.sig.generics.len() == 0 {
+                reflect_member_cached(mut ctx, mut world, dep)?
+            }
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let _ = heads.insert(ImplHead.Wildcard)
+    // A recursive field may use the very impl we are deriving. Generic
+    // candidates also ask about other traits (e.g. Map's key bounds).
+    // Visit each reachable trait once, on the same exact schema heads.
+    let traits: Vec<(stelc_core.DefId, stelc.NominalOrigin)> = [(trait_id, origin)]
+    let asked = Set.new<stelc_core.DefId>()
+    cursor = 0
+    while cursor < traits.len() {
+        let (tr_id, tr_origin) = traits[cursor]
+        cursor += 1
+        if !asked.insert(tr_id) { continue }
+        let impls = stelc.eval.TraitImpls {}
+        let found: Vec<stelc_core.DefId> = []
+        for h in heads.items_view() {
+            let listed: Vec<stelc_core.DefId> = []
+            let key = FrontReads.head_key(mut ctx, h)
+            try { listed = expand_candidates(mut ctx, tr_origin, key)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+            for candidate in listed {
+                if !candidates.insert(candidate) { continue }
+                try { reflect_member_cached(mut ctx, mut world, candidate)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+                found.push(candidate)
+            }
+        }
+        let reflect_deps: Vec<stelc_core.DefId> = []
+        for candidate in found {
+            let key = sig_identity(candidate)
+            let .Some(item) = world.defs.get_view(key) else { continue }
+            let .Impl { type_params, .. } = item.kind else { fail stelc_core.ReadFault.Inconsistent }
+            if type_params.len() == 0 { impls.plain.push(key) } else { impls.generic.push(key) }
+            for param in type_params {
+                for bound in param.bounds {
+                    let .Some(lin) = method_ref(item, bound.target) else { continue }
+                    let dep = as_id(lin)
+                    if asked.contains(dep) { continue }
+                    try {
+                        let row = expand_signature(mut ctx, dep)?
+                        if row.sig.node is .Trait { origin: other, .. } {
+                            traits.push((dep, other))
+                            if row.sig.generics.len() == 0 { reflect_deps.push(dep) }
+                        }
+                    } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+                }
+            }
+        }
+        // Reflect non-generic dependent traits outside the `world.defs.get_view` borrow above so
+        // schema sealing can inspect their definitions (matching `stub_bound_deps`; generic traits
+        // stay out of `world.defs`).
+        for dep in reflect_deps {
+            if !seen_bounds.insert(dep) { continue }
+            try { reflect_member_cached(mut ctx, mut world, dep)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+        }
+        index.by_trait.insert(sig_identity(tr_id), stelc.eval.TraitImpls {
+            plain: stelc.eval.sort_hashes_canon(impls.plain)
+            generic: stelc.eval.sort_hashes_canon(impls.generic)
+        })
+    }
+    if waiting is .Some(fault) { fail fault }
+    let generated = try {
+        let seal = stelc.eval.seal_indexed<stelc.print.PrintedRule>(world, index, stub_h, header)?
+        expand_populate_may_borrow(mut seal, move sig_view, row_of)?
+        FrontReads.derive(mut ctx, trait_id, world, move seal)? ?? return expand_refuse(stub.name.label, "the derived trait has no deriver")
+    } catch {
+        stelc.eval.Gap { what } => return expand_refuse(stub.name.label, what)
+        stelc.eval.Refused { field, reason } => return expand_refuse_why(stub.name.label, .DeriverRefused { field, reason })
+        stelc.eval.Trap { kind, func, steps, detail, .. } => return expand_refuse_why(stub.name.label, .DeriverTrapped { kind, func, steps, detail })
+        fault => fail fault
+    }
+    let multi = primary_site is .Some(_) || expand_has_named_output(trait_outputs) || generated.items.len() != 1
+    if !multi {
+        let single = generated.items.pop() ?? return expand_refuse(stub.name.label, "derive produced no items")
+        let encoded = generated_content(stub, move single.derived, move buckets)?
+        return [stelc_core.Output { facet: .Generated, answer: .Ready(encoded) }]
+    }
+    let .Some(ps) = primary_site else {
+        return expand_refuse(stub.name.label, "derive emitted multiple items without declared companion outputs")
+    }
+    let trait_h = sig_identity(trait_id)
+    let trait_def = world.defs.get_view(trait_h) ?? fail stelc_core.ReadFault.Inconsistent
+    expand_pack_batch(mut ctx, id, stub, move buckets, ps, trait_def, trait_h, target_h, target_short, target_kind, target_ops, trait_outputs, move generated, target_private)?
+}
+
+pub fn stage_expand<R: stelc_core.Reads + FrontReads>(mut ctx: R, product: stelc_core.Product) -> Vec<stelc_core.Output> from {} fails { stelc_core.ReadFault } {
+    let id = expand_member(product)?
+    let (stub, buckets) = expand_own(mut ctx, id)?
+    let def = expand_hydrate(stub) ?? fail stelc_core.ReadFault.Inconsistent
+    if companion_stub_of(stub, def) is .Some((_, primary_id, out_idx)) {
+        let content = resolve_companion_content(mut ctx, primary_id, out_idx)?
+        return [stelc_core.Output { facet: .Generated, answer: .Ready(stelc_core.packed(content)) }]
+    }
+    let .Some(trait_ref) = expand_stub_trait(def) else { return expand_nothing() }
+    let target = attached_target_of(stub, def) ?? return expand_refuse(stub.name.label, "unnamed derive target")
+    let trait_id = expand_ref_id(def, trait_ref, stub.targets) ?? return expand_refuse(stub.name.label, "unbound derived trait")
+    derive_impl(mut ctx, id, stub, move def, trait_id, target, move buckets)?
+}
+
+@derive(Copy)
+priv enum DeriverStep {
+    Executable
+    Forward(stelc_core.DefId)
+    NoDeriver
+    Invalid
+}
+
+/// Single rule mapping a declaration to its `@deriver` executable step, shared by `stage_deriver`
+/// and `resolve_deriver_chain` so forwarding provenance cannot diverge from execution.
+priv fn deriver_step(def: stelc.Def) -> DeriverStep fails { stelc_core.ReadFault } {
+    match def.kind {
+        .Fn => .Executable
+        .Trait { deriver_fn: .Some(deriver_ref), .. } => {
+            let .Some(lineage) = method_ref(def, deriver_ref) else {
+                fail stelc_core.ReadFault.Inconsistent
+            }
+            .Forward(as_id(lineage))
+        }
+        .Trait { deriver_fn: .None, .. } => .NoDeriver
+        .Struct | .Enum | .Const | .Test | .Service | .Layer | .Refined | .Impl | .Bundle | .Unsupported => .Invalid
+    }
+}
+
+priv struct DeriverChain { priv hops: Vec<(stelc_core.DefId, stelc_core.DefName)>, priv executable: Option<stelc_core.DefId> }
+
+/// Resolves `trait_id`'s `deriver_step` chain in walk order (binding before reflection), failing
+/// closed on cycles, non-`Trait` roots, non-executable forwarded targets, or missing bindings.
+priv fn resolve_deriver_chain<R: stelc_core.Reads + FrontReads>(mut ctx: R, trait_id: stelc_core.DefId) -> DeriverChain fails { stelc_core.ReadFault } {
+    let seen = Set.new<stelc_core.DefId>()
+    let hops: Vec<(stelc_core.DefId, stelc_core.DefName)> = []
+    loop (cur: stelc_core.DefId = trait_id, hop: DeriverHop = .RootTrait) {
+        if !seen.insert(cur) { fail stelc_core.ReadFault.Inconsistent }
+        let name = FrontReads.binding(mut ctx, cur)? ?? fail stelc_core.ReadFault.Inconsistent
+        hops.push((cur, move name))
+        match (deriver_step(reflect_read(mut ctx, cur)?.def)?, hop) {
+            (.Forward(next), _) => continue(next, .Forwarded)
+            (.Executable, .Forwarded) => break DeriverChain { hops, executable: .Some(cur) }
+            (.NoDeriver, .RootTrait) => break DeriverChain { hops, executable: .None }
+            _ => fail stelc_core.ReadFault.Inconsistent
+        }
+    }
+}
+
+/// Member whose `(.Behavior, .Effects)` holds the chain's provenance, or `.None` for vouched `std`.
+priv fn deriver_chain_prov_id(trait_id: stelc_core.DefId, leaf: stelc_core.DefId, any_std: bool, leaf_std: bool) -> Option<stelc_core.DefId> {
+    if leaf_std { .None } else if any_std { .Some(leaf) } else { .Some(trait_id) }
+}
+
+priv struct ProvWalk {
+    priv root_id: stelc_core.DefId
+    priv std_vouched: Option<bool> = .None
+    priv pkgs: Set<str> = Set.new()
+    priv def_is_std: Map<stelc_core.DefId, bool> = Map.new()
+    priv seen_consts: Set<stelc_core.DefId> = Set.new()
+    priv seen_units: Set<DevKey> = Set.new()
+    priv seen_primaries: Set<stelc_core.DefId> = Set.new()
+    priv seen_traits: Set<stelc_core.DefId> = Set.new()
+    priv def_queue: Vec<stelc_core.DefId> = []
+    priv const_queue: Vec<stelc_core.DefId> = []
+    priv unit_queue: Vec<DevKey> = []
+    priv primary_queue: Vec<stelc_core.DefId> = []
+}
+
+priv fn prov_is_vouched_std<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut st: ProvWalk,
+    pkg: str,
+) -> bool fails { stelc_core.ReadFault } {
+    if pkg != "std" { return false }
+    if st.std_vouched is .Some(ok) { return ok }
+    let ok = is_vouched_std_meta(pkg, FrontReads.pkg_meta(mut ctx, pkg)?)
+    st.std_vouched = .Some(ok)
+    ok
+}
+
+/// Records `id`'s package (unless vouched `std`) and queues its `derived_primary` stub when
+/// generated. Returns whether `id` lives in vouched `std`. Never called on laid-out nominal rows.
+priv fn prov_record_named<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut st: ProvWalk,
+    id: stelc_core.DefId,
+    pkg: str,
+) -> bool fails { stelc_core.ReadFault } {
+    if st.def_is_std.get_cloned(id) is .Some(is_std) { return is_std }
+    let is_std = prov_is_vouched_std(mut ctx, mut st, pkg)?
+    if !is_std {
+        let _ = st.pkgs.insert(pkg.clone())
+        let shell = FrontReads.signature(mut ctx, id)? ?? fail stelc_core.ReadFault.Inconsistent
+        if shell.derived_primary is .Some(primary_id) {
+            st.primary_queue.push(primary_id)
+        }
+    }
+    st.def_is_std.insert(id, is_std)
+    is_std
+}
+
+priv fn prov_record_def<R: stelc_core.Reads + FrontReads>(mut ctx: R, mut st: ProvWalk, id: stelc_core.DefId) -> bool fails { stelc_core.ReadFault } {
+    if st.def_is_std.get_cloned(id) is .Some(is_std) { return is_std }
+    let name = FrontReads.binding(mut ctx, id)? ?? fail stelc_core.ReadFault.Inconsistent
+    prov_record_named(mut ctx, mut st, id, name.pkg)?
+}
+
+priv fn prov_walk_const<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut st: ProvWalk,
+    cid: stelc_core.DefId,
+) fails { stelc_core.ReadFault } {
+    if !st.seen_consts.insert(cid) { return }
+    if prov_record_def(mut ctx, mut st, cid)? { return }
+    let shell = FrontReads.signature(mut ctx, cid)? ?? fail stelc_core.ReadFault.Inconsistent
+    if !close_literal(shell.row.sig) {
+        st.unit_queue.push(DevKey { id: cid })
+    }
+}
+
+priv fn prov_walk_unit<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut st: ProvWalk,
+    key: DevKey,
+) fails { stelc_core.ReadFault } {
+    if !st.seen_units.insert(key) { return }
+    let is_std = prov_record_def(mut ctx, mut st, key.id)?
+    // Plain vouched-`std` units cannot call outside `std` (and include VM-stubbed bake allocators);
+    // specialized `std` units stay walked because type/evidence arguments can dispatch to `ext`.
+    if is_std && key.specialization is .None { return }
+    let product = key.instance()
+    let body_opt: Option<InstanceBody> = .None
+    let calls_opt: Option<Vec<UnitCall>> = .None
+    let waiting: Option<stelc_core.ReadFault> = .None
+    try {
+        body_opt = .Some(decode_instance_body(required(mut ctx, .Output(output_key(product, .CheckedUnit)))?)?)
+    } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    try {
+        calls_opt = .Some(instance_calls(mut ctx, product)?)
+    } catch { fault => record_need(mut ctx, mut waiting, fault)? }
+    if waiting is .Some(fault) { fail fault }
+    let .Some(body) = move body_opt else { fail stelc_core.ReadFault.Inconsistent }
+    let .Some(calls) = move calls_opt else { fail stelc_core.ReadFault.Inconsistent }
+    if body.refs.len() != body.unit.refs.len() { fail stelc_core.ReadFault.Inconsistent }
+    if body.origin is .Instance { key: ok } && ok.def is .Definition { hi, lo } {
+        st.def_queue.push(stelc_core.DefId { hi, lo })
+    }
+    for sid in body.spliced { st.def_queue.push(sid) }
+    for i in 0..body.refs.len() {
+        if close_const_ref_id(body, i) is .Some(cid) { st.const_queue.push(cid) }
+    }
+    for child in calls { st.unit_queue.push(child.key) }
+}
+
+priv fn prov_walk_primary<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    mut st: ProvWalk,
+    primary_id: stelc_core.DefId,
+) fails { stelc_core.ReadFault } {
+    if !st.seen_primaries.insert(primary_id) { return }
+    let (trait_id, _) = body_primary_derive_edges(mut ctx, primary_id)?
+    if !st.seen_traits.insert(trait_id) { return }
+    let chain = resolve_deriver_chain(mut ctx, trait_id)?
+    let any_is_std = false
+    let leaf_is_std = false
+    for (hop_id, hop_name) in chain.hops {
+        leaf_is_std = prov_record_named(mut ctx, mut st, hop_id, hop_name.pkg)?
+        if leaf_is_std { any_is_std = true }
+    }
+    let .Some(leaf) = chain.executable else { return }
+    let .Some(prov_id) = deriver_chain_prov_id(trait_id, leaf, any_is_std, leaf_is_std) else { return }
+    if prov_id == st.root_id || leaf == st.root_id {
+        fail stelc_core.ReadFault.Inconsistent
+    }
+    let sub = expand_provenance_required(mut ctx, prov_id)?
+    for pkg in sub.pkgs { let _ = st.pkgs.insert(pkg.clone()) }
+}
+
+priv fn prov_finish<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    move st: ProvWalk,
+) -> DeriverProvenance fails { stelc_core.ReadFault } {
+    let waiting: Option<stelc_core.ReadFault> = .None
+    let dc: u64 = 0
+    let cc: u64 = 0
+    let uc: u64 = 0
+    let pc: u64 = 0
+    while dc < st.def_queue.len() || cc < st.const_queue.len() || uc < st.unit_queue.len() || pc < st.primary_queue.len() {
+        while dc < st.def_queue.len() {
+            let id = st.def_queue[dc]
+            dc += 1
+            try { let _ = prov_record_def(mut ctx, mut st, id)? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+        while cc < st.const_queue.len() {
+            let cid = st.const_queue[cc]
+            cc += 1
+            try { prov_walk_const(mut ctx, mut st, cid)? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+        while uc < st.unit_queue.len() {
+            let key = st.unit_queue[uc]
+            uc += 1
+            try { prov_walk_unit(mut ctx, mut st, key)? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+        while pc < st.primary_queue.len() {
+            let pid = st.primary_queue[pc]
+            pc += 1
+            try { prov_walk_primary(mut ctx, mut st, pid)? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let out: Vec<str> = [pkg.clone() for pkg in st.pkgs.items_view()]
+    out.sort()
+    DeriverProvenance { pkgs: out }
+}
+
+priv fn deriver_provenance<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    root_id: stelc_core.DefId,
+    root_pkg: str,
+    cone: CloseCone,
+) -> DeriverProvenance fails { stelc_core.ReadFault } {
+    let st = ProvWalk { root_id }
+    if prov_is_vouched_std(mut ctx, mut st, root_pkg)? {
+        return DeriverProvenance { pkgs: [] }
+    }
+    st.def_queue.push(root_id)
+    for key in cone.unit_keys {
+        let _ = st.seen_units.insert(key)
+        st.def_queue.push(key.id)
+    }
+    for u in cone.units {
+        if u.origin is .Instance { key } && key.def is .Definition { hi, lo } {
+            st.def_queue.push(stelc_core.DefId { hi, lo })
+        }
+    }
+    for sid in cone.spliced { st.def_queue.push(sid) }
+    for c in cone.constants {
+        let .Some(lin) = stelc.ingest.slot_handle_lineage(c.def) else {
+            fail stelc_core.ReadFault.Inconsistent
+        }
+        st.const_queue.push(as_id(lin))
+    }
+    prov_finish(mut ctx, move st)?
+}
+
+priv fn expand_forward_provenance<R: stelc_core.Reads + FrontReads>(
+    mut ctx: R,
+    id: stelc_core.DefId,
+    own_pkg: str,
+    source: stelc_core.DefId,
+) -> DeriverProvenance fails { stelc_core.ReadFault } {
+    let src_name = FrontReads.binding(mut ctx, source)? ?? fail stelc_core.ReadFault.Inconsistent
+    let prov = if is_vouched_std_pkg(mut ctx, src_name.pkg)? {
+        DeriverProvenance { pkgs: [] }
+    } else {
+        expand_provenance_required(mut ctx, source)?
+    }
+    if is_vouched_std_pkg(mut ctx, own_pkg)? { return prov }
+    let shell = FrontReads.signature(mut ctx, id)? ?? fail stelc_core.ReadFault.Inconsistent
+    let .Some(primary_id) = shell.derived_primary else { return prov }
+    let st = ProvWalk { root_id: id }
+    for pkg in prov.pkgs { let _ = st.pkgs.insert(pkg.clone()) }
+    st.primary_queue.push(primary_id)
+    prov_finish(mut ctx, move st)?
+}
+
+/// Behavior is linked BIR plus `DeriverProvenance` under `.Effects`. Emit publishes only the VM
+/// schema of a definition; executables and public declarations have independent read sets.
+pub fn stage_deriver<R: stelc_core.Reads + FrontReads>(mut ctx: R, product: stelc_core.Product) -> Vec<stelc_core.Output> from {} fails { stelc_core.ReadFault } {
+    let id = expand_member(product)?
+    let (own, _) = expand_own(mut ctx, id)?
+    let def = expand_hydrate(own) ?? fail stelc_core.ReadFault.Inconsistent
+    if product.phase is .Emit {
+        if companion_stub_of(own, def) is .Some((_, primary_id, out_idx)) {
+            own = resolve_companion_member(mut ctx, move own, primary_id, out_idx)?
+            def = expand_hydrate(own) ?? fail stelc_core.ReadFault.Inconsistent
+        }
+        let header = try { reflect_declaration(own, move def)? }
+            catch { stelc.eval.Gap { what } => return expand_refuse(own.name.label, what) }
+        return [stelc_core.Output { facet: .Behavior, answer: .Ready(stelc_core.packed(header)) }]
+    }
+    let (program, prov) = match deriver_step(def)? {
+        .Forward(source) => {
+            let prog = expand_program(mut ctx, source)? ?? return expand_refuse(own.name.label, "unavailable deriver")
+            let src_prov = expand_forward_provenance(mut ctx, id, own.name.pkg, source)?
+            (move prog, move src_prov)
+        }
+        .Executable => {
+            let host = host_triple(mut ctx)?
+            let runtime = runtime_target(mut ctx)?
+            let target = CloseTarget { triple: move host.triple, runtime }
+            let cone = try { close_walk_deriver(mut ctx, id, target)? } catch {
+                stelc_core.ReadFault.Need(p) => fail stelc_core.ReadFault.Need(p)
+                stelc_core.ReadFault.Unavailable => fail stelc_core.ReadFault.Unavailable
+                stelc_core.ReadFault.Inconsistent => fail stelc_core.ReadFault.Inconsistent
+                InstLimit.Budget { call, budget } => {
+                    return expand_refuse(
+                        close_budget_item(mut ctx, call)?, close_budget_reason(budget),
+                    )
+                }
+                InstLimit.ProviderCycle { call } => {
+                    return expand_refuse(
+                        close_budget_item(mut ctx, call)?, provider_cycle_reason(),
+                    )
+                }
+            }
+            let name = display_name(own.name)
+            // Compute provenance before linking BIR so a missing-read retry skips linking.
+            let cone_prov = deriver_provenance(mut ctx, id, own.name.pkg, cone)?
+            let wire = try {
+                deriver_build_wire(cone.units, cone.sigs, cone.constants, cone.bindings, target.triple, .Some(close_identity(id)), name)?
+            } catch {
+                error => return [stelc_core.Output { facet: .Diagnostics, answer: .Failed(stelc_core.packed(expand_fault_to_fault(error))) }]
+            }
+            (DeriverProgram { label: name, wire }, move cone_prov)
+        }
+        .NoDeriver | .Invalid => return expand_refuse(own.name.label, "expected a trait with a deriver function")
+    }
+    [
+        stelc_core.Output { facet: .Behavior, answer: .Ready(stelc_core.packed(program)) },
+        stelc_core.Output { facet: .Effects, answer: .Ready(stelc_core.packed(prov)) },
+    ]
+}
+
+/// One ordered membership answer: the workspace roots and the semantic candidate buckets the
+/// scheduler seeds. The bucket ids are the store's canonical order, never a local re-sort.
+pub fn stage_members<R: stelc_core.Reads>(mut ctx: R, product: stelc_core.Product) -> Vec<stelc_core.Output> from {} fails { stelc_core.ReadFault } {
+    let bytes = match product.subject {
+        .Root(_) => expand_member_roots(mut ctx, product)?
+        .Bucket(_) => stelc_core.packed(expand_member_bucket(mut ctx, product)?)
+        _ => fail stelc_core.ReadFault.Inconsistent
+    }
+    [stelc_core.Output { facet: .Members, answer: .Ready(bytes) }]
+}
+
+/// The named or asset membership root. Both ids are content addressed, so the product names which
+/// root it asks for without a caller telling us. The page is published byte for byte: the index
+/// root is the store's own canonical row space, and re-encoding it here could only drift from it.
+priv fn expand_member_roots<R: stelc_core.Reads>(mut ctx: R, product: stelc_core.Product) -> Vec<u8> fails { stelc_core.ReadFault } {
+    let names = stelc.store_v2.membership(false)
+    let assets = stelc.store_v2.membership(true)
+    let key = if names.subject == product.subject { names } else { assets }
+    if key.subject != product.subject { fail stelc_core.ReadFault.Inconsistent }
+    let held = stelc_core.Reads.observe(mut ctx, .Input(key))?
+    let .Some(answer) = held else { return [] }
+    let .Ready(bytes) = answer else { return [] }
+    bytes
+}
+
+/// One candidate bucket. A name bucket and a semantic impl or method bucket differ only by their
+/// argument, so both spellings are read: a settled page answers, an empty one stays a negative
+/// read, and never a silent miss.
+priv fn expand_member_bucket<R: stelc_core.Reads>(mut ctx: R, product: stelc_core.Product) -> Vec<stelc_core.DefId> fails { stelc_core.ReadFault } {
+    let .Bucket(bucket_id) = product.subject else { fail stelc_core.ReadFault.Inconsistent }
+    let named = stelc_core.InputKey { subject: product.subject, kind: .Candidates }
+    let semantic = stelc.store_v2.bucket_key(bucket_id)
+    let ids: Vec<stelc_core.DefId> = []
+    let seen = Set.new<stelc_core.DefId>()
+    if stelc_core.Reads.observe(mut ctx, .Input(named))? is .Some(.Ready(bytes)) {
+        let id = decode_answer<stelc_core.DefId>(bytes)?
+        if seen.insert(id) { ids.push(id) }
+    }
+    if stelc_core.Reads.observe(mut ctx, .Input(semantic))? is .Some(.Ready(bytes)) {
+        for id in expand_ids(bytes)? { if seen.insert(id) { ids.push(id) } }
+    }
+    ids
+}
+
+/// The packed member list a membership or candidate page returns, in its own order.
+priv fn expand_ids(bytes: [u8]) -> Vec<stelc_core.DefId> fails { stelc_core.ReadFault } {
+    let .Some(ids) = (try stelc_core.unpacked<Vec<stelc_core.DefId>>(bytes)).ok() else {
+        fail stelc_core.ReadFault.Inconsistent
+    }
+    ids
+}

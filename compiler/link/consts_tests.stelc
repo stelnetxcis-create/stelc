@@ -1,0 +1,282 @@
+namespace stelc.link;
+
+@derive(Copy)
+pub enum ConstExample { Byte, Bool, Pair, Text }
+
+priv fn example_const(which: ConstExample) -> stelc.Baked {
+    let byte = stelc.TyNode.Int { signed: false, bits: 8 }
+    let zero: stelc.TyId = stelc.Ordinal.of(0)
+    let answer = compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: 42 }
+    let def = stelc.Hash { a: 99, b: 0, c: 0, d: 0 }
+    let pool: Vec<stelc.TyNode> = match which {
+        ConstExample.Byte => [byte]
+        ConstExample.Bool => [stelc.TyNode.Bool]
+        ConstExample.Text => [stelc.TyNode.Str]
+        ConstExample.Pair => [byte, stelc.TyNode.Tuple { items: [zero, zero] }]
+    }
+    let nodes: Vec<compiler.BirConstNode> = match which {
+        ConstExample.Byte => [answer]
+        ConstExample.Bool => [compiler.BirConstNode.Bool { value: true }]
+        ConstExample.Text => [compiler.BirConstNode.Str { value: "forty-two" }]
+        ConstExample.Pair => [answer.clone(), answer, compiler.BirConstNode.Tuple { items: [0, 1] }]
+    }
+    let ty: stelc.TyId = stelc.Ordinal.of(pool.len() - 1)
+    let root = (nodes.len() - 1).to_u32()
+    stelc.Baked { def, ty: stelc.TyTree { types: stelc.Types { nodes: pool }, root: ty }, refs: [], nodes, root }
+}
+
+/// a solved frame built independently of lower/solve; entry returns the loaded byte,
+/// the pair's second field, or a byte literal after loading a bool or str.
+priv fn const_example_unit(h: stelc.Hash, which: ConstExample) -> stelc.Unit fails { std.Malformed } {
+    let types: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }]
+    let regs: Vec<u32> = [0]
+    let inst = compiler.BirInst { origin: Option.None, op: compiler.BirOp.LoadConstDef { dst: 0, def_hash: 1 }, body_start: 0, body_len: 0 }
+    let insts: Vec<compiler.BirInst> = [inst]
+    if !(which is ConstExample.Byte) {
+        types.push(match which {
+            ConstExample.Bool => compiler.BirTypeNode.Bool
+            ConstExample.Text => compiler.BirTypeNode.Str
+            _ => compiler.BirTypeNode.Tuple { items: [0, 0] }
+        })
+        regs = [1, 0]
+        let op: compiler.BirOp = if which is ConstExample.Pair { compiler.BirOp.ExtractField { dst: 1, base_ty: 1, base: 0, field_idx: 1 } } else {
+            compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 42 } }
+        }
+        insts.push(compiler.BirInst { op, origin: Option.None, body_start: 0, body_len: 0 })
+    }
+    let flags = compiler.RcFlags { needs_zero: false, borrowed: false }
+    let own = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    let counted = compiler.FnOwnership { regs: Vec.filled(regs.len(), flags), slots: [], blocks: [compiler.BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(insts.len(), own) }] }
+    let b = compiler.BirBlock { id: 0, label: "entry", insts, term: compiler.BirTerminator.Return { value: (regs.len()-1).to_u32(), origin: Option.None }, loop_origin: Option.None }
+    let f = compiler.BirFunction { counted: Option.Some(counted), reg_types: regs, blocks: [b], def: 0,
+        return_type: 0, params: [], slots: [], always_inline: false, budget: Option.None, overflow: Option.None,
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
+    let strings: Vec<str> = Vec.new()
+    let body = write_function(f, mut strings, compiler.WIRE_VERSION)?
+    stelc.Unit { hash: h, strings, types, refs: [stelc.UnitRef.Here, stelc.UnitRef.Slot { slot: stelc.SlotPath { slots: [0] }, type_args: [], evidence: [] }], body, type_args: [] }
+}
+
+priv fn const_example_wire(which: ConstExample, consts: Vec<stelc.Baked>) -> Vec<u8> fails { stelc.Unsupported, std.Malformed, compiler.InvalidBir, compiler.BodyGap, RtMissing } {
+    let h = stelc.Hash { a: 1, b: 0, c: 0, d: 0 }
+    let c = example_const(which)
+    let s = stelc.Sig { hash: h, generics: [], types: stelc.Types { nodes: [stelc.TyNode.Int { signed: false, bits: 8 }] }, node: stelc.SigNode.Fn { params: [], ret: stelc.Ordinal.of(0), needs: [], fails: [], has_requires: false, intrinsic: Option.None, inline: false, budget: Option.None, from: [] } }
+    let sig = stelc.Sig { hash: c.def, generics: [], types: c.ty.types.clone(), node: stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 1, b: 0 }, ty: c.ty.root } }
+    let other = stelc.Hash { a: 100, ..c.def }
+    let env = stelc.Sigs { lineages: [stelc.DefSubject.Instance { id: h } for h in [h, c.def, other]], slot: [1], defs: [h, c.def, other], sigs: [s, sig.clone(), sig], edges: [[Option.Some(1)], [], []] }
+    let unit = try { const_example_unit(h, which)? } catch { std.Malformed {} => fail link_stop(.ConstEncode) }
+    link_report(h, link_concrete_units(Option.Some(h), [unit], [h], env)?, env, consts, [], "aarch64-apple-darwin")?
+}
+
+test "a loaded baked str needs the str runtime helpers, which link refuses to invent" {
+    assert try { const_example_wire(ConstExample.Text, [example_const(ConstExample.Text)])?; false } catch { RtMissing { names, gap } => names.len() != 0 && link_stop_is(gap, .MissingRuntime), _ => ? }
+}
+
+test "baked bool and pair constants link into wire bytes" {
+    assert const_example_wire(ConstExample.Bool, [example_const(ConstExample.Bool)])?.len() > 0
+    assert const_example_wire(ConstExample.Pair, [example_const(ConstExample.Pair)])?.len() > 0
+}
+
+test "two baked values for the same definition refuse" {
+    let c = example_const(ConstExample.Byte)
+    assert try { const_example_wire(ConstExample.Byte, [c.clone(), c])?; false } catch { stelc.Unsupported {} => true, _ => ? }
+}
+
+test "a loaded constant with no baked definition refuses" {
+    assert try { const_example_wire(ConstExample.Byte, [])?; false } catch { stelc.Unsupported {} => true, compiler.BodyGap {} => true, _ => ? }
+}
+
+test "a buf constant baked as the full array of its bytes gets a table entry" {
+    let byte = stelc.TyNode.Int { signed: false, bits: 8 }
+    let types = stelc.Types { nodes: [byte, stelc.TyNode.Buf { elem: stelc.Ordinal.of(0) }] }
+    let def = stelc.Hash { a: 101, b: 0, c: 0, d: 0 }
+    let item: Vec<compiler.BirConstNode> = [compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: n } for n in 48..51]
+    item.push(compiler.BirConstNode.Array { items: [0, 1, 2] })
+    let c = stelc.Baked { def, ty: stelc.TyTree { types: types.clone(), root: stelc.Ordinal.of(1) }, refs: [], nodes: item, root: 3 }
+    let sig = stelc.Sig { hash: def, generics: [], types, node: stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 1, b: 0 }, ty: stelc.Ordinal.of(1) } }
+    let all = stelc.Sigs { lineages: [stelc.DefSubject.Instance { id: h } for h in [def]], slot: [], defs: [def], sigs: [sig], edges: [[]] }
+    let m = const_nominal_tables(move c, all)?
+    assert m.consts.len() == 1
+    assert m.types[m.consts[0].ty.to_u64()] is compiler.BirTypeNode.Buf
+}
+
+test "a slice constant (non-empty and empty) baked as an array of items validates into a table entry" {
+    let byte = stelc.TyNode.Int { signed: false, bits: 8 }
+    let types = stelc.Types { nodes: [byte, stelc.TyNode.Slice { elem: stelc.Ordinal.of(0) }] }
+    let def_full = stelc.Hash { a: 102, b: 0, c: 0, d: 0 }
+    let def_empty = stelc.Hash { a: 103, b: 0, c: 0, d: 0 }
+    let items: Vec<compiler.BirConstNode> = [compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: n } for n in 65..68]
+    items.push(compiler.BirConstNode.Array { items: [0, 1, 2] })
+    let c_full = stelc.Baked { def: def_full, ty: stelc.TyTree { types: types.clone(), root: stelc.Ordinal.of(1) }, refs: [], nodes: items, root: 3 }
+    let c_empty = stelc.Baked { def: def_empty, ty: stelc.TyTree { types: types.clone(), root: stelc.Ordinal.of(1) }, refs: [], nodes: [compiler.BirConstNode.Array { items: [] }], root: 0 }
+    let s_full = stelc.Sig { hash: def_full, generics: [], types: types.clone(), node: stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 1, b: 0 }, ty: stelc.Ordinal.of(1) } }
+    let s_empty = stelc.Sig { hash: def_empty, generics: [], types, node: stelc.SigNode.Const { origin: stelc.NominalOrigin { a: 2, b: 0 }, ty: stelc.Ordinal.of(1) } }
+    let all = stelc.Sigs { lineages: [stelc.DefSubject.Instance { id: h } for h in [def_full, def_empty]], slot: [], defs: [def_full, def_empty], sigs: [s_full, s_empty], edges: [[], []] }
+    let m = compiler.empty_module()
+    let hashes = hash_table([])
+    let rows = hash_rows(all.defs)
+    complete_value_tables([], [c_full, c_empty], all, mut rows, LinearPolicy.Reject, mut m, mut hashes)?
+    assert m.consts.len() == 2
+    assert m.types[m.consts[0].ty.to_u64()] is compiler.BirTypeNode.Slice
+    assert m.types[m.consts[1].ty.to_u64()] is compiler.BirTypeNode.Slice
+}
+
+/// A baked constant outside the link set is a broken producer, not a value to drop: its value
+/// table and its nominal layout roots would vanish and the module would refuse much later.
+test "a baked constant outside the link set refuses instead of being skipped" {
+    assert (try const_nominal_tables(example_const(.Byte), stelc.Sigs.empty())) is .Err
+}
+
+test "const_value refuses out-of-bounds ids and cyclic type tables without trapping" {
+    let m = compiler.empty_module()
+    m.types = [compiler.BirTypeNode.Array { elem: 0u32, len: 1u32 }, compiler.BirTypeNode.Struct { def: 0u32 }]
+    let inp = ConstInput { nodes: [compiler.BirConstNode.Array { items: [0u32] }, compiler.BirConstNode.Struct { def: 9u32, fields: [] }], refs: [] }
+    let memo = Map.new<u64, ConstMemoEntry>()
+    let pool = ConstPool {}
+    assert try { let _ = const_value(inp, 9u32, 0u32, m, mut memo, mut pool)?; false } catch { gap => link_stop_is(gap, LinkStop.ConstPool) }
+    assert try { let _ = const_value(inp, 0u32, 9u32, m, mut memo, mut pool)?; false } catch { gap => link_stop_is(gap, LinkStop.ConstPool) }
+    assert try { let _ = const_value(inp, 0u32, 0u32, m, mut memo, mut pool)?; false } catch { gap => link_stop_is(gap, LinkStop.ConstPool) }
+    assert try { let _ = const_value(inp, 1u32, 1u32, m, mut memo, mut pool)?; false } catch { gap => link_stop_is(gap, LinkStop.ConstRefMismatch) }
+}
+
+priv fn const_value_accepts(input: ConstInput, id: u32, ty: u32, m: compiler.BirModule) -> bool {
+    let memo = Map.new<u64, ConstMemoEntry>()
+    let pool = ConstPool {}
+    try { let _ = const_value(input, id, ty, m, mut memo, mut pool)?; true } catch { stelc.Unsupported { .. } => false }
+}
+
+priv fn const_value_at_accepts(input: ConstInput, id: u32, ty: u32, m: compiler.BirModule, depth: u32) -> bool {
+    let memo = Map.new<u64, ConstMemoEntry>()
+    let pool = ConstPool {}
+    try { let _ = const_value_at(input, id, ty, m, mut memo, mut pool, depth)?; true } catch { stelc.Unsupported { .. } => false }
+}
+
+priv fn const_value_refuses_pool(input: ConstInput, id: u32, ty: u32, m: compiler.BirModule) -> bool {
+    let memo = Map.new<u64, ConstMemoEntry>()
+    let pool = ConstPool {}
+    try { let _ = const_value(input, id, ty, m, mut memo, mut pool)?; false } catch { gap => link_stop_is(gap, LinkStop.ConstPool) }
+}
+
+priv fn assert_const_array_limit(
+    nodes: [compiler.BirConstNode], items: [u32], ty: u32, m: compiler.BirModule,
+) needs { std.test.Asserts } {
+    let n = items.len()
+    for len in [n - 1, n] {
+        let fwd: Vec<u32> = [items[i] for i in 0..len]
+        let rev: Vec<u32> = [items[len - 1 - i] for i in 0..len]
+        for (dir, order) in [("fwd", fwd), ("rev", rev)] {
+            let all = nodes.to_vec()
+            let root = baked_buf_push(mut all, .Array { items: order.clone() })
+            let inp = ConstInput { nodes: all, refs: [.Some(0u32)] }
+            let ok = if len < n {
+                const_value_accepts(inp, root, ty, m)
+            } else {
+                const_value_refuses_pool(inp, root, ty, m)
+            }
+            std.test.assert_msg(ok, "array len=${len} dir=${dir}")
+        }
+    }
+}
+
+test "const_value caches subtree depth span identically in forward and reverse DAG order" {
+    let list_ty: u32 = 0u32
+    let buf_ty: u32 = 1u32
+    let outer_fwd_ty: u32 = 3u32
+    let outer_rev_ty: u32 = 4u32
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Enum { def: 0u32 },
+        compiler.BirTypeNode.Buf { elem: 0u32 },
+        compiler.BirTypeNode.Tuple { items: [0u32, 0u32] },
+        compiler.BirTypeNode.Tuple { items: [0u32, 2u32] },
+        compiler.BirTypeNode.Tuple { items: [2u32, 0u32] },
+    ]
+    m.enums = [compiler.BirEnumDef {
+        def: 0u32,
+        variants: [
+            compiler.BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+            compiler.BirVariantDef { name: "Cons", fields: [compiler.BirField { name: "next", ty: 0u32 }], field_ranges: [] },
+        ],
+        group: [0u32],
+    }]
+    let list_nodes: Vec<compiler.BirConstNode> = []
+    list_nodes.push(compiler.BirConstNode.Enum { def: 0u32, variant: "Nil", fields: [] })
+    for k in 0u32..64u32 {
+        list_nodes.push(compiler.BirConstNode.Enum { def: 0u32, variant: "Cons", fields: [compiler.BirConstField { name: "next", value: k }] })
+    }
+    let list_refs: Vec<Option<u32>> = [Option.Some(0u32)]
+    let plain = ConstInput { nodes: list_nodes.clone(), refs: list_refs.clone() }
+    assert const_value_accepts(plain, 63u32, list_ty, m)
+    assert const_value_refuses_pool(plain, 64u32, list_ty, m)
+
+    let list_items: Vec<u32> = [k for k in 0u32..64u32]
+    assert_const_array_limit(list_nodes, list_items, buf_ty, m)
+
+    let tuple_nodes = list_nodes.clone()
+    let inner_tuple = baked_buf_push(mut tuple_nodes, .Tuple { items: [62u32, 62u32] })
+    let outer_fwd = baked_buf_push(mut tuple_nodes, .Tuple { items: [62u32, inner_tuple] })
+    let outer_rev = baked_buf_push(mut tuple_nodes, .Tuple { items: [inner_tuple, 62u32] })
+    let tuple_input = ConstInput { nodes: tuple_nodes.clone(), refs: list_refs.clone() }
+    assert const_value_refuses_pool(tuple_input, outer_fwd, outer_fwd_ty, m)
+    assert const_value_refuses_pool(tuple_input, outer_rev, outer_rev_ty, m)
+
+    let one_ty = abi_push_ty(mut m, .Tuple { items: [2u32] })
+    let two_ty = abi_push_ty(mut m, .Tuple { items: [one_ty] })
+    let ok_fwd_ty = abi_push_ty(mut m, .Tuple { items: [2u32, one_ty] })
+    let ok_rev_ty = abi_push_ty(mut m, .Tuple { items: [one_ty, 2u32] })
+    let bad_fwd_ty = abi_push_ty(mut m, .Tuple { items: [2u32, two_ty] })
+    let bad_rev_ty = abi_push_ty(mut m, .Tuple { items: [two_ty, 2u32] })
+    let mem_nodes = tuple_nodes.clone()
+    let inner_ok = baked_buf_push(mut mem_nodes, .Tuple { items: [60u32, 60u32] })
+    let one_ok = baked_buf_push(mut mem_nodes, .Tuple { items: [inner_ok] })
+    let two_ok = baked_buf_push(mut mem_nodes, .Tuple { items: [one_ok] })
+    let ok_fwd = baked_buf_push(mut mem_nodes, .Tuple { items: [inner_ok, one_ok] })
+    let ok_rev = baked_buf_push(mut mem_nodes, .Tuple { items: [one_ok, inner_ok] })
+    let bad_fwd = baked_buf_push(mut mem_nodes, .Tuple { items: [inner_ok, two_ok] })
+    let bad_rev = baked_buf_push(mut mem_nodes, .Tuple { items: [two_ok, inner_ok] })
+    let mem_input = ConstInput { nodes: mem_nodes, refs: list_refs.clone() }
+    // inner_ok has span 61: reused at depth 2 it sits within 63, reused at depth 3 it reaches 64.
+    assert const_value_accepts(mem_input, ok_fwd, ok_fwd_ty, m)
+    assert const_value_accepts(mem_input, ok_rev, ok_rev_ty, m)
+    assert const_value_refuses_pool(mem_input, bad_fwd, bad_fwd_ty, m)
+    assert const_value_refuses_pool(mem_input, bad_rev, bad_rev_ty, m)
+
+    let sm = compiler.empty_module()
+    sm.types = [
+        compiler.BirTypeNode.Struct { def: 0u32 },
+        compiler.BirTypeNode.Buf { elem: 0u32 },
+    ]
+    sm.structs = [compiler.BirStructDef {
+        def: 0u32,
+        fields: [compiler.BirField { name: "xs", ty: 1u32 }],
+        field_ranges: [],
+    }]
+    let snodes: Vec<compiler.BirConstNode> = []
+    snodes.push(compiler.BirConstNode.Array { items: [] })
+    snodes.push(compiler.BirConstNode.Struct { def: 0u32, fields: [compiler.BirConstField { name: "xs", value: 0u32 }] })
+    for k in 1u32..32u32 {
+        let prev = 2u32 * k - 1u32
+        let arr_id = baked_buf_push(mut snodes, .Array { items: [prev] })
+        snodes.push(compiler.BirConstNode.Struct { def: 0u32, fields: [compiler.BirConstField { name: "xs", value: arr_id }] })
+    }
+    let struct_items: Vec<u32> = [2u32 * k + 1u32 for k in 0u32..32u32]
+    assert_const_array_limit(snodes, struct_items, buf_ty, sm)
+
+    let dm = compiler.empty_module()
+    dm.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Buf { elem: 0u32 },
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: 1u32 },
+    ]
+    let dn: Vec<compiler.BirConstNode> = [
+        compiler.BirConstNode.Scalar { scalar: compiler.BirScalar.U8, bits: 7u64 },
+        compiler.BirConstNode.Array { items: [] },
+        compiler.BirConstNode.Array { items: [0u32] },
+    ]
+    let dinp = ConstInput { nodes: dn, refs: [] }
+    assert const_value_at_accepts(dinp, 1u32, 1u32, dm, 63u32)
+    assert !const_value_at_accepts(dinp, 1u32, 1u32, dm, 64u32)
+    assert const_value_at_accepts(dinp, 2u32, 1u32, dm, 62u32)
+    assert !const_value_at_accepts(dinp, 2u32, 1u32, dm, 63u32)
+    assert const_value_at_accepts(dinp, 2u32, 2u32, dm, 63u32)
+    assert !const_value_at_accepts(dinp, 2u32, 2u32, dm, 64u32)
+}

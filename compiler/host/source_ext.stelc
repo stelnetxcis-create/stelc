@@ -1,0 +1,47 @@
+/// Canonical Stelc source-file extensions (`.stelc` and the `U+1F537` alias) and pure,
+/// allocation-free suffix helpers shared across compiler layers.
+namespace stelc.host
+
+/// Primary Stelc source-file extension (6 UTF-8 bytes, including the leading dot).
+pub const STELC_SOURCE_EXT: str = ".stelc"
+
+/// All accepted Stelc source-file extensions, primary first.
+pub const STELC_SOURCE_EXTS: [str; 1] = [STELC_SOURCE_EXT]
+
+priv fn has_non_empty_leaf_stem(raw: [u8], ext_len: u64) -> bool {
+    if raw.len() <= ext_len { return false }
+    let prev = raw[raw.len() - ext_len - 1u64]
+    prev != '/' && prev != '\\'
+}
+
+/// Strips a trailing Stelc source extension (`.stelc` or `.\u{1F537}`) when the leaf filename has
+/// a non-empty stem (rejects bare `.stelc`, `dir/.stelc`, and `\`-separated equivalents).
+pub fn strip_stelc_source_ext(path: str) -> Option<view str> from { path } {
+    for ext in STELC_SOURCE_EXTS {
+        if path.ends_with(ext) && has_non_empty_leaf_stem(path, ext.len()) {
+            return .Some(path[0u64..path.len() - ext.len()])
+        }
+    }
+    .None
+}
+
+/// Whether `path` ends with a Stelc source extension and has a non-empty leaf stem.
+pub fn has_stelc_source_ext(path: str) -> bool {
+    strip_stelc_source_ext(path) is .Some(_)
+}
+
+/// Whether `raw` ends with a Stelc source extension (`.stelc` or `.\u{1F537}`) as a raw byte
+/// suffix, with no stem or separator check. Accepts bare `.stelc`, `dir/.stelc`, POSIX leaf names
+/// like `a\.stelc`, and non-UTF-8 bytes; use [[has_stelc_source_ext]] for cross-platform paths
+/// that require a non-empty leaf stem (treating `/` and `\` as separators).
+pub fn ends_with_stelc_source_ext(raw: [u8]) -> bool {
+    let n = raw.len()
+    for ext in STELC_SOURCE_EXTS {
+        let eb: [u8] = ext
+        let el = eb.len()
+        if n >= el && std.bytes.eq(raw[n - el..n], eb) {
+            return true
+        }
+    }
+    false
+}

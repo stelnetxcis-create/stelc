@@ -1,0 +1,95 @@
+namespace stelc.check;
+
+priv fn cc_env_add(h: stelc.Hash, defs: Map<stelc.Hash, stelc.Def>, mut by_hash: Map<stelc.Hash, u32>, mut env: stelc.Sigs) -> u32 fails { stelc.Rejected, stelc.Unsupported } {
+    if by_hash.lookup(h) is Option.Some(value) { return value }
+    let dep = defs.get(h) ?? fail missing(stelc.Site.Whole, stelc.Construct.Malformed)
+    let sub_slots: Vec<u32> = []
+    let hops: Vec<Option<u32>> = []
+    for sl in dep.slots {
+        let r = cc_env_add(sl.target, defs, mut by_hash, mut env)?
+        sub_slots.push(r)
+        hops.push(Option.Some(r))
+    }
+    let s = sig_of(dep, stelc.Sigs { slot: sub_slots, defs: env.defs.clone(), sigs: env.sigs.clone(), edges: env.edges.clone() })?
+    let row = stelc.Sigs.push_instance(mut env, h, s, hops)
+    by_hash.insert(h, row)
+    row
+}
+
+pub fn cc_env_of(d: stelc.Def, defs: Map<stelc.Hash, stelc.Def>) -> stelc.Sigs fails { stelc.Rejected, stelc.Unsupported } {
+    let env = stelc.Sigs.empty()
+    let by_hash: Map<stelc.Hash, u32> = Map.new<stelc.Hash, u32>()
+    for sl in d.slots { env.slot.push(cc_env_add(sl.target, defs, mut by_hash, mut env)?) }
+    env
+}
+
+pub struct CcWorld { drafts: Vec<stelc.Draft>, hashes: Vec<stelc.Hash>, defs: Map<stelc.Hash, stelc.Def> }
+
+pub fn cc_resolve(src: str) -> CcWorld fails { stelc.Rejected, stelc.Unsupported } {
+    let tree = stelc.parse(src)?
+    let idx: Vec<u32> = []
+    for i in 0..tree.items.len() { idx.push(i.to_u32()) }
+    let rows = stelc.resolve.resolve_items_at(tree, idx, stelc.Names { bindings: Map.new(), by_hash: Map.new(), prelude: stelc.resolve.std_prelude() }, "std/test_probe.stelc")?
+    let drafts: Vec<stelc.Draft> = []
+    let hashes: Vec<stelc.Hash> = []
+    let defs: Map<stelc.Hash, stelc.Def> = Map.new()
+    for i in 0..rows.len() {
+        let h = stelc.resolve.draft_key(stelc.resolve.group_plain_hash(rows[i].draft.def, tree.items[i].span)?, rows[i].draft.open)
+        drafts.push(rows[i].draft.clone())
+        hashes.push(h)
+        defs.insert(h, rows[i].draft.def.clone())
+    }
+    CcWorld { drafts, hashes, defs }
+}
+
+test "const initializer accepts a pure function call and an if over target_linux" {
+    let w = cc_resolve("namespace std.test_probe;\nfn linux() -> bool = @intrinsic(\"target_linux\")\nfn six() -> u64 { 6 }\nconst CALL_A: u64 = six()\nconst IF_FLAG: i32 = if linux() { 2048 } else { 4 }\nconst READS_CALL: u64 = CALL_A\nconst READS_IF: i32 = IF_FLAG\n")?
+    let c_call = check(w.drafts[2], cc_env_of(w.drafts[2].def, w.defs)?)?
+    assert c_call.cfg.blocks.rows.any(|block| block.term is stelc.cfg.Term.Return)
+    let c_if = check(w.drafts[3], cc_env_of(w.drafts[3].def, w.defs)?)?
+    assert c_if.cfg.blocks.rows.any(|block| block.term is stelc.cfg.Term.Return)
+    let r_call = check_const_staged(w.drafts[4], cc_env_of(w.drafts[4].def, w.defs)?)?
+    assert r_call.cfg.blocks.rows.any(|block| block.term is stelc.cfg.Term.Return)
+    let r_if = check_const_staged(w.drafts[5], cc_env_of(w.drafts[5].def, w.defs)?)?
+    assert r_if.cfg.blocks.rows.any(|block| block.term is stelc.cfg.Term.Return)
+}
+
+test "const initializer still refuses propagate, failures, services, and non-deterministic intrinsics" {
+    let w = cc_resolve("namespace std.test_probe;\nstruct Boom {}\nfn fallible() -> u64 fails { Boom } { fail Boom {} }\nfn now_ns() -> u64 = @intrinsic(\"heap_allocs\")\nservice Clock { fn tick() -> u64; }\nfn uses_clock() -> u64 needs { Clock } { Clock.tick() }\nfn id(x: u64) -> u64 { x }\nconst BASE: u64 = 1\nconst CALL_CYCLE: u64 = id(BASE)\nconst BAD_PROP: u64 = fallible()?\nconst BAD_FAIL: u64 = fallible()\nconst BAD_NONDET: u64 = now_ns()\nconst BAD_SVC: u64 = uses_clock()\n")?
+    assert try { check(w.drafts[8], cc_env_of(w.drafts[8].def, w.defs)?)?; false } catch {
+        stelc.Rejected { diags } => diags.len() >= 1 && diags[0].code is stelc.Code.InvalidConstExpression
+        _ => ?
+    }
+    assert try { check(w.drafts[9], cc_env_of(w.drafts[9].def, w.defs)?)?; false } catch {
+        stelc.Rejected { diags } => diags.len() >= 1 && diags[0].code is stelc.Code.UnhandledFailure
+        _ => ?
+    }
+    assert try { check(w.drafts[10], cc_env_of(w.drafts[10].def, w.defs)?)?; false } catch {
+        stelc.Unsupported { feature, .. } => feature is stelc.Feature.ConstCall
+        _ => ?
+    }
+    assert try { check(w.drafts[11], cc_env_of(w.drafts[11].def, w.defs)?)?; false } catch {
+        stelc.Rejected { diags } => diags.len() >= 1 && diags[0].code is stelc.Code.ServiceWiring
+        _ => ?
+    }
+}
+
+test "a mixed-case const receiver takes its value's methods and fields, and owners keep their static calls" {
+    let pt = "namespace t; struct Pt { x: u64, y: u64 } fn Pt.sum(p: Pt) -> u64 { p.x + p.y } const MyPt: Pt = Pt { x: 7u64, y: 8u64 }; "
+    for call in ["MyPt.sum()", "t.MyPt.sum()"] {
+        let c = seal_check_last("${pt}fn f() -> u64 { $call }")?
+        assert c.def.exprs[0] is std.meta.ExprNode.Call { has_member: false, args } && args.len() == 1
+    }
+    let field = seal_check_last("${pt}fn f() -> u64 { MyPt.x }")?
+    assert field.def.exprs[0] is std.meta.ExprNode.Field { field: "x" }
+    for call in ["Shows.shows(x)", "t.Shows.shows(x)"] {
+        let c = seal_check_last("namespace t; trait Shows { fn shows(x: Self) -> u64 } fn f<T: Shows>(x: T) -> u64 { $call }")?
+        assert c.def.exprs[0] is std.meta.ExprNode.Call { has_member: true, member: "shows", args } && args.len() == 1
+    }
+    for call in ["Clock.tick()", "t.Clock.tick()"] {
+        let c = seal_check_last("namespace t; service Clock { fn tick() -> u64; }\nfn f() -> u64 needs { Clock } { $call }")?
+        assert c.def.exprs[0] is std.meta.ExprNode.Call { has_member: true, member: "tick", args } && args.len() == 0
+    }
+    let v = seal_check_last("namespace t; enum Sh { Pt(u64, u64), Nil } fn f() -> Sh { Sh.Pt(1u64, 2u64) }")?
+    assert v.def.exprs[0] is std.meta.ExprNode.Call { has_member: true, member: "Pt", args } && args.len() == 2
+}

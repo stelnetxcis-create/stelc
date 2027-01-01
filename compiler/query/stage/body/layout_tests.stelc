@@ -1,0 +1,123 @@
+/// Allocation and classification regression tests for `compiler/query/stage/body/layout.stelc`.
+namespace stelc.query;
+
+test "body_bounded_nominals screens wide struct and enum rows without cloning SigNode" {
+    let (fence, probe) = spine_probe()
+    let own = stelc_core.DefId { hi: 94, lo: 1 }
+    let wide_s = stelc_core.DefId { hi: 94, lo: 2 }
+    let wide_e = stelc_core.DefId { hi: 94, lo: 3 }
+    let mark = stelc_core.DefId { hi: 94, lo: 4 }
+    let bounded_s = stelc_core.DefId { hi: 94, lo: 5 }
+
+    let own_row = spine_row(as_lineage(own), .Fn {
+        params: [], ret: stelc.Ordinal.of(0), needs: [], fails: []
+        has_requires: false, intrinsic: .None, inline: false, budget: .None, from: []
+    })
+    own_row.sig.types.nodes = [.Unit]
+
+    let fields: Vec<stelc.SigField> = []
+    for i in 0u64..32 {
+        fields.push(stelc.SigField {
+            name: "wide_layout_field_name_exceeding_inline_cap_$i"
+            ty: stelc.Ordinal.of(0), has_default: false, private: false
+        })
+    }
+    let s_row = spine_row(as_lineage(wide_s), .Struct {
+        origin: stelc.NominalOrigin { a: 94, b: 2 }, fields, ownership: .Copy
+    })
+    s_row.sig.types.nodes = [.Bool]
+
+    let variants: Vec<stelc.SigVariant> = []
+    for i in 0u64..16 {
+        variants.push(stelc.SigVariant {
+            name: "WideLayoutVariantNameExceedingInlineCap$i"
+            fields: [stelc.SigField {
+                name: "wide_variant_payload_name_exceeding_inline_$i"
+                ty: stelc.Ordinal.of(0), has_default: false, private: false
+            }]
+        })
+    }
+    let e_row = spine_row(as_lineage(wide_e), .Enum {
+        origin: stelc.NominalOrigin { a: 94, b: 3 }, variants, ownership: .Copy
+    })
+    e_row.sig.types.nodes = [.Bool]
+
+    let mark_row = spine_row(as_lineage(mark), .Trait {
+        origin: stelc.NominalOrigin { a: 94, b: 4 }, ops: []
+    })
+    let b_row = spine_row(as_lineage(bounded_s), .Struct {
+        origin: stelc.NominalOrigin { a: 94, b: 5 }
+        fields: [stelc.SigField {
+            name: "v", ty: stelc.Ordinal.of(0), has_default: false, private: false
+        }]
+        ownership: .Copy
+    })
+    b_row.sig.generics = [stelc.SigGeneric {
+        bounds: [stelc.SigBound { target: stelc.SlotPath { slots: [0u16] }, args: [] }]
+    }]
+    b_row.sig.types.nodes = [.Param(0u32)]
+    b_row.edges = [.Some(as_lineage(mark))]
+
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    spine_publish(mut r, own, own_row)
+    spine_publish(mut r, wide_s, s_row)
+    spine_publish(mut r, wide_e, e_row)
+    spine_publish(mut r, mark, mark_row)
+    spine_publish(mut r, bounded_s, b_row)
+
+    let v = SigsView { dispatch_names: false }
+    let own_ix = SigsView.row(mut v, mut r, own)?
+    SigsView.slots(mut v, mut r, [.Some(wide_s), .Some(wide_e), .Some(bounded_s)])?
+    SigsView.complete(mut v, mut r)?
+    let b_ix = SigsView.row(mut v, mut r, bounded_s)?.to_u64()
+
+    let a0 = std.perf.heap_allocs()
+    let bounded = body_bounded_nominals(mut v, mut r, own_ix)?
+    let allocs = std.perf.heap_allocs() - a0
+
+    assert bounded.len() == v.env.sig_count()
+    for i in 0..bounded.len() {
+        assert bounded[i] == (i == b_ix)
+    }
+    // Only the returned `Vec<bool>` may allocate; cloning `SigNode` allocates per field/variant.
+    if std.perf.steps() == 0u64 { assert allocs <= 1u64 }
+
+    let access: Vec<stelc_core.DefId> = Vec.with_capacity(4)
+    let waiting: Option<stelc_core.ReadFault> = .None
+    let a1 = std.perf.heap_allocs()
+    let rem = body_layouts_begin(mut r, mut v, own_ix, mut access, mut waiting)?
+    let begin_allocs = std.perf.heap_allocs() - a1
+    assert rem is .None && waiting is .None && access == [bounded_s]
+    if std.perf.steps() == 0u64 { assert begin_allocs <= 1u64 }
+}
+
+test "body_impl_self_ev stays linear on shared diamonds and fails closed on skew and cycles" {
+    let sp0 = stelc.SlotPath { slots: [0u16] }
+    let sp1 = stelc.SlotPath { slots: [1u16] }
+    let bare = stelc.Sig { hash: stelc.zero_hash(), generics: [], types: stelc.Types { nodes: [] }, node: .Layer { services: [], self_ty: .None, params: [], needs: [] } }
+    let env = stelc.Sigs { slot: [0u32, 1u32], defs: Vec.filled(2, stelc.zero_hash()), sigs: [bare.clone(), bare], edges: [[], []] }
+    let evs: Vec<stelc.Evidence> = [.Impl { slot: sp0.clone(), args: [], inner: [] }]
+    for k in 1u64..=63u64 {
+        let prev: stelc.EvidenceId = stelc.Ordinal.of(k - 1u64)
+        evs.push(.Impl { slot: sp0.clone(), args: [], inner: [prev, prev] })
+    }
+    let targets: Vec<u64> = []
+    let all = false
+    body_impl_self_ev(evs, env, 1u32, 2u64, stelc.Ordinal.of(30u64), 0u32, .None, mut targets, mut all)
+    assert !all && targets.len() == 0
+    // Skewed revisit: node 63 (height 63) at depth 1 (64 ok), then via 64 at depth 2 (65 > 64).
+    evs.push(.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(63u64)] })
+    evs.push(.Impl { slot: sp0.clone(), args: [], inner: [stelc.Ordinal.of(63u64), stelc.Ordinal.of(64u64)] })
+    body_impl_self_ev(evs, env, 1u32, 2u64, stelc.Ordinal.of(65u64), 0u32, .None, mut targets, mut all)
+    assert all
+    // Self leaf is still reported.
+    evs[0] = .Impl { slot: sp1, args: [], inner: [] }
+    all = false
+    body_impl_self_ev(evs, env, 1u32, 2u64, stelc.Ordinal.of(30u64), 0u32, .None, mut targets, mut all)
+    assert all
+    // Cycle fails closed.
+    let cyc: Vec<stelc.Evidence> = [.Impl { slot: sp0, args: [], inner: [stelc.Ordinal.of(0u64), stelc.Ordinal.of(0u64)] }]
+    all = false
+    body_impl_self_ev(cyc, env, 1u32, 2u64, stelc.Ordinal.of(0u64), 0u32, .None, mut targets, mut all)
+    assert all
+}

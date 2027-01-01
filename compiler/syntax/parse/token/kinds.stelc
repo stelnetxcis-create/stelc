@@ -1,0 +1,131 @@
+namespace stelc;
+
+@derive(Eq, stelc.Tokens, Copy)
+pub enum Keyword {
+    @stelc.Tokens(spell: "_") Wild
+    @stelc.Tokens(spell: "namespace") Namespace
+    @stelc.Tokens(spell: "priv") Priv
+    @stelc.Tokens(spell: "fn") Fn
+    @stelc.Tokens(spell: "struct") Struct
+    @stelc.Tokens(spell: "enum") Enum
+    @stelc.Tokens(spell: "const") Const
+    @stelc.Tokens(spell: "test") Test
+    @stelc.Tokens(spell: "requires") Requires
+    @stelc.Tokens(spell: "ensures") Ensures
+    @stelc.Tokens(spell: "view") View
+    @stelc.Tokens(spell: "mut") Mut
+    @stelc.Tokens(spell: "move") Move
+    @stelc.Tokens(spell: "let") Let
+    @stelc.Tokens(spell: "if") If
+    @stelc.Tokens(spell: "else") Else
+    @stelc.Tokens(spell: "match") Match
+    @stelc.Tokens(spell: "loop") Loop
+    @stelc.Tokens(spell: "for") For
+    @stelc.Tokens(spell: "recur") Recur
+    @stelc.Tokens(spell: "continue") Continue
+    @stelc.Tokens(spell: "while") While
+    @stelc.Tokens(spell: "return") Return
+    @stelc.Tokens(spell: "break") Break
+    @stelc.Tokens(spell: "region") Region
+    @stelc.Tokens(spell: "self") SelfValue
+    @stelc.Tokens(spell: "Self") SelfType
+    @stelc.Tokens(spell: "true") True
+    @stelc.Tokens(spell: "false") False
+}
+
+@derive(Eq, stelc.Tokens, Copy)
+pub enum ExprHead {
+    @stelc.Tokens(spell: "assert") Assert
+    @stelc.Tokens(spell: "fail") Fail
+    @stelc.Tokens(spell: "try") Try
+    @stelc.Tokens(spell: "provide") Provide
+    @stelc.Tokens(spell: "scope") Scope
+    @stelc.Tokens(spell: "fork") Fork
+    @stelc.Tokens(spell: "all") All
+    @stelc.Tokens(spell: "race") Race
+    @stelc.Tokens(spell: "quote") Quote
+    @stelc.Tokens(spell: "race_ok") RaceOk
+    @stelc.Tokens(spell: "with_timeout") WithTimeout
+}
+
+@derive(Eq, stelc.Tokens, Copy)
+pub enum TypeHead {
+    /// `dyn Shape`: a trait object. A type head only in type position, so an identifier or
+    /// field named `dyn` keeps working. Resolve refuses it until trait objects have a runtime;
+    /// the legacy `any Shape` spelling is gone, so `any` is an ordinary word everywhere.
+    @stelc.Tokens(spell: "dyn") Dyn
+    @stelc.Tokens(spell: "buf") Buf
+    @stelc.Tokens(spell: "simd") Simd
+    @stelc.Tokens(spell: "String") String
+    @stelc.Tokens(spell: "Substring") Substring
+}
+
+@derive(Eq, stelc.Tokens, Copy)
+pub enum ContextWord {
+    @stelc.Tokens(spell: "is") Is
+    @stelc.Tokens(spell: "as") As
+    @stelc.Tokens(spell: "in") In
+    @stelc.Tokens(spell: "where") Where
+    @stelc.Tokens(spell: "from") From
+    @stelc.Tokens(spell: "needs") Needs
+    @stelc.Tokens(spell: "fails") Fails
+    @stelc.Tokens(spell: "catch") Catch
+    @stelc.Tokens(spell: "extern") Extern
+    @stelc.Tokens(spell: "service") Service
+    @stelc.Tokens(spell: "layer") Layer
+    @stelc.Tokens(spell: "bundle") Bundle
+    @stelc.Tokens(spell: "default") Default
+    @stelc.Tokens(spell: "trait") Trait
+    @stelc.Tokens(spell: "impl") Impl
+    @stelc.Tokens(spell: "type") Type
+    @stelc.Tokens(spell: "linear") Linear
+    @stelc.Tokens(spell: "defer") Defer
+    @stelc.Tokens(spell: "copy") Copy
+    @stelc.Tokens(spell: "errdefer") Errdefer
+    @stelc.Tokens(spell: "shareable") Shareable
+    @stelc.Tokens(spell: "pub") Pub
+    @stelc.Tokens(spell: "prop") Prop
+}
+
+@derive(Eq, stelc.Tokens, Copy)
+pub enum Punct {
+    @stelc.Tokens(spell: "@") At
+    @stelc.Tokens(spell: "$$") Dollar
+    @stelc.Tokens(spell: "?") Question
+    @stelc.Tokens(spell: "(") LParen
+    @stelc.Tokens(spell: ")") RParen
+    @stelc.Tokens(spell: "{") LBrace
+    @stelc.Tokens(spell: "}") RBrace
+    @stelc.Tokens(spell: "[") LBracket
+    @stelc.Tokens(spell: "]") RBracket
+    @stelc.Tokens(spell: ",") Comma
+    @stelc.Tokens(spell: ";") Semi
+    @stelc.Tokens(spell: ":") Colon
+    @stelc.Tokens(spell: ".") Dot
+    @stelc.Tokens(spell: "=") Assign
+    @stelc.Tokens(spell: "<") Lt
+    @stelc.Tokens(spell: ">") Gt
+    @stelc.Tokens(spell: "+") Plus
+    @stelc.Tokens(spell: "-") Minus
+    @stelc.Tokens(spell: "*") Star
+    @stelc.Tokens(spell: "/") Slash
+    @stelc.Tokens(spell: "%") Percent
+    @stelc.Tokens(spell: "&") Amp
+    @stelc.Tokens(spell: "|") Pipe
+    @stelc.Tokens(spell: "^") Caret
+    @stelc.Tokens(spell: "!") Bang
+    @stelc.Tokens(spell: "~") Tilde
+    @stelc.Tokens(spell: "..") Range
+    @stelc.Tokens(spell: "...") Ellipsis
+    @stelc.Tokens(spell: "->") Arrow
+    @stelc.Tokens(spell: "=>") FatArrow
+    @stelc.Tokens(spell: "==") Eq
+    @stelc.Tokens(spell: "!=") Ne
+    @stelc.Tokens(spell: "<=") Le
+    @stelc.Tokens(spell: ">=") Ge
+    @stelc.Tokens(spell: "<<") Shl
+    @stelc.Tokens(spell: ">>") Shr
+    @stelc.Tokens(spell: "&&") And
+    @stelc.Tokens(spell: "||") Or
+    @stelc.Tokens(spell: "??") Coalesce
+}

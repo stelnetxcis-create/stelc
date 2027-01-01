@@ -1,0 +1,1407 @@
+#!/bin/sh
+# tools/build-linux-compiler-release.sh — build, package and gate a Linux Stelc compiler
+# release archive (linux-x86_64 or cross-compiled linux-arm64) from this checkout.
+#
+#   tools/build-linux-compiler-release.sh [--target linux-x86_64|linux-arm64] <seed-stelc-bin> <almalinux8-sysroot> <out-dir>
+#
+# Runs on a Linux x86_64 host that can execute the pinned seed (or host-built) compiler. The new compiler is
+# linked against <almalinux8-sysroot> through a generated STELC_CC wrapper plus
+# tools/linux-glibc228-compat.c (--wrap for the glibc 2.29+ addchdir_np spawn action so static
+# musl keeps calling it directly, dlsym(RTLD_DEFAULT) on a newer runtime and ENOSYS on 2.28,
+# -ldl -lpthread; getdents64 uses syscall in std and addclosefrom_np uses dlsym in dev/worker),
+# so its ELF requires no GLIBC symbol version newer than 2.27. Steps:
+#   - validate the AlmaLinux 8 glibc 2.28 sysroot and probe the wrapper's link path;
+#   - stage the compiler bootstrap closure via tools/stage-bootstrap-ws.sh
+#     (tools/bootstrap-members.txt) and build stelc.drive.main directly with the seed in Release (no --dev):
+#     LLVM -O3, x86-64-v3 (linux-x86_64) or generic (linux-arm64), no DT_RELR, STELC_OBJ_CACHE=0, STELC_JOBS (2), plus optional ThinLTO (and PGO on linux-x86_64);
+#   - build the sealed std-store with the new compiler (stelc build --std-store);
+#   - build Release bdev.main (stelc-dev) with the new compiler in a minimal workspace and separate
+#     store using the same AlmaLinux 8 sysroot wrapper, and strip it;
+#   - package the flat layout stelc + stelc-dev + std-store/ (0755 dirs, 0444/0555 files) + share/ (0755 dirs, 0644 files) +
+#     LICENSE + README.md + THIRD-PARTY-NOTICES.md + UNICODE-LICENSE.txt into stelc-<version>-<target>.tar.gz (sorted members, 0/0 owners,
+#     pax timestamps, gzip -n);
+#   - gate the archive with stelc-dev release-check --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
+#     source for the numeric GLIBC ceiling, DT_RELR/GLIBC_ABI_DT_RELR rejection and fail-closed
+#     dynamic-ELF version checks on both stelc and stelc-dev;
+#   - write SHA256SUMS.txt and smoke-run the extracted stelc and stelc-dev.
+#
+# Environment:
+#   STELC_CLANG        clang to use (default: clang); needs ld.bfd for native non-LTO (or ld.lld for ThinLTO or linux-arm64 cross builds).
+#   STELC_RELEASE_LTO  'off' (default) or 'thin' (links via ld.lld; emits x86-64-v3 note on native linux-x86_64 only).
+#   STELC_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check/show/map/lint/emit-ir/test/lsp, rebuild;
+#                      needs llvm-profdata and clang's libclang_rt.profile runtime; unsupported on linux-arm64 cross builds).
+#   STELC_RELEASE_PROFDATA  optional pre-recorded merged .profdata file to reuse when STELC_RELEASE_PGO=1,
+#                      skipping instrumented training.
+#   STELC_RELEASE_PROFDATA_OUT  optional output path where the merged .profdata is copied before cleanup
+#                      when STELC_RELEASE_PGO=1.
+#   STELC_JOBS         compiler jobs for builds, std-store and stelc-dev (default: 2; keeps peak RAM under ~8 GiB),
+#                      and post-check PGO training schedule (1..3: serial; 4+: 2-lane parallel, adding one temporary
+#                      copy of the training store and overlapping emit-ir with the remaining steps; ~7 GiB measured,
+#                      up to ~11 GiB if both lane peaks coincide). Caller STELC_THREADS is unset for builds and set
+#                      to STELC_PGO_TRAIN_JOBS during training.
+#   STELC_PGO_TRAIN_JOBS  per-process STELC_JOBS and STELC_THREADS cap during PGO training
+#                      (1..4096; default: min(STELC_JOBS, 2)). Decoupled from STELC_JOBS so raising
+#                      build parallelism does not amplify shared LLVM profile-counter contention while
+#                      still exercising multi-threaded paths (2 lanes x 2 threads = 4 at STELC_JOBS>=4).
+#   STELC_KEEP_WORK    1 keeps the work directory and prints its path.
+#   STELC_PREV_SIGS_DIR  previous API signature directory passed to stage-compiler-share.sh as --prev-dir.
+#   STELC_REQUIRE_UPGRADE  '0' (default) or '1'; passes --require-upgrade to stage-compiler-share.sh.
+#   STELC_META_OUT     directory for UPGRADE.md, api-diff.txt and api-sigs.tar.gz (optional; omitted when empty).
+#   STELC_AARCH64_RUN_SYSROOT  aarch64 glibc 2.29+ sysroot for qemu-aarch64 during linux-arm64
+#                      std-store sealing (default: /usr/aarch64-linux-gnu from libc6-arm64-cross;
+#                      needs addchdir_np for llvm-ar cwd and must not shadow host /bin/sh or clang).
+#   STELC_HOST_STELC   optional same-version host x86_64 stelc binary used to cross-compile
+#                      stelc-dev natively for linux-arm64 instead of running under qemu-aarch64.
+#   STELC_HOST_BDEV    optional host x86_64 stelc-dev binary passed to stage-compiler-share.sh
+#                      for linux-arm64 instead of running the aarch64 stelc-dev under qemu-aarch64.
+#   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
+#                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
+#
+# Zero Python. POSIX sh.
+set -eu
+LC_ALL=C
+TZ=UTC
+export LC_ALL TZ
+umask 022
+
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+work=
+keep=${STELC_KEEP_WORK:-0}
+die() {
+    printf 'build-linux-compiler-release: %s\n' "$*" >&2
+    keep=1
+    exit 2
+}
+
+phase() {
+    printf '  [%s] %-10s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2"
+}
+
+pgo_ir_pid=
+pgo_ir_start=
+pgo_fg_pid=
+pgo_fg_start=
+pgo_ir_t0=0
+pgo_fg_t0=0
+pgo_pending_sig=
+
+# Read state, ppid and start token for <pid> (builtin-only on Linux /proc;
+# fails closed when /proc/self exists and /proc/<pid>/stat cannot be read).
+pgo_read_proc() { # <pid> -> pgo_ps_state, pgo_ps_ppid, pgo_ps_start
+    pgo_ps_state=; pgo_ps_ppid=; pgo_ps_start=
+    if [ -d /proc/self ]; then
+        [ -r "/proc/$1/stat" ] || return 1
+        { IFS= read -r _pr_line < "/proc/$1/stat"; } 2>/dev/null || return 1
+        case $_pr_line in *') '*) ;; *) return 1 ;; esac
+        _pr_rest=${_pr_line##*) }
+        case $_pr_rest in *[!A-Za-z0-9\ -]*) return 1 ;; esac
+        # shellcheck disable=SC2086
+        set -- $_pr_rest
+        [ $# -ge 20 ] || return 1
+        pgo_ps_state=$1; pgo_ps_ppid=$2
+        shift 19; pgo_ps_start=$1
+        return 0
+    fi
+    # Non-/proc fallback (e.g. macOS running stage-compiler-share-test.sh).
+    _pr_line=$(ps -o state=,ppid= -p "$1" 2>/dev/null) || return 1
+    case $_pr_line in *[*?\[]*) return 1 ;; esac
+    # shellcheck disable=SC2086
+    set -- $_pr_line
+    [ $# -ge 2 ] || return 1
+    pgo_ps_state=$1; pgo_ps_ppid=$2; pgo_ps_start=0
+}
+
+# 0: live direct child of $$ matching launch start; 2: our zombie/dead child
+# (reapable, do not signal); 1: missing, already reaped, or reused PID.
+pgo_child_state() { # <pid> <start>
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    pgo_read_proc "$1" || return 1
+    [ "$pgo_ps_ppid" = "$$" ] && [ "$pgo_ps_start" = "$2" ] || return 1
+    case $pgo_ps_state in
+        Z* | X* | x* | '') return 2 ;;
+    esac
+    return 0
+}
+
+# Terminate and reap active PGO training children still owned by this shell,
+# verifying ownership before the initial TERM and every retry/KILL (retrying
+# TERM in case the first landed between fork and exec, escalating after ~2s)
+# and retiring exited or stale slots from the kill set.
+stop_pgo_bg() {
+    _kp_live=
+    _kp_wait=
+    for _kp_pair in "${pgo_fg_pid:+$pgo_fg_pid:$pgo_fg_start}" "${pgo_ir_pid:+$pgo_ir_pid:$pgo_ir_start}"; do
+        [ -n "$_kp_pair" ] || continue
+        _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+        _krc=0; pgo_child_state "$_kp" "$_ks" || _krc=$?
+        if [ "$_krc" -eq 0 ]; then
+            kill -TERM "$_kp" 2>/dev/null || :
+            _kp_live="$_kp_live $_kp_pair"
+            _kp_wait="$_kp_wait $_kp"
+        elif [ "$_krc" -eq 2 ]; then
+            _kp_wait="$_kp_wait $_kp"
+        fi
+    done
+    pgo_fg_pid=; pgo_fg_start=; pgo_ir_pid=; pgo_ir_start=
+    _kp_i=0
+    while [ -n "$_kp_live" ] && [ "$_kp_i" -lt 40 ]; do
+        _kp_next=
+        for _kp_pair in $_kp_live; do
+            _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+            if pgo_child_state "$_kp" "$_ks"; then
+                if [ "$_kp_i" -eq 1 ] || [ "$_kp_i" -eq 4 ]; then
+                    kill -TERM "$_kp" 2>/dev/null || :
+                fi
+                _kp_next="$_kp_next $_kp_pair"
+            fi
+        done
+        _kp_live=$_kp_next
+        [ -n "$_kp_live" ] || break
+        sleep 0.05 2>/dev/null || sleep 1
+        _kp_i=$((_kp_i + 1))
+    done
+    for _kp_pair in $_kp_live; do
+        _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+        if pgo_child_state "$_kp" "$_ks"; then
+            kill -KILL "$_kp" 2>/dev/null || :
+        fi
+    done
+    for _kp in $_kp_wait; do wait "$_kp" 2>/dev/null || :; done
+}
+
+cleanup() {
+    status=$?
+    trap '' HUP INT TERM
+    stop_pgo_bg
+    if [ -n "$work" ] && [ -d "$work" ]; then
+        chmod -R u+rwX "$work" 2>/dev/null || :
+        if [ "$keep" = 1 ]; then
+            printf 'build-linux-compiler-release: work directory kept at %s\n' "$work" >&2
+        else
+            rm -rf "$work"
+        fi
+    fi
+    exit "$status"
+}
+install_signal_traps() {
+    trap 'trap "" HUP INT TERM; exit 129' HUP
+    trap 'trap "" HUP INT TERM; exit 130' INT
+    trap 'trap "" HUP INT TERM; exit 143' TERM
+}
+trap cleanup EXIT
+install_signal_traps
+
+target=linux-x86_64
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --target)
+            [ $# -ge 2 ] || die "--target requires a value (linux-x86_64 or linux-arm64)"
+            target=$2
+            shift 2
+            ;;
+        --target=*)
+            target=${1#--target=}
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+[ $# -eq 3 ] || {
+    usage >&2
+    exit 2
+}
+case $target in
+    linux-x86_64)
+        cross=0
+        target_triple=x86_64-unknown-linux-gnu
+        gcc_triple=x86_64-redhat-linux
+        stelc_cpu=x86-64-v3
+        ;;
+    linux-arm64)
+        cross=1
+        target_triple=aarch64-unknown-linux-gnu
+        gcc_triple=aarch64-redhat-linux
+        stelc_cpu=generic
+        ;;
+    *)
+        die "unsupported --target '$target' (expected linux-x86_64 or linux-arm64)"
+        ;;
+esac
+
+seed=$1
+sysroot=$2
+out=$3
+max_glibc=2.27
+
+release_lto=${STELC_RELEASE_LTO:-off}
+case $release_lto in
+    off | thin) ;;
+    *) die "STELC_RELEASE_LTO must be 'off' or 'thin': '$release_lto'" ;;
+esac
+release_pgo=${STELC_RELEASE_PGO:-0}
+case $release_pgo in
+    0 | 1) ;;
+    *) die "STELC_RELEASE_PGO must be '0' or '1': '$release_pgo'" ;;
+esac
+if [ "$cross" = 1 ] && [ "$release_pgo" = 1 ]; then
+    die "STELC_RELEASE_PGO=1 is not supported when cross-compiling $target"
+fi
+require_upgrade=${STELC_REQUIRE_UPGRADE:-0}
+case $require_upgrade in
+    0 | 1) ;;
+    *) die "STELC_REQUIRE_UPGRADE must be '0' or '1': '$require_upgrade'" ;;
+esac
+epoch=${SOURCE_DATE_EPOCH:-0}
+case $epoch in
+    0) ;;
+    '' | 0* | *[!0-9]*) die "SOURCE_DATE_EPOCH must be a canonical non-negative integer (no leading zeros): '$epoch'" ;;
+esac
+# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching stage-compiler-share.sh.
+if [ "${#epoch}" -gt 10 ] || ! awk -v e="$epoch" 'BEGIN { exit (e + 0 <= 8589934591) ? 0 : 1 }'; then
+    die "SOURCE_DATE_EPOCH must be at most 8589934591 (ustar mtime limit): '$epoch'"
+fi
+nl='
+'
+cr=$(printf '\r')
+
+strip_trailing_slash() {
+    _sts=$1
+    case $_sts in
+        *"$nl"* | *"$cr"*) die "path contains a newline or carriage return" ;;
+    esac
+    while :; do
+        case $_sts in
+            /) break ;;
+            */) _sts=${_sts%/} ;;
+            *) break ;;
+        esac
+    done
+    printf '%s\n' "$_sts"
+}
+
+assert_no_symlink_components() {
+    _ansc=$1
+    _ansc_abs=0
+    case $_ansc in
+        /*) _ansc_abs=1; _ansc_rest=${_ansc#/} ;;
+        *) _ansc_rest=$_ansc ;;
+    esac
+    _ansc_prefix=
+    while :; do
+        case $_ansc_rest in
+            */*) ;;
+            *) break ;;
+        esac
+        _ansc_comp=${_ansc_rest%%/*}
+        _ansc_rest=${_ansc_rest#*/}
+        [ -n "$_ansc_comp" ] || continue
+        if [ "$_ansc_abs" = 1 ]; then
+            _ansc_prefix="$_ansc_prefix/$_ansc_comp"
+        elif [ -z "$_ansc_prefix" ]; then
+            _ansc_prefix=$_ansc_comp
+        else
+            _ansc_prefix="$_ansc_prefix/$_ansc_comp"
+        fi
+        if [ -L "$_ansc_prefix" ]; then
+            die "refusing symlinked path component: $_ansc_prefix (for $_ansc)"
+        fi
+    done
+}
+
+prev_sigs_dir=${STELC_PREV_SIGS_DIR:-}
+if [ -n "$prev_sigs_dir" ]; then
+    prev_sigs_dir=$(strip_trailing_slash "$prev_sigs_dir")
+    assert_no_symlink_components "$prev_sigs_dir"
+    if [ -L "$prev_sigs_dir" ]; then
+        die "STELC_PREV_SIGS_DIR must not be a symlink: '$prev_sigs_dir'"
+    fi
+    if [ ! -d "$prev_sigs_dir" ]; then
+        die "STELC_PREV_SIGS_DIR must be an existing directory: '$prev_sigs_dir'"
+    fi
+    case $prev_sigs_dir in
+        /*) prev_sigs_dir=$(CDPATH='' cd -P -- "$prev_sigs_dir" && pwd -P) ;;
+        *) prev_sigs_dir=$(CDPATH='' cd -P -- "./$prev_sigs_dir" && pwd -P) ;;
+    esac || die "cannot resolve STELC_PREV_SIGS_DIR: '$STELC_PREV_SIGS_DIR'"
+fi
+meta_out=${STELC_META_OUT:-}
+if [ -n "$meta_out" ]; then
+    meta_out=$(strip_trailing_slash "$meta_out")
+    assert_no_symlink_components "$meta_out"
+    if [ -L "$meta_out" ]; then
+        die "STELC_META_OUT must not be a symlink: '$meta_out'"
+    fi
+    mkdir -p -- "$meta_out" || die "cannot create $meta_out"
+    case $meta_out in
+        /*) meta_out=$(CDPATH='' cd -P -- "$meta_out" && pwd -P) ;;
+        *) meta_out=$(CDPATH='' cd -P -- "./$meta_out" && pwd -P) ;;
+    esac || die "cannot resolve STELC_META_OUT: '$STELC_META_OUT'"
+fi
+profdata_in=${STELC_RELEASE_PROFDATA:-}
+if [ -n "$profdata_in" ]; then
+    [ "$release_pgo" = 1 ] || die "STELC_RELEASE_PROFDATA requires STELC_RELEASE_PGO=1"
+    case $profdata_in in
+        */) die "STELC_RELEASE_PROFDATA must be a file path, not a directory: '$profdata_in'" ;;
+    esac
+    profdata_in=$(strip_trailing_slash "$profdata_in")
+    assert_no_symlink_components "$profdata_in"
+    [ ! -L "$profdata_in" ] || die "STELC_RELEASE_PROFDATA must not be a symlink: '$profdata_in'"
+    [ -f "$profdata_in" ] && [ -s "$profdata_in" ] || die "STELC_RELEASE_PROFDATA must be a non-empty regular file: '$profdata_in'"
+    _pdir=$(dirname -- "$profdata_in")
+    _pbase=$(basename -- "$profdata_in")
+    case $_pdir in
+        /*) _pdir=$(CDPATH='' cd -P -- "$_pdir" && pwd -P) ;;
+        *) _pdir=$(CDPATH='' cd -P -- "./$_pdir" && pwd -P) ;;
+    esac || die "cannot resolve STELC_RELEASE_PROFDATA: '$STELC_RELEASE_PROFDATA'"
+    if [ "$_pdir" = / ]; then profdata_in=/$_pbase; else profdata_in=$_pdir/$_pbase; fi
+fi
+profdata_out=${STELC_RELEASE_PROFDATA_OUT:-}
+if [ -n "$profdata_out" ]; then
+    [ "$release_pgo" = 1 ] || die "STELC_RELEASE_PROFDATA_OUT requires STELC_RELEASE_PGO=1"
+    case $profdata_out in
+        */) die "STELC_RELEASE_PROFDATA_OUT must be a file path, not a directory: '$profdata_out'" ;;
+    esac
+    case "/$profdata_out/" in
+        */../*) die "STELC_RELEASE_PROFDATA_OUT must not contain '..': '$STELC_RELEASE_PROFDATA_OUT'" ;;
+    esac
+    profdata_out=$(strip_trailing_slash "$profdata_out")
+    assert_no_symlink_components "$profdata_out"
+    _odir=$(dirname -- "$profdata_out")
+    _obase=$(basename -- "$profdata_out")
+    case $_obase in
+        . | ..) die "STELC_RELEASE_PROFDATA_OUT must be a file path, not a directory: '$STELC_RELEASE_PROFDATA_OUT'" ;;
+    esac
+    mkdir -p -- "$_odir" || die "cannot create output directory for STELC_RELEASE_PROFDATA_OUT: '$_odir'"
+    case $_odir in
+        /*) _odir=$(CDPATH='' cd -P -- "$_odir" && pwd -P) ;;
+        *) _odir=$(CDPATH='' cd -P -- "./$_odir" && pwd -P) ;;
+    esac || die "cannot resolve STELC_RELEASE_PROFDATA_OUT: '$STELC_RELEASE_PROFDATA_OUT'"
+    if [ "$_odir" = / ]; then profdata_out=/$_obase; else profdata_out=$_odir/$_obase; fi
+    [ ! -L "$profdata_out" ] || die "STELC_RELEASE_PROFDATA_OUT must not be a symlink: '$profdata_out'"
+    [ ! -e "$profdata_out" ] || [ -f "$profdata_out" ] || die "STELC_RELEASE_PROFDATA_OUT must be a regular file path: '$profdata_out'"
+fi
+
+root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd) || die "cannot locate the repository root"
+version_file=$root/compiler/ir/version.stelc
+for f in compiler/ir/version.stelc apps/bdev/package.stelc pkg/binfmt/package.stelc pkg/tar/package.stelc tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
+    [ -f "$root/$f" ] || die "missing $f"
+done
+for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh tools/release-tarball-lib.sh; do
+    [ -f "$root/$f" ] || die "missing $f"
+done
+rt_prog=build-linux-compiler-release
+. "$root/tools/release-tarball-lib.sh"
+
+version_part() { # MAJOR|MINOR|PATCH
+    awk -v part="$1" '
+        $1 == "pub" && $2 == "const" && $3 == "STELC_VERSION_" part ":" {
+            v = $6
+            sub(/u16$/, "", v)
+            print v
+            found++
+        }
+        END { exit found == 1 ? 0 : 1 }
+    ' "$version_file"
+}
+major=$(version_part MAJOR) || die "compiler/ir/version.stelc must declare one STELC_VERSION_MAJOR"
+minor=$(version_part MINOR) || die "compiler/ir/version.stelc must declare one STELC_VERSION_MINOR"
+patch=$(version_part PATCH) || die "compiler/ir/version.stelc must declare one STELC_VERSION_PATCH"
+for part in "$major" "$minor" "$patch"; do
+    case $part in
+        '' | *[!0-9]*) die "compiler version part is not decimal digits: '$part'" ;;
+    esac
+done
+version="$major.$minor.$patch"
+
+case $seed in
+    */*) ;;
+    *) seed=$(command -v "$seed" 2>/dev/null) || die "no stelc seed compiler named '$seed' on PATH" ;;
+esac
+[ -x "$seed" ] || die "the seed compiler is not executable: $seed"
+case $seed in
+    /*) ;;
+    *) seed=$(CDPATH='' cd "$(dirname "$seed")" && pwd)/$(basename "$seed") || die "cannot resolve seed path" ;;
+esac
+seed_version=$("$seed" --version 2>&1 | head -n 1) ||
+    die "the seed compiler cannot run on this host"
+case $seed_version in
+    'stelc '*) ;;
+    *) die "the seed compiler --version did not start with 'stelc ': $seed_version" ;;
+esac
+
+[ -d "$sysroot" ] || die "no such AlmaLinux 8 sysroot directory: $sysroot"
+sysroot=$(CDPATH='' cd "$sysroot" && pwd) || die "cannot enter sysroot: $sysroot"
+[ -f "$sysroot/usr/lib64/libc.so" ] || die "sysroot is missing usr/lib64/libc.so linker script"
+[ -f "$sysroot/usr/lib64/libc.so.6" ] || die "sysroot is missing usr/lib64/libc.so.6"
+libc_target=$(readlink "$sysroot/usr/lib64/libc.so.6" 2>/dev/null || true)
+case $libc_target in
+    libc-2.28.so) ;;
+    *) die "sysroot libc.so.6 points at '${libc_target:-a regular file}', not libc-2.28.so" ;;
+esac
+[ -f "$sysroot/usr/lib64/crt1.o" ] || die "sysroot is missing usr/lib64/crt1.o"
+gcc_dir=
+for d in "$sysroot"/usr/lib/gcc/"$gcc_triple"/*; do
+    if [ -d "$d" ] && [ -f "$d/crtbegin.o" ]; then gcc_dir=$d; fi
+done
+[ -n "$gcc_dir" ] || die "sysroot has no GCC toolchain directory with crtbegin.o (expected usr/lib/gcc/$gcc_triple/8)"
+
+clang_cmd=${STELC_CLANG:-clang}
+clang=$(command -v "$clang_cmd" 2>/dev/null) || die "clang not found: $clang_cmd (set STELC_CLANG)"
+case $clang in
+    /*) ;;
+    *) clang=$(CDPATH='' cd "$(dirname "$clang")" && pwd)/$(basename "$clang") ;;
+esac
+[ -x "$clang" ] || die "clang is not executable: $clang"
+clang_version=$("$clang" --version 2>/dev/null | head -n 1) || die "cannot run $clang --version"
+clang_major=$(printf '%s\n' "$clang_version" | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
+[ -n "$clang_major" ] || die "cannot read the clang major version from: $clang_version"
+[ "$clang_major" -ge 16 ] || die "Stelc needs Clang 16+, found: $clang_version"
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "missing $1; $2"
+}
+need tar "install tar"
+need gzip "install gzip"
+need readelf "install binutils"
+need objdump "install binutils"
+if [ "$cross" = 1 ]; then
+    strip_cmd=
+    for c in "llvm-strip-$clang_major" llvm-strip aarch64-linux-gnu-strip; do
+        if command -v "$c" >/dev/null 2>&1; then
+            strip_cmd=$(command -v "$c")
+            break
+        fi
+    done
+    [ -n "$strip_cmd" ] || die "missing llvm-strip or aarch64-linux-gnu-strip; install llvm or binutils-aarch64-linux-gnu"
+    qemu_arm=
+    for c in qemu-aarch64 qemu-aarch64-static; do
+        if command -v "$c" >/dev/null 2>&1; then
+            qemu_arm=$(command -v "$c")
+            break
+        fi
+    done
+    [ -n "$qemu_arm" ] || die "missing qemu-aarch64; install qemu-user"
+    run_sysroot=${STELC_AARCH64_RUN_SYSROOT:-/usr/aarch64-linux-gnu}
+    [ -e "$run_sysroot/lib/ld-linux-aarch64.so.1" ] && [ -e "$run_sysroot/lib/libc.so.6" ] ||
+        die "missing aarch64 runtime sysroot at $run_sysroot; install libc6-arm64-cross or set STELC_AARCH64_RUN_SYSROOT"
+    run_sysroot=$(CDPATH='' cd "$run_sysroot" && pwd) || die "cannot enter STELC_AARCH64_RUN_SYSROOT: $run_sysroot"
+    host_stelc=${STELC_HOST_STELC:-}
+    if [ -n "$host_stelc" ]; then
+        [ -f "$host_stelc" ] && [ ! -L "$host_stelc" ] && [ -x "$host_stelc" ] || die "STELC_HOST_STELC is not an executable regular file: $host_stelc"
+        case $host_stelc in
+            /*) ;;
+            *) host_stelc=$(CDPATH='' cd "$(dirname "$host_stelc")" && pwd)/$(basename "$host_stelc") || die "cannot resolve STELC_HOST_STELC" ;;
+        esac
+        hb_raw=$("$host_stelc" --version 2>&1) || die "STELC_HOST_STELC --version failed"
+        hb_ver=$(printf '%s\n' "$hb_raw" | head -n 1)
+        case $hb_ver in
+            "stelc $version "* | "stelc $version") ;;
+            *) die "STELC_HOST_STELC printed '$hb_ver', expected stelc $version ..." ;;
+        esac
+    fi
+    host_bdev=${STELC_HOST_BDEV:-}
+    if [ -n "$host_bdev" ]; then
+        [ -f "$host_bdev" ] && [ ! -L "$host_bdev" ] && [ -x "$host_bdev" ] || die "STELC_HOST_BDEV is not an executable regular file: $host_bdev"
+        case $host_bdev in
+            /*) ;;
+            *) host_bdev=$(CDPATH='' cd "$(dirname "$host_bdev")" && pwd)/$(basename "$host_bdev") || die "cannot resolve STELC_HOST_BDEV" ;;
+        esac
+        hd_raw=$("$host_bdev" --version 2>&1) || die "STELC_HOST_BDEV --version failed"
+        hd_ver=$(printf '%s\n' "$hd_raw" | head -n 1)
+        case $hd_ver in
+            'stelc-dev '* | 'stelc-dev '*) ;;
+            *) die "STELC_HOST_BDEV printed '$hd_ver', expected bdev ... or stelc-dev ..." ;;
+        esac
+    fi
+else
+    need strip "install binutils"
+    strip_cmd=strip
+    qemu_arm=
+    run_sysroot=
+    host_stelc=
+    host_bdev=
+fi
+need strings "install binutils"
+need file "install file"
+use_lld=0
+lld=
+if [ "$release_lto" = thin ] || [ "$cross" = 1 ]; then
+    use_lld=1
+    rt_resolve_lld "$clang" "$clang_major"
+else
+    need ld.bfd "install GNU binutils"
+fi
+llvm_profdata=
+if [ "$release_pgo" = 1 ]; then
+    if command -v "llvm-profdata-$clang_major" >/dev/null 2>&1; then
+        llvm_profdata=$(command -v "llvm-profdata-$clang_major")
+    elif command -v llvm-profdata >/dev/null 2>&1; then
+        llvm_profdata=$(command -v llvm-profdata)
+    else
+        need llvm-profdata "install llvm"
+    fi
+    case $llvm_profdata in
+        /*) ;;
+        *) llvm_profdata=$(CDPATH='' cd "$(dirname "$llvm_profdata")" && pwd)/$(basename "$llvm_profdata") ;;
+    esac
+    [ -x "$llvm_profdata" ] || die "llvm-profdata is not executable: $llvm_profdata"
+    profdata_version=$("$llvm_profdata" --version 2>/dev/null | head -n 1 || true)
+fi
+need readlink "install coreutils"
+need mktemp "install coreutils"
+if [ "$release_pgo" = 1 ] && [ -z "$profdata_in" ]; then
+    need timeout "install coreutils"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256=sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+    sha256='shasum -a 256'
+else
+    die "missing sha256sum or shasum; install coreutils"
+fi
+sha256_file() {
+    # shellcheck disable=SC2086
+    $sha256 "$1" | awk '{ print $1 }'
+}
+
+resolve_pgo_train_jobs() {
+    _rtj_build=$1
+    _rtj_raw=$2
+    if [ -n "$_rtj_raw" ]; then
+        case $_rtj_raw in
+            *[!0-9]*) die "STELC_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'" ;;
+        esac
+        _rtj_val=${_rtj_raw#"${_rtj_raw%%[!0]*}"}
+        [ -n "$_rtj_val" ] || die "STELC_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'"
+        # PoolTasks ignores STELC_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
+        if [ "${#_rtj_val}" -gt 4 ] || [ "$_rtj_val" -gt 4096 ]; then
+            die "STELC_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
+        fi
+        pgo_train_jobs=$_rtj_val
+    elif [ "$_rtj_build" -gt 2 ]; then
+        pgo_train_jobs=2
+    else
+        pgo_train_jobs=${_rtj_build#"${_rtj_build%%[!0]*}"}
+    fi
+}
+
+jobs=${STELC_JOBS:-2}
+case $jobs in
+    '' | *[!0-9]*) die "STELC_JOBS must be a positive integer: '$jobs'" ;;
+esac
+[ "$jobs" -ge 1 ] || die "STELC_JOBS must be a positive integer: '$jobs'"
+pgo_train_jobs=
+resolve_pgo_train_jobs "$jobs" "${STELC_PGO_TRAIN_JOBS:-}"
+
+mkdir -p "$out" || die "cannot create output directory: $out"
+out=$(CDPATH='' cd "$out" && pwd) || die "cannot enter output directory: $out"
+tmpbase=${TMPDIR:-/tmp}
+tmpbase=$(strip_trailing_slash "$tmpbase")
+[ -d "$tmpbase" ] || die "TMPDIR is not a directory: $tmpbase"
+case $tmpbase in
+    /*) tmpbase=$(CDPATH='' cd -P -- "$tmpbase" && pwd -P) ;;
+    *) tmpbase=$(CDPATH='' cd -P -- "./$tmpbase" && pwd -P) ;;
+esac || die "cannot resolve TMPDIR: '$tmpbase'"
+# A fixed name: the folder's path is part of every object's cache key, and link-time optimization follows the names.
+if [ "$tmpbase" = / ]; then work_target=/stelc-compiler-release; else work_target=$tmpbase/stelc-compiler-release; fi
+mkdir -m 0700 -- "$work_target" || die "cannot create $work_target (another build, or a kept work directory from STELC_KEEP_WORK=1 or a prior failure?)"
+work=$work_target
+mkdir -p "$work/bin" "$work/cc" "$work/logs" "$work/logs/cc-flags" "$work/home" "$work/tmp" || die "cannot populate work directory"
+
+# Stage only the compiler bootstrap closure so unrelated pkg/* or apps/* changes cannot break
+# the pinned seed build. stelc-dev and release docs are copied from $root below.
+phase stage 'stage bootstrap workspace and compiler wrapper'
+sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root" || die "cannot stage bootstrap workspace"
+
+compat_src=$root/tools/linux-glibc228-compat.c
+compat_obj=$work/cc/linux-glibc228-compat.o
+if ! "$clang" --target="$target_triple" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -std=gnu11 -Wall -Wextra -c "$compat_src" -o "$compat_obj" \
+    > "$work/logs/compat-build.log" 2>&1; then
+    cat "$work/logs/compat-build.log" >&2
+    die "cannot compile tools/linux-glibc228-compat.c against the sysroot"
+fi
+
+isa_obj=
+isa_lds=
+if [ "$use_lld" = 1 ] && [ "$cross" = 0 ]; then
+    rt_build_x86_64_v3_isa_note "$clang" "$work/cc" "$work/logs/isa-note-build.log"
+fi
+
+export STELC_RELEASE_CLANG=$clang STELC_RELEASE_SYSROOT=$sysroot STELC_RELEASE_COMPAT=$compat_obj
+export STELC_RELEASE_USE_LLD="$use_lld" STELC_RELEASE_LLD="$lld"
+export STELC_RELEASE_ISA_OBJ="$isa_obj" STELC_RELEASE_ISA_LDS="$isa_lds"
+export STELC_RELEASE_FLAG_DIR="$work/logs/cc-flags"
+if [ "$cross" = 1 ]; then
+    export STELC_RELEASE_TARGET="$target_triple"
+else
+    export STELC_RELEASE_TARGET=""
+fi
+# link_cc_is_clang matches the driver basename; name the wrapper 'clang' when LTO, PGO or the
+# linux-arm64 cross build needs it, so none of those is silently dropped.
+if [ "$release_lto" = thin ] || [ "$release_pgo" = 1 ] || [ "$cross" = 1 ]; then
+    wrapper=$work/cc/clang
+else
+    wrapper=$work/cc/b2cc
+fi
+cat > "$wrapper" <<'WRAPPER' || die "cannot write compiler wrapper"
+#!/bin/sh
+# generated by tools/build-linux-compiler-release.sh
+set -eu
+real=$STELC_RELEASE_CLANG
+sysroot=$STELC_RELEASE_SYSROOT
+compat=$STELC_RELEASE_COMPAT
+probe_v=0
+probe_only=1
+skip_next=0
+for a in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
+  case $a in
+    --version|-dumpmachine|-print-*|-###) exec "$real" "$@" ;;
+    -v) probe_v=1 ;;
+    --target=*) ;;
+    --target|-target) skip_next=1 ;;
+    *) probe_only=0 ;;
+  esac
+done
+# Forward standalone `-v` (with optional target) for Clang default-config probes without appending
+# link objects; verbose compiles and links still take the sysroot branches below.
+if [ "$probe_v" = 1 ] && [ "$probe_only" = 1 ]; then
+  exec "$real" "$@"
+fi
+if [ -n "${STELC_RELEASE_FLAG_DIR:-}" ]; then
+  for a in "$@"; do
+    case $a in
+      -flto=thin) [ -e "$STELC_RELEASE_FLAG_DIR/lto-thin" ] || : > "$STELC_RELEASE_FLAG_DIR/lto-thin" ;;
+      -fprofile-generate*) [ -e "$STELC_RELEASE_FLAG_DIR/pgo-gen" ] || : > "$STELC_RELEASE_FLAG_DIR/pgo-gen" ;;
+      -fprofile-use=*) [ -e "$STELC_RELEASE_FLAG_DIR/pgo-use" ] || : > "$STELC_RELEASE_FLAG_DIR/pgo-use" ;;
+    esac
+  done
+fi
+compile=0
+shared=0
+for a in "$@"; do
+  case $a in
+    -c|-S|-M|-MM|-E) compile=1 ;;
+    -shared) shared=1 ;;
+  esac
+done
+if [ -n "${STELC_RELEASE_TARGET:-}" ]; then
+  has_target=0
+  for a in "$@"; do
+    case $a in
+      --target|--target=*|-target) has_target=1; break ;;
+    esac
+  done
+  if [ "$has_target" = 0 ]; then
+    set -- --target="$STELC_RELEASE_TARGET" "$@"
+  fi
+fi
+if [ "$compile" = 1 ]; then
+  exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
+fi
+# Emit a deterministic NT_GNU_BUILD_ID on executables (overriding -Wl,--build-id=none) so
+# compiler image identity survives patchelf and strip without breaking B2 == B3 determinism.
+if [ "$shared" = 0 ]; then
+  set -- "$@" -Wl,--build-id=sha1
+fi
+if [ "${STELC_RELEASE_USE_LLD:-0}" = 1 ]; then
+  n=$#; i=0
+  while [ $i -lt $n ]; do
+    a=$1; shift
+    case $a in
+      -fuse-ld=*|--ld-path=*) ;;
+      *) set -- "$@" "$a" ;;
+    esac
+    i=$((i+1))
+  done
+  # Shared libraries have no .note.ABI-tag for the executable ISA linker script.
+  if [ "$shared" = 0 ] && [ -n "${STELC_RELEASE_ISA_OBJ:-}" ]; then
+    exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
+      --ld-path="$STELC_RELEASE_LLD" \
+      -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
+      "$@" "$compat" "$STELC_RELEASE_ISA_OBJ" -Wl,-T,"$STELC_RELEASE_ISA_LDS" \
+      -Wl,-z,nopack-relative-relocs -ldl -lpthread
+  fi
+  exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
+    --ld-path="$STELC_RELEASE_LLD" \
+    -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
+    "$@" "$compat" \
+    -Wl,-z,nopack-relative-relocs -ldl -lpthread
+fi
+n=$#; i=0
+while [ $i -lt $n ]; do
+  a=$1; shift
+  case $a in
+    -fuse-ld=*|--ld-path=*|-Wl,--icf=safe|-Wl,--no-dependent-libraries|-Wl,--undefined-version) ;;
+    *) set -- "$@" "$a" ;;
+  esac
+  i=$((i+1))
+done
+exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
+  -Wl,-z,x86-64-v3 \
+  -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
+  "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
+WRAPPER
+chmod 0755 "$wrapper"
+if [ "$use_lld" = 1 ]; then
+    # Expose the pinned ld.lld beside $work/cc/clang so Stelc's sibling probe and link proof see it.
+    ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
+fi
+
+unset STELC_QUERY_V2 STELC_DB STELC_LTO STELC_NO_LTO STELC_RELEASE_CC STELC_CPU STELC_STD_STORE STELC_OBJ_CACHE STELC_CC STELC_DEV_CC STELC_JOBS 2>/dev/null || true
+unset STELC_PGO_GENERATE STELC_PGO_USE STELC_PGO_TRAIN_JOBS STELC_THREADS STELC_DIRECT_LD STELC_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
+unset STELC_HOST_STELC STELC_HOST_BDEV STELC_AARCH64_RUN_SYSROOT 2>/dev/null || true
+unset STELC_VERIFY STELC_STD_SNAPSHOT STELC_LLVM_BIN STELC_LIBLLVM STELC_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
+export HOME="$work/home" TMPDIR="$work/tmp"
+export STELC_CALLS=off STELC_STD_STORE=0 STELC_OBJ_CACHE=0
+export STELC_CC="$wrapper" STELC_JOBS="$jobs"
+# Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. stelc-dev).
+export STELC_CPU="$stelc_cpu" STELC_NO_RELR=1 STELC_DIRECT_LD=0
+
+run_target() {
+    if [ "$cross" = 1 ]; then
+        "$qemu_arm" -L "$run_sysroot" "$@"
+    else
+        "$@"
+    fi
+}
+
+run_target_clean() {
+    if [ "$cross" = 1 ]; then
+        env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" "$qemu_arm" -L "$run_sysroot" "$@"
+    else
+        env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" "$@"
+    fi
+}
+
+printf 'build-linux-compiler-release: stelc %s %s\n' "$version" "$target"
+printf '  seed       %s (%s, sha256 %s)\n' "$seed" "$seed_version" "$(sha256_file "$seed")"
+printf '  clang      %s (%s)\n' "$clang" "$clang_version"
+if [ "$use_lld" = 1 ]; then
+    printf '  linker     %s (%s)\n' "$lld" "${lld_version:-lld}"
+else
+    printf '  linker     ld.bfd\n'
+fi
+printf '  lto        %s\n' "$release_lto"
+printf '  pgo        %s\n' "$release_pgo"
+if [ "$release_pgo" = 1 ]; then
+    printf '  profdata   %s (%s)\n' "$llvm_profdata" "${profdata_version:-llvm-profdata}"
+fi
+printf '  sysroot    %s (glibc 2.28, gcc %s)\n' "$sysroot" "${gcc_dir#"$sysroot"/}"
+if [ "$cross" = 1 ]; then
+    printf '  runtime    %s (%s)\n' "$run_sysroot" "$qemu_arm"
+    printf '  strip      %s\n' "$strip_cmd"
+fi
+log_cpu_topology() {
+    _nproc=$(nproc 2>/dev/null || printf 'unknown')
+    _allowed=$(awk '/^Cpus_allowed_list:/ { print $2; exit }' /proc/self/status 2>/dev/null || :)
+    _mem=$(awk '/^MemTotal:/ { printf "%.1f GiB", $2 / 1048576; exit }' /proc/meminfo 2>/dev/null || :)
+    _l3=$(awk 'FNR==1 && $0=="3" { f=FILENAME; sub(/level$/, "shared_cpu_list", f); if ((getline g < f) > 0 && g != "") print g; close(f) }' \
+        /sys/devices/system/cpu/cpu*/cache/index*/level 2>/dev/null | LC_ALL=C sort -u | sort -n | paste -sd ';' - || :)
+    printf '  cpu-topo   nproc=%s allowed=%s mem=%s l3=[%s]\n' \
+        "$_nproc" "${_allowed:-unknown}" "${_mem:-unknown}" "${_l3:-unknown}"
+    if command -v lscpu >/dev/null 2>&1; then
+        lscpu 2>/dev/null | awk '/^(Model name|Socket\(s\)|Core\(s\) per socket|Thread\(s\) per core|NUMA node[^:]*|L3 cache):/ { sub(/:[[:space:]]*/, ": "); sub(/[[:space:]]+$/, ""); print "  lscpu      " $0 }' || :
+    fi
+}
+printf '  jobs       %s\n' "$jobs"
+if [ "$release_pgo" = 1 ] && [ -z "$profdata_in" ]; then
+    printf '  pgo-jobs   %s (per-process STELC_JOBS and STELC_THREADS)\n' "$pgo_train_jobs"
+fi
+log_cpu_topology
+
+phase probe "wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
+printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
+: > "$work/logs/preflight.log"
+if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
+   ! "$wrapper" -v --target="$target_triple" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "wrapper -v default-config probe failed (log: $work/logs/preflight.log)"
+fi
+probe_lto_flag=
+if [ "$release_lto" = thin ]; then
+    probe_lto_flag=-flto=thin
+fi
+if [ "$release_pgo" = 1 ]; then
+    mkdir -p "$work/tmp/probe-profraw"
+    # shellcheck disable=SC2086
+    if ! "$wrapper" --target=x86_64-unknown-linux-gnu -O2 $probe_lto_flag \
+        -fprofile-generate="$work/tmp/probe-profraw" \
+        "$work/tmp/probe.c" -o "$work/tmp/probe-gen" >> "$work/logs/preflight.log" 2>&1; then
+        tail -n 20 "$work/logs/preflight.log" >&2
+        die "sysroot PGO-generate probe link failed; ensure libclang-rt-${clang_major}-dev (or libclang-rt-dev) is installed (log: $work/logs/preflight.log)"
+    fi
+    LLVM_PROFILE_FILE="$work/tmp/probe-profraw/probe-%p-%m.profraw" "$work/tmp/probe-gen" >/dev/null 2>&1 ||
+        die "the sysroot PGO-generate probe binary does not run"
+    probe_raw=$(find "$work/tmp/probe-profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
+    [ "$probe_raw" -ge 1 ] || die "sysroot PGO probe wrote no .profraw file"
+    if ! "$llvm_profdata" merge -o "$work/tmp/probe.profdata" "$work/tmp/probe-profraw"/*.profraw >> "$work/logs/preflight.log" 2>&1; then
+        tail -n 20 "$work/logs/preflight.log" >&2
+        die "sysroot PGO probe llvm-profdata merge failed (log: $work/logs/preflight.log)"
+    fi
+    # shellcheck disable=SC2086
+    if ! "$wrapper" --target=x86_64-unknown-linux-gnu -O2 $probe_lto_flag \
+        -fprofile-use="$work/tmp/probe.profdata" \
+        -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin \
+        "$work/tmp/probe.c" -o "$work/tmp/probe" >> "$work/logs/preflight.log" 2>&1; then
+        tail -n 20 "$work/logs/preflight.log" >&2
+        die "sysroot PGO-use probe link failed (log: $work/logs/preflight.log)"
+    fi
+    if [ -n "$profdata_in" ]; then
+        # shellcheck disable=SC2086
+        if ! "$wrapper" --target=x86_64-unknown-linux-gnu -O2 $probe_lto_flag \
+            -fprofile-use="$profdata_in" \
+            -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin \
+            "$work/tmp/probe.c" -o "$work/tmp/probe-in" >> "$work/logs/preflight.log" 2>&1; then
+            tail -n 20 "$work/logs/preflight.log" >&2
+            die "STELC_RELEASE_PROFDATA is not a valid indexed LLVM profile for this clang (log: $work/logs/preflight.log)"
+        fi
+    fi
+else
+    # shellcheck disable=SC2086
+    if ! "$wrapper" --target="$target_triple" $probe_lto_flag \
+        "$work/tmp/probe.c" -o "$work/tmp/probe" >> "$work/logs/preflight.log" 2>&1; then
+        tail -n 20 "$work/logs/preflight.log" >&2
+        die "sysroot probe link failed (log: $work/logs/preflight.log)"
+    fi
+fi
+run_target "$work/tmp/probe" >/dev/null 2>&1 || die "the sysroot probe binary does not run"
+check_probe_no_relr() {
+    readelf -d "$1" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on $2"
+    ! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "$2 carries DT_RELR"
+    readelf -V "$1" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on $2"
+    ! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "$2 carries GLIBC_ABI_DT_RELR"
+}
+check_sysroot_probe_elf() {
+    if [ "$cross" = 0 ]; then
+        readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || die "readelf -n failed on sysroot probe binary"
+        grep -q 'x86-64-v3' "$work/tmp/probe.notes" || die "sysroot probe binary does not declare x86-64-v3"
+    fi
+    check_probe_no_relr "$work/tmp/probe" "sysroot probe binary"
+}
+if [ "$cross" = 1 ]; then
+    "$qemu_arm" -L "$sysroot" "$work/tmp/probe" >/dev/null 2>&1 ||
+        die "the sysroot probe binary does not run against the AlmaLinux 8 sysroot"
+    file -b "$work/tmp/probe" | grep -q 'ARM aarch64' ||
+        die "sysroot probe binary is not ARM aarch64"
+fi
+check_sysroot_probe_elf
+printf '%s\n' 'extern int posix_spawn_file_actions_addchdir_np(void *, const char *);' \
+    'int stelc_probe_so(void) { return posix_spawn_file_actions_addchdir_np(0, "/") != 0; }' > "$work/tmp/probe_so.c"
+if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs -Wl,-z,noexecstack \
+    "$work/tmp/probe_so.c" -o "$work/tmp/probe.so" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "sysroot shared-library probe link failed (log: $work/logs/preflight.log)"
+fi
+[ "$cross" = 0 ] || file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' || die "sysroot shared-library probe is not ARM aarch64"
+check_probe_no_relr "$work/tmp/probe.so" "sysroot shared-library probe"
+readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null || die "readelf -Ws failed on sysroot shared-library probe"
+! grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms" || die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
+rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe_so.c" "$work/tmp/probe.so" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver" "$work/tmp/probe.syms"
+
+run_seed_build() {
+    _log=$1
+    _bin=$2
+    _pgo_mode=$3
+    _pgo_arg=$4
+    rm -f "$work/logs/cc-flags"/*
+    (
+        unset STELC_LTO STELC_NO_LTO STELC_PGO_GENERATE STELC_PGO_USE LLVM_PROFILE_FILE 2>/dev/null || true
+        if [ "$release_lto" = thin ]; then export STELC_LTO=thin; fi
+        case $_pgo_mode in
+            gen) export STELC_PGO_GENERATE="$_pgo_arg" ;;
+            use) export STELC_PGO_USE="$_pgo_arg" ;;
+            off) ;;
+        esac
+        if [ "$cross" = 1 ]; then
+            exec "$seed" --db "$work/db" build --target "$target_triple" stelc.drive.main -o "$_bin"
+        fi
+        exec "$seed" --db "$work/db" build stelc.drive.main -o "$_bin"
+    ) > "$_log" 2>&1
+}
+
+pgo_lsp_msg() {
+    _len=$(printf '%s' "$1" | wc -c | tr -d ' ')
+    printf 'Content-Length: %s\r\n\r\n%s' "$_len" "$1"
+}
+
+pgo_copy_dir() { # <src> <dst> (distinct inodes so lanes never share flocks or in-place writes)
+    if cp --version 2>/dev/null | grep -q 'GNU'; then
+        cp -a --reflink=auto -- "$1" "$2"
+    else
+        cp -a -- "$1" "$2"
+    fi
+}
+
+# Replace the forked shell directly via exec so the parent's tracked PID is the
+# training command itself (no wrapper shell). Keeps stock --frozen flags (not
+# --read-only-store, which fails `show --expanded` and skips warm-read,
+# lint-cache and test-cohort/object write paths).
+pgo_exec_step() { # <id> <db> <home> <tmp> <log>
+    _gen="$work/bin/stelc-pgo-gen"
+    unset STELC_LTO STELC_NO_LTO STELC_PGO_GENERATE STELC_PGO_USE 2>/dev/null || true
+    export STELC_JOBS="$pgo_train_jobs" STELC_THREADS="$pgo_train_jobs"
+    export HOME="$3" TMPDIR="$4"
+    export LLVM_PROFILE_FILE="$work/profraw/stelc-$1-%p-%m.profraw"
+    case $1 in
+        check)         exec "$_gen" --db "$2" check . >>"$5" 2>&1 ;;
+        emit-ir)       exec "$_gen" --db "$2" --frozen build --emit ir stelc.drive.main -o "$4/ir" >>"$5" 2>&1 ;;
+        show-sig)      exec "$_gen" --db "$2" --frozen show --sig --docs stelc.drive.main >/dev/null 2>>"$5" ;;
+        show-callers)  exec "$_gen" --db "$2" --frozen show --callers --kind all stelc.cfg.Cfg >/dev/null 2>>"$5" ;;
+        show-expanded) exec "$_gen" --db "$2" --frozen show --expanded stelc.cfg.Cfg >/dev/null 2>>"$5" ;;
+        map)           exec "$_gen" --db "$2" --frozen map --sig --deps --hotspots compiler/cfg/ >/dev/null 2>>"$5" ;;
+        lint)          exec "$_gen" --db "$2" --frozen lint compiler/cfg/ >/dev/null 2>>"$5" ;;
+        test)          exec "$_gen" --db "$2" --frozen test compiler/cfg/array_eq_tests.stelc >>"$5" 2>&1 ;;
+        # `stelc lsp` does not accept --frozen; redirect stdin after fork (async default is /dev/null).
+        lsp)           exec timeout 60 "$_gen" --db "$2" lsp --stdio <"$work/tmp/pgo-train-lsp.in" >/dev/null 2>>"$5" ;;
+        *)             printf 'unknown PGO training step: %s\n' "$1" >&2; exit 2 ;;
+    esac
+}
+
+# Launch one training step into slot `fg` or `ir`, deferring HUP/INT/TERM across
+# `&` and PID registration so cleanup cannot miss the child; first signal wins.
+pgo_start_step() { # <fg|ir> <id> <db> <home>
+    _ps_slot=$1; _ps_id=$2; _ps_db=$3; _ps_home=$4
+    _ps_tmp="$work/tmp/pgo-train-$_ps_id"
+    _ps_log="$work/logs/pgo-train-$_ps_id.log"
+    rm -rf "$_ps_tmp" && mkdir -p "$_ps_tmp" || die "cannot create temp dir: $_ps_tmp"
+    printf '== pgo-train: %s (jobs=%s) ==\n' "$_ps_id" "$pgo_train_jobs" > "$_ps_log"
+    _ps_t0=$(date -u +%s)
+    phase pgo-step "$_ps_id start (jobs=$pgo_train_jobs)"
+    pgo_pending_sig=
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=129' HUP
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=130' INT
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=143' TERM
+    pgo_exec_step "$_ps_id" "$_ps_db" "$_ps_home" "$_ps_tmp" "$_ps_log" &
+    _ps_pid=$!; _ps_start=
+    if pgo_read_proc "$_ps_pid" && [ "$pgo_ps_ppid" = "$$" ]; then
+        _ps_start=$pgo_ps_start
+    fi
+    if [ "$_ps_slot" = ir ]; then
+        pgo_ir_pid=$_ps_pid; pgo_ir_start=$_ps_start; pgo_ir_t0=$_ps_t0
+    else
+        pgo_fg_pid=$_ps_pid; pgo_fg_start=$_ps_start; pgo_fg_t0=$_ps_t0
+    fi
+    [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
+    install_signal_traps
+    [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
+}
+
+pgo_finish_step() { # <fg|ir> <id>
+    _pf_slot=$1; _pf_id=$2
+    if [ "$_pf_slot" = ir ]; then
+        _pf_pid=$pgo_ir_pid; _pf_t0=$pgo_ir_t0
+    else
+        _pf_pid=$pgo_fg_pid; _pf_t0=$pgo_fg_t0
+    fi
+    _pf_rc=0
+    wait "$_pf_pid" || _pf_rc=$?
+    if [ "$_pf_slot" = ir ]; then pgo_ir_pid=; pgo_ir_start=; else pgo_fg_pid=; pgo_fg_start=; fi
+    rm -rf "$work/tmp/pgo-train-$_pf_id" || :
+    _pf_t1=$(date -u +%s)
+    phase pgo-step "$_pf_id done rc=$_pf_rc elapsed=$((_pf_t1 - _pf_t0))s"
+    if [ "$_pf_rc" -ne 0 ]; then
+        _pf_log="$work/logs/pgo-train-$_pf_id.log"
+        [ ! -f "$_pf_log" ] || tail -n 40 "$_pf_log" >&2
+        die "PGO training step '$_pf_id' failed (rc=$_pf_rc, log: $_pf_log)"
+    fi
+}
+
+pgo_run_step() { # <id> <db> <home>
+    pgo_start_step fg "$1" "$2" "$3"
+    pgo_finish_step fg "$1"
+}
+
+run_pgo_train() {
+    _aux_steps='show-sig show-callers show-expanded map lint test lsp'
+    _mode=serial
+    [ "$jobs" -lt 4 ] || _mode=parallel-2
+    phase pgo-train "stelc-pgo-gen check/show/map/lint/emit-ir/test/lsp (train_jobs=$pgo_train_jobs, post_check=$_mode)"
+
+    # Keep $work/src strictly read-only: the PGO-use build below reuses it.
+    pgo_run_step check "$work/train-db" "$work/home"
+
+    _lsp_in="$work/tmp/pgo-train-lsp.in"
+    _root_uri=$(printf 'file://%s' "$work/src" | sed 's/\\/\\\\/g; s/"/\\"/g') || die "cannot format LSP rootUri"
+    {
+        pgo_lsp_msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"$_root_uri\",\"capabilities\":{}}}"
+        pgo_lsp_msg '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+        pgo_lsp_msg '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+        pgo_lsp_msg '{"jsonrpc":"2.0","method":"exit","params":null}'
+    } > "$_lsp_in" || die "cannot write LSP handshake input"
+
+    # Overlap emit-ir (critical path) with the parent-driven aux sequence on an
+    # isolated copy of train-db and home; each step writes its own .profraw.
+    if [ "$_mode" = parallel-2 ]; then
+        chmod -R u+rwX "$work/train-db-aux" "$work/home-aux" 2>/dev/null || :
+        rm -rf "$work/train-db-aux" "$work/home-aux"
+        pgo_copy_dir "$work/train-db" "$work/train-db-aux" || die "cannot copy PGO training store"
+        pgo_copy_dir "$work/home" "$work/home-aux" || die "cannot copy PGO training home"
+        pgo_start_step ir emit-ir "$work/train-db" "$work/home"
+        for _sid in $_aux_steps; do
+            pgo_run_step "$_sid" "$work/train-db-aux" "$work/home-aux"
+            # Reap an early emit-ir exit (or failure) at the next step boundary.
+            if [ -n "$pgo_ir_pid" ] && ! pgo_child_state "$pgo_ir_pid" "$pgo_ir_start"; then
+                pgo_finish_step ir emit-ir
+            fi
+        done
+        chmod -R u+rwX "$work/train-db-aux" "$work/home-aux" 2>/dev/null || :
+        rm -rf "$work/train-db-aux" "$work/home-aux"
+        [ -z "$pgo_ir_pid" ] || pgo_finish_step ir emit-ir
+    else
+        # Keep peak RAM to one instrumented compiler on STELC_JOBS=1..3 hosts.
+        for _sid in $_aux_steps emit-ir; do
+            pgo_run_step "$_sid" "$work/train-db" "$work/home"
+        done
+    fi
+    rm -f "$_lsp_in" || :
+
+    for _sid in check emit-ir $_aux_steps; do
+        _sn=$(find "$work/profraw" -maxdepth 1 -type f -name "stelc-${_sid}-*.profraw" -size +0c | wc -l | tr -d ' ')
+        [ "$_sn" -ge 1 ] || die "PGO training step '$_sid' produced no non-empty .profraw file in $work/profraw"
+    done
+    profraw_count=$(find "$work/profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
+}
+
+cd "$work/src" || die "cannot enter staged source"
+pgo_summary=off
+if [ "$release_pgo" = 1 ] && [ -n "$profdata_in" ]; then
+    cp -- "$profdata_in" "$work/stelc.profdata" || die "cannot read STELC_RELEASE_PROFDATA: $profdata_in"
+    pgo_saved=$(sha256_file "$work/stelc.profdata")
+elif [ "$release_pgo" = 1 ]; then
+    rm -rf "$work/profraw" "$work/train-db" "$work/train-db-aux" "$work/home-aux" "$work/stelc.profdata" "$work/bin/stelc-pgo-gen"
+    mkdir -p "$work/profraw" || die "cannot create PGO profraw directory"
+    phase pgo-gen 'seed builds instrumented Release stelc.drive.main'
+    if ! run_seed_build "$work/logs/pgo-gen-build.log" "$work/bin/stelc-pgo-gen" gen "$work/profraw"; then
+        tail -n 40 "$work/logs/pgo-gen-build.log" >&2
+        die "seed PGO-generate stelc build failed (log: $work/logs/pgo-gen-build.log)"
+    fi
+    [ -e "$work/logs/cc-flags/pgo-gen" ] || die "STELC_PGO_GENERATE did not reach the compiler wrapper"
+    if [ "$release_lto" = thin ]; then
+        [ -e "$work/logs/cc-flags/lto-thin" ] || die "STELC_LTO=thin did not reach the compiler wrapper during PGO-generate"
+    fi
+
+    run_pgo_train
+
+    phase pgo-merge 'llvm-profdata merge'
+    if ! "$llvm_profdata" merge -o "$work/stelc.profdata" "$work/profraw"/*.profraw > "$work/logs/pgo-merge.log" 2>&1; then
+        cat "$work/logs/pgo-merge.log" >&2
+        die "llvm-profdata merge failed (log: $work/logs/pgo-merge.log)"
+    fi
+    [ -s "$work/stelc.profdata" ] || die "llvm-profdata merge produced an empty profile"
+fi
+if [ "$release_pgo" = 1 ]; then
+    if ! "$llvm_profdata" show "$work/stelc.profdata" > "$work/logs/pgo-show.log" 2>&1; then
+        cat "$work/logs/pgo-show.log" >&2
+        die "llvm-profdata show failed (log: $work/logs/pgo-show.log)"
+    fi
+    cat "$work/logs/pgo-show.log"
+    pgo_funcs=$(awk -F': ' '/^Total functions:/ { gsub(/[^0-9]/, "", $2); print $2; exit }' "$work/logs/pgo-show.log")
+    pgo_max=$(awk -F': ' '/^Maximum function count:/ { gsub(/[^0-9]/, "", $2); print $2; exit }' "$work/logs/pgo-show.log")
+    case ${pgo_funcs:-} in '' | *[!0-9]*) pgo_funcs=0 ;; esac
+    case ${pgo_max:-} in '' | *[!0-9]*) pgo_max=0 ;; esac
+    [ "$pgo_funcs" -gt 0 ] || die "merged PGO profile has 0 functions (log: $work/logs/pgo-show.log)"
+    [ "$pgo_max" -gt 0 ] || die "merged PGO profile has 0 maximum function count (log: $work/logs/pgo-show.log)"
+    if [ -n "$profdata_in" ]; then
+        pgo_summary="saved profile $pgo_saved ($pgo_funcs functions, max count $pgo_max)"
+    else
+        pgo_summary="$profraw_count profraw, $pgo_funcs functions, max count $pgo_max"
+    fi
+    printf '  pgo-merge  %s\n' "$pgo_summary"
+    # Recorded from a multi-threaded run, so no two are alike: it's the only build input that can't be recreated.
+    if [ -n "$profdata_out" ]; then
+        [ ! -L "$profdata_out" ] || die "STELC_RELEASE_PROFDATA_OUT must not be a symlink: '$profdata_out'"
+        [ ! -e "$profdata_out" ] || [ -f "$profdata_out" ] || die "STELC_RELEASE_PROFDATA_OUT must be a regular file path: '$profdata_out'"
+        _ptmp=$(mktemp -- "$(dirname -- "$profdata_out")/.stelc-profdata.XXXXXX") || die "cannot create temp file for STELC_RELEASE_PROFDATA_OUT"
+        if ! cp -- "$work/stelc.profdata" "$_ptmp" || ! chmod 0644 -- "$_ptmp" || ! mv -f -- "$_ptmp" "$profdata_out"; then
+            rm -f -- "$_ptmp"
+            die "cannot save the profile to $profdata_out"
+        fi
+    fi
+
+    phase build 'seed builds PGO-optimized Release stelc.drive.main'
+    if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/stelc" use "$work/stelc.profdata"; then
+        tail -n 40 "$work/logs/compiler-build.log" >&2
+        die "seed PGO-use stelc build failed (log: $work/logs/compiler-build.log)"
+    fi
+    [ -e "$work/logs/cc-flags/pgo-use" ] || die "STELC_PGO_USE did not reach the compiler wrapper"
+    if [ "$release_lto" = thin ]; then
+        [ -e "$work/logs/cc-flags/lto-thin" ] || die "STELC_LTO=thin did not reach the compiler wrapper"
+    fi
+    chmod -R u+rwX "$work/train-db" "$work/train-db-aux" "$work/home-aux" "$work/profraw" 2>/dev/null || :
+    rm -rf "$work/bin/stelc-pgo-gen" "$work/train-db" "$work/train-db-aux" "$work/home-aux" "$work/profraw" "$work/stelc.profdata" "$work/tmp"/pgo-train-* "$work/home/.cache/stelc/toolchain/pgo"
+else
+    phase build 'seed builds Release stelc.drive.main'
+    if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/stelc" off ""; then
+        tail -n 40 "$work/logs/compiler-build.log" >&2
+        die "seed stelc build failed (log: $work/logs/compiler-build.log)"
+    fi
+    if [ "$release_lto" = thin ]; then
+        [ -e "$work/logs/cc-flags/lto-thin" ] || die "STELC_LTO=thin did not reach the compiler wrapper"
+    fi
+fi
+unset STELC_RELEASE_FLAG_DIR 2>/dev/null || true
+unset STELC_LTO STELC_NO_LTO STELC_PGO_GENERATE STELC_PGO_USE LLVM_PROFILE_FILE 2>/dev/null || true
+built_version=$(run_target "$work/bin/stelc" --version 2>&1) || die "built stelc --version failed"
+built_first=$(printf '%s\n' "$built_version" | head -n 1)
+printf '%s\n' "$built_version" > "$work/logs/compiler-version.log"
+case $built_first in
+    "stelc $version "* | "stelc $version") ;;
+    *) die "built compiler --version printed '$built_first', expected stelc $version ..." ;;
+esac
+printf '  compiler   %s\n' "$built_first"
+
+stage=$work/stage
+mkdir -p "$stage" || die "cannot create staging directory"
+cp "$work/bin/stelc" "$stage/stelc" || die "cannot stage stelc"
+chmod 0755 "$stage/stelc"
+readelf -sW "$stage/stelc" > "$work/tmp/stelc.syms" 2>/dev/null || die "readelf -sW failed on staged stelc"
+readelf -SW "$stage/stelc" > "$work/tmp/stelc.sects" 2>/dev/null || die "readelf -SW failed on staged stelc"
+if grep -q '__llvm_profile_' "$work/tmp/stelc.syms" || grep -q '__llvm_prf_' "$work/tmp/stelc.sects"; then
+    die "staged stelc contains LLVM profile instrumentation"
+fi
+rm -f "$work/tmp/stelc.syms" "$work/tmp/stelc.sects"
+if ! "$strip_cmd" --strip-all "$stage/stelc" > "$work/logs/strip.log" 2>&1; then
+    cat "$work/logs/strip.log" >&2
+    die "strip failed on the built compiler"
+fi
+if ! readelf -n "$stage/stelc" > "$work/logs/stelc-notes.log" 2>&1; then
+    cat "$work/logs/stelc-notes.log" >&2
+    die "readelf -n failed on stripped compiler"
+fi
+build_id_count=$(awk '/Build ID:/ { n++ } END { print n + 0 }' "$work/logs/stelc-notes.log")
+[ "$build_id_count" -eq 1 ] || die "stripped compiler expected 1 NT_GNU_BUILD_ID, found $build_id_count"
+build_id=$(awk '/Build ID:/ { print $3; exit }' "$work/logs/stelc-notes.log")
+[ -n "$build_id" ] || die "stripped compiler is missing NT_GNU_BUILD_ID"
+printf '  build-id   %s\n' "$build_id"
+stelc_bytes=$(wc -c < "$stage/stelc" | tr -d ' ')
+readelf -SW "$stage/stelc" > "$work/tmp/stelc.sects" 2>/dev/null || :
+stelc_text_hex=$(awk '{ for (i = 1; i <= NF; i++) if ($i == ".text") { print $(i + 4); exit } }' "$work/tmp/stelc.sects")
+if [ -n "$stelc_text_hex" ]; then
+    stelc_text_bytes=$(printf '%d' "0x$stelc_text_hex" 2>/dev/null || printf '%s' "0x$stelc_text_hex")
+    stelc_size="$stelc_bytes bytes (.text $stelc_text_bytes bytes, 0x$stelc_text_hex)"
+else
+    stelc_size="$stelc_bytes bytes"
+fi
+printf '  size       stelc %s\n' "$stelc_size"
+rm -f "$work/tmp/stelc.sects"
+stripped_version=$(run_target_clean "$stage/stelc" --version 2>&1) ||
+    die "stripped stelc --version failed"
+stripped_first=$(printf '%s\n' "$stripped_version" | head -n 1)
+case $stripped_first in
+    "stelc $version "* | "stelc $version") ;;
+    *) die "stripped compiler --version printed '$stripped_first', expected stelc $version ..." ;;
+esac
+
+# The K2 seal binds the image. Strip first, then seal with the bytes in the archive.
+phase std-store 'new compiler builds the sealed standard-library store'
+if ! run_target "$stage/stelc" build --std-store "$stage/std-store" > "$work/logs/std-store.log" 2>&1; then
+    tail -n 40 "$work/logs/std-store.log" >&2
+    die "stelc build --std-store failed (log: $work/logs/std-store.log)"
+fi
+[ -s "$stage/std-store/sysroot.k2" ] || die "std-store build produced no K2 manifest"
+if find "$stage/std-store" \( -name '.stelc-tmp-*' -o -name '*.pdb' \) -print | grep -q .; then
+    die "std-store contains a temporary or debug-symbol file"
+fi
+store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
+[ "$store_files" -gt 0 ] || die "std-store is empty"
+
+bdev_src=$work/bdev-src
+mkdir -p "$bdev_src/pkg" "$bdev_src/apps" || die "cannot create stelc-dev staging workspace"
+cp -R "$root/std" "$bdev_src/std" || die "cannot stage std for stelc-dev"
+cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$bdev_src/pkg/" || die "cannot stage stelc-dev dependencies"
+cp -R "$root/apps/bdev" "$bdev_src/apps/bdev" || die "cannot stage apps/bdev"
+printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.stelc"
+phase stelc-dev 'new compiler builds Release bdev.main'
+if [ "$cross" = 1 ] && [ -n "$host_stelc" ]; then
+    if ! (cd "$bdev_src" && "$host_stelc" --db "$work/bdev-db" build --target "$target_triple" bdev.main -o "$work/bin/stelc-dev") > "$work/logs/bdev-build.log" 2>&1; then
+        tail -n 40 "$work/logs/bdev-build.log" >&2
+        die "stelc-dev cross-build failed (log: $work/logs/bdev-build.log)"
+    fi
+elif ! (cd "$bdev_src" && run_target "$stage/stelc" --db "$work/bdev-db" build bdev.main -o "$work/bin/stelc-dev") > "$work/logs/bdev-build.log" 2>&1; then
+    tail -n 40 "$work/logs/bdev-build.log" >&2
+    die "stelc-dev build failed (log: $work/logs/bdev-build.log)"
+fi
+cp "$work/bin/stelc-dev" "$stage/stelc-dev" || die "cannot stage stelc-dev"
+chmod 0755 "$stage/stelc-dev"
+if ! "$strip_cmd" --strip-all "$stage/stelc-dev" > "$work/logs/strip-bdev.log" 2>&1; then
+    cat "$work/logs/strip-bdev.log" >&2
+    die "strip failed on the built stelc-dev"
+fi
+bdev_version=$(run_target_clean "$stage/stelc-dev" --version 2>&1) ||
+    die "stripped stelc-dev --version failed"
+bdev_first=$(printf '%s\n' "$bdev_version" | head -n 1)
+case $bdev_first in
+    'stelc-dev '* | 'stelc-dev '*) ;;
+    *) die "stripped stelc-dev --version printed '$bdev_first', expected bdev ... or stelc-dev ..." ;;
+esac
+printf '  stelc-dev  %s\n' "$bdev_first"
+
+[ -f "$root/THIRD-PARTY-NOTICES.md" ] && [ ! -L "$root/THIRD-PARTY-NOTICES.md" ] || die "missing THIRD-PARTY-NOTICES.md"
+cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
+chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
+
+# gate_bdev is always built from this checkout's apps/bdev (never an externally supplied
+# STELC_HOST_BDEV, whose version is only prefix-checked and could omit newer gate checks).
+gate_bdev=$stage/stelc-dev
+share_bdev=$stage/stelc-dev
+if [ "$cross" = 1 ]; then
+    if [ -n "$host_stelc" ]; then
+        phase stelc-dev 'host compiler builds native host stelc-dev for share staging and release-check'
+        if ! (cd "$bdev_src" && env -u STELC_CPU -u STELC_NO_RELR STELC_CC="$clang" "$host_stelc" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-stelc-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
+            tail -n 40 "$work/logs/host-bdev-build.log" >&2
+            die "host stelc-dev build failed (log: $work/logs/host-bdev-build.log)"
+        fi
+        chmod 0755 "$work/bin/host-stelc-dev"
+        gate_bdev=$work/bin/host-stelc-dev
+    else
+        gate_bdev=$work/cc/run-bdev
+        cat > "$gate_bdev" <<'RUN_BDEV' || die "cannot write stelc-dev qemu wrapper"
+#!/bin/sh
+set -eu
+exec "$STELC_RELEASE_QEMU" -L "$STELC_RELEASE_RUN_SYSROOT" "$STELC_RELEASE_STAGE_BDEV" "$@"
+RUN_BDEV
+        chmod 0755 "$gate_bdev"
+    fi
+    if [ -n "$host_bdev" ]; then
+        share_bdev=$host_bdev
+    else
+        share_bdev=$gate_bdev
+    fi
+fi
+set -- --stage --root "$root" --version "$version" --bdev "$share_bdev" \
+    --share-out "$stage/share" --readme-out "$stage/README.md" --epoch "$epoch"
+if [ -n "$prev_sigs_dir" ]; then
+    set -- "$@" --prev-dir "$prev_sigs_dir"
+fi
+if [ "$require_upgrade" = 1 ]; then
+    set -- "$@" --require-upgrade
+fi
+if [ -n "$meta_out" ]; then
+    mkdir -p "$meta_out" || die "cannot create $meta_out"
+    set -- "$@" --upgrade-out "$meta_out/UPGRADE.md" --diff-out "$meta_out/api-diff.txt" \
+        --sigs-tar-out "$meta_out/api-sigs.tar.gz"
+fi
+phase share 'tools/stage-compiler-share.sh --stage'
+if ! STELC_RELEASE_QEMU="$qemu_arm" STELC_RELEASE_RUN_SYSROOT="$run_sysroot" \
+    STELC_RELEASE_STAGE_BDEV="$stage/stelc-dev" \
+    sh "$root/tools/stage-compiler-share.sh" "$@" > "$work/logs/share.log" 2>&1; then
+    tail -n 40 "$work/logs/share.log" >&2
+    die "stage-compiler-share failed (log: $work/logs/share.log)"
+fi
+
+archive_name="stelc-$version-$target.tar.gz"
+archive_tmp=$work/$archive_name
+phase package "tar + gzip $archive_name"
+find "$stage" -exec touch -h -d "@$epoch" {} + ||
+    die "cannot normalize archive timestamps"
+tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --format=posix \
+    --pax-option='exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime' \
+    -cf "$work/archive.tar" stelc stelc-dev std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt ||
+    die "cannot create the release tar"
+gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the release tar"
+rm -f "$work/archive.tar"
+
+if [ "$cross" = 1 ]; then
+    phase gate "stelc-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
+    if ! STELC_RELEASE_QEMU="$qemu_arm" STELC_RELEASE_RUN_SYSROOT="$run_sysroot" \
+        STELC_RELEASE_STAGE_BDEV="$stage/stelc-dev" \
+        "$gate_bdev" release-check --strict --name stelc --target "$target" \
+        --max-glibc "$max_glibc" --aarch64-sysroot "$run_sysroot" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
+        cat "$work/logs/gate.log"
+        die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
+    fi
+else
+    phase gate "stelc-dev release-check --strict --max-glibc $max_glibc"
+    if ! "$gate_bdev" release-check --strict --name stelc --target "$target" \
+        --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
+        cat "$work/logs/gate.log"
+        die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
+    fi
+fi
+cat "$work/logs/gate.log"
+if grep -q '^skip ' "$work/logs/gate.log"; then
+    die "the release gate skipped a check; --strict must inspect every asset"
+fi
+grep -q '^stelc-dev release-check: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
+    die "the release gate did not report one clean asset (log: $work/logs/gate.log)"
+glibc_check=$(awk '/\[glibc\] max GLIBC/ { sub(/^.*\[glibc\] /, ""); print; exit }' "$work/logs/gate.log")
+[ -n "$glibc_check" ] || die "the release gate did not report the GLIBC ceiling"
+
+rm -f "$out/$archive_name"
+mv "$archive_tmp" "$out/$archive_name" || die "cannot publish archive into $out"
+archive_sha=$(sha256_file "$out/$archive_name")
+printf '%s  %s\n' "$archive_sha" "$archive_name" > "$out/SHA256SUMS.txt.tmp" &&
+    mv "$out/SHA256SUMS.txt.tmp" "$out/SHA256SUMS.txt" || die "cannot write $out/SHA256SUMS.txt"
+
+phase smoke 'extracted archive stelc and stelc-dev'
+if [ "$cross" = 1 ]; then
+    smoke_dir=$work/smoke
+    mkdir -p "$smoke_dir" || die "cannot create cross smoke directory"
+    tar -xzf "$out/$archive_name" -C "$smoke_dir" || die "cannot extract $archive_name for smoke"
+    for req in stelc stelc-dev; do
+        [ -f "$smoke_dir/$req" ] && [ -x "$smoke_dir/$req" ] || die "archive missing executable $req"
+    done
+    [ -s "$smoke_dir/std-store/sysroot.k2" ] || die "archive missing std-store/sysroot.k2"
+    for doc in LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+        [ -f "$smoke_dir/$doc" ] || die "archive missing $doc"
+    done
+    (
+        _sv=$(env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            "$qemu_arm" -L "$run_sysroot" "$smoke_dir/stelc" --version) || exit 1
+        _sv1=$(printf '%s\n' "$_sv" | head -n 1)
+        case $_sv1 in "stelc $version "* | "stelc $version") ;; *) printf 'unexpected runtime stelc --version: %s\n' "$_sv1"; exit 1 ;; esac
+        printf 'smoke (runtime): %s\n' "$_sv1"
+        _sa=$(env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            "$qemu_arm" -L "$sysroot" "$smoke_dir/stelc" --version) || exit 1
+        _sa1=$(printf '%s\n' "$_sa" | head -n 1)
+        case $_sa1 in "stelc $version "* | "stelc $version") ;; *) printf 'unexpected almalinux8 stelc --version: %s\n' "$_sa1"; exit 1 ;; esac
+        printf 'smoke (almalinux8): %s\n' "$_sa1"
+        _sd=$(env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            "$qemu_arm" -L "$run_sysroot" "$smoke_dir/stelc-dev" --version) || exit 1
+        _sd1=$(printf '%s\n' "$_sd" | head -n 1)
+        case $_sd1 in 'stelc-dev '* | 'stelc-dev '*) ;; *) printf 'unexpected stelc-dev --version: %s\n' "$_sd1"; exit 1 ;; esac
+        printf 'smoke (stelc-dev): %s\n' "$_sd1"
+        env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            "$qemu_arm" -L "$run_sysroot" "$smoke_dir/stelc-dev" --help >/dev/null || exit 1
+    ) > "$work/logs/package-smoke.log" 2>&1 || {
+        cat "$work/logs/package-smoke.log"
+        die "packaged archive cross-smoke failed (log: $work/logs/package-smoke.log)"
+    }
+    cat "$work/logs/package-smoke.log"
+elif ! sh "$root/tools/smoke-linux-compiler-release.sh" "$out/$archive_name" "$version" > "$work/logs/package-smoke.log" 2>&1; then
+    cat "$work/logs/package-smoke.log"
+    die "packaged archive smoke failed (log: $work/logs/package-smoke.log)"
+else
+    cat "$work/logs/package-smoke.log"
+fi
+
+phase 'done' "stelc $version $target"
+printf '\nbuild-linux-compiler-release: stelc %s %s is ready\n' "$version" "$target"
+printf '  archive    %s\n' "$out/$archive_name"
+printf '  sha256     %s\n' "$archive_sha"
+printf '  glibc      %s\n' "$glibc_check"
+printf '  checksums  %s\n' "$out/SHA256SUMS.txt"
+printf '  std-store  %s files\n' "$store_files"
+printf '  size       %s\n' "$stelc_size"
+printf '  lto        %s\n' "$release_lto"
+printf '  pgo        %s\n' "$pgo_summary"

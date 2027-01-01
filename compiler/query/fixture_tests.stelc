@@ -1,0 +1,275 @@
+/// Shared test fixtures and source constants used by query, driver, and runner tests.
+namespace stelc.query;
+
+pub fn cd_lin(n: u64) -> stelc.ingest.Lineage {
+    stelc.ingest.Lineage { hi: 0xCD01u64, lo: n }
+}
+
+pub fn cd_hash(n: u64) -> stelc.Hash {
+    stelc.Hash { a: n, b: n * 7 + 1, c: n * 13 + 3, d: n * 19 + 5 }
+}
+
+/// Minimal `std` shim and `@deriver(count_fields)` fixture shared by derive and query tests.
+pub const LIVE_DERIVER_STD_SRC: str = "namespace std.test_probe;\nfn bnew<T>() -> buf<T> = @intrinsic(\"buf_new\");\nfn blen<T>(b: buf<T>) -> u64 = @intrinsic(\"buf_len\");\nfn bget<T>(b: buf<T>, i: u64) -> T = @intrinsic(\"buf_get\");\nfn bpush<T>(mut b: buf<T>, x: T) = @intrinsic(\"buf_push\");\nnamespace std.rt;\nfn buf_copy_val_aligned(old_data: u64, alloc_len: u64, copy_len: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }\nfn buf_flush() {}\nfn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {}\nfn buf_grow_val(data: u64, len: u64, cap: u64, elem_size: u64, site: u64) -> (u64, u64) { (0u64, 0u64) }\nfn buf_grow_val_aligned(data: u64, len: u64, cap: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64) { (0u64, 0u64) }\nfn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (0u64, 0u64, 0u64) }\nfn str_equal(a: str, b: str) -> bool { false }\nfn str_free_val(data: u64, cap: u64) {}\n"
+pub const LIVE_DERIVER_SRC: str = "namespace d;\nstruct V<T> { items: buf<T> }\nstruct DId { id: u64 }\nstruct TId { id: u64 }\nstruct EId { id: u64 }\nstruct Fld { name: str, ty: TId, born: str, attrs: V<u8>, refined: u8, defv: u8 }\nenum Shp { Struct { linear: bool, fields: V<Fld> }, Other }\nstruct Inf { name: str, has_origin: bool, shape: Shp, path: str, generic_path: str, type_args: V<TId> }\nstruct Sch { target: DId, trait_def: DId, defs: V<Inf>, types: V<u8>, implemented: V<TId>, uses: V<DId> }\nenum Lit { Unit, Bool { value: bool }, U8 { value: u8 }, U16 { value: u16 }, U32 { value: u32 }, U64 { value: u64 } }\nenum ENode { Lit { lit: Lit } }\nenum Ovf { Default }\nstruct IFn { name: str, overflow: Ovf, body: EId, always_inline: bool = false }\nenum Plan { Emit { types: V<u8>, pats: V<u8>, exprs: V<ENode>, fns: V<IFn> }, Refuse { field: str, reason: str } }\nfn count_fields(sc: Sch) -> Plan {\n    let info = std.test_probe.bget(sc.defs.items, 0)\n    let n: u64 = match info.shape { Shp.Struct { fields, .. } => std.test_probe.blen(fields.items), _ => 0 }\n    let es: buf<ENode> = std.test_probe.bnew()\n    std.test_probe.bpush(mut es, ENode.Lit { lit: Lit.U64 { value: n } })\n    let fs: buf<IFn> = std.test_probe.bnew()\n    std.test_probe.bpush(mut fs, IFn { name: \"count\", overflow: Ovf.Default, body: EId { id: 0 }, always_inline: false })\n    Plan.Emit { types: V<u8> { items: std.test_probe.bnew() }, pats: V<u8> { items: std.test_probe.bnew() }, exprs: V<ENode> { items: es }, fns: V<IFn> { items: fs } }\n}\n@deriver(count_fields) trait FieldCount { fn count(x: Self) -> u64; }\n"
+
+/// Shared by the V1 and V2 header gates. A successful concrete Run application
+/// distinguishes a missing impl from rejection of the impl's inner proof.
+priv const TYPES_CROSSING_HEADERS: str = """
+    trait std.Portable {}
+    trait std.Shareable {}
+    struct std.Pinned {}
+    struct Vec<T> { items: buf<T> }
+    struct G<T: std.Portable> { x: T }
+    struct Read<T: std.Shareable> { x: T }
+    trait Run {}
+    struct Box<T> { x: T }
+    impl<U: std.Portable> Run for Box<U> {}
+    struct NeedRun<T: Run> { x: T }
+    struct OkPort { g: G<u64> }
+    struct OkWrap<U: std.Portable> { g: G<U> }
+    struct OkNested<U: std.Portable> { g: G<Vec<U>> }
+    struct OkRead<U: std.Shareable> { g: Read<U> }
+    struct OkTrans { n: NeedRun<Box<u64>> }
+    struct Tree { kid: Vec<G<Tree>> }
+    struct Branch<T: std.Portable> { kid: Vec<G<Branch<u64>>>, leaf: T }
+    struct A<T> { b: Vec<B<u64>>, x: T }
+    struct B<U> { a: Vec<A<u64>>, y: U }
+    struct OkMutual { g: G<A<u64>> }
+    fn ok_fn<U: std.Portable>(g: G<U>) -> u64 { 0 }
+    """
+
+priv const TYPES_EXTERN_STR: str = "extern service Evil { fn open(path: str) -> i32 = \"open\"; }"
+priv const TYPES_EXTERN_I32: str = "extern service OkSvc { fn open(fd: i32) -> i32 = \"open\"; }"
+
+priv fn types_bad_crossing_headers() -> Vec<(str, str)> {
+    [
+        ("BadFn", "struct BadFn { g: G<fn()> }")
+        ("BadView", "struct BadView { g: G<view u64> }")
+        ("BadChoice", "enum BadChoice { Empty, Full(G<std.Pinned>) }")
+        ("BadReader", "trait BadReader { fn read(x: Self, g: G<view u64>) -> u64 }")
+        ("BadStore", "service BadStore { fn save(g: G<fn()>) -> u64 }")
+        ("BadWrap", "struct BadWrap<U> { g: G<U> }")
+        ("BadNested", "struct BadNested<U> { g: G<Vec<U>> }")
+        ("BadRead", "struct BadRead<U: std.Portable> { g: Read<U> }")
+        ("BadShare", "enum BadShare { Empty, Full(Read<fn()>) }")
+        ("BadTrans", "struct BadTrans { n: NeedRun<Box<fn()>> }")
+        ("BadBranch", "struct BadBranch<T> { kid: Vec<G<BadBranch<fn()>>>, leaf: T }")
+        ("BadTree", "struct BadTree { kid: Vec<G<BadTree>>, f: fn() }")
+        ("BadMutual", "struct BadMutual { g: G<A<fn()>> }")
+        ("BadSelf", "trait BadSelf { fn pack(x: Self) -> G<Self> }")
+        ("BadSelfGen", "trait BadSelfGen<A> { fn pack(x: Self) -> G<Vec<Self>> }")
+        ("BadSelfRead", "trait BadSelfRead { fn pack(x: Self) -> Read<view Self> }")
+        ("bad_fn", "fn bad_fn<U>(g: G<U>) -> u64 { 0 }")
+    ]
+}
+
+priv const TYPES_CROSSING_IMPL_BASE: str = """
+    trait std.Portable {}
+    struct G<T: std.Portable> { x: T }
+    struct Bad { f: fn() }
+    trait Tag {}
+    trait Run { fn run(x: Self) -> u64 }
+    """
+
+/// Run each impl alone so the blanket Tag impls never overlap the concrete ones.
+priv fn types_crossing_impl_headers() -> Vec<(str, str, bool)> {
+    [
+        ("Tag", "impl Tag for G<u64> {}", true)
+        ("Tag", "impl Tag for G<Bad> {}", false)
+        ("Tag", "impl<U: std.Portable> Tag for G<U> {}", true)
+        ("Tag", "impl<U> Tag for G<U> {}", false)
+        ("Run", "impl Run for G<Bad> { fn run(x: Self) -> u64 { 0 } }", false)
+    ]
+}
+/// Shared parameter-free snapshot backing for `std.sim.Disk` so fault-cut and guard-case sweeps
+/// build a deterministic `SimFs` fixture once and restore a fresh clone per iteration without
+/// passing a linear `Shared` handle through a layer parameter.
+pub shareable service QuerySnapSlot {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError };
+    fn crash(seed: u64);
+    fn crash_from(mut t: std.Tape);
+    fn faults(f: std.sim.SimFsFaults);
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64);
+    fn snapshot() -> u64;
+    fn restore() -> u64;
+}
+
+pub layer MemQuerySnapSlot(): QuerySnapSlot {
+    let fs: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> = std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+    let saved: std.sync.Shared<std.sync.Mutex<std.sim.SimFs>> = std.sync.Shared.new_mutex<std.sim.SimFs>(std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }))
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = Result<std.sim.SimOut, std.sys.IoError>.Err(std.sys.io(std.sys.IoKind.Invalid, ""))
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            got = try {
+                Result<std.sim.SimOut, std.sys.IoError>.Ok(std.sim.sim_fs_run(mut m, op)?)
+            } catch {
+                e => Result<std.sim.SimOut, std.sys.IoError>.Err(e),
+            }
+        })
+        match move got { Result.Ok(value) => value, Result.Err(error) => fail error }
+    }
+    fn crash(seed: u64) { std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { std.sim.sim_fs_crash(mut m, seed) }) }
+    fn crash_from(mut t: std.Tape) { std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { std.sim.sim_fs_crash_from(mut m, mut t) }) }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            if f.eintr_mask != m.faults.eintr_mask { m.eintr_ops = 0u64 }
+            m.faults = f
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| {
+            if f.eintr_mask != m.faults.eintr_mask { m.eintr_ops = 0u64 }
+            m.faults = f
+        })
+    }
+    fn snapshot() -> u64 {
+        let copy = std.sync.Shared.with_mutex<std.sim.SimFs, std.sim.SimFs>(fs, |mut m: std.sim.SimFs| -> std.sim.SimFs { m.clone() })
+        let ops = copy.ops
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(saved, |mut s: std.sim.SimFs| { s = move copy })
+        ops
+    }
+    fn restore() -> u64 {
+        let copy = std.sync.Shared.with_mutex<std.sim.SimFs, std.sim.SimFs>(saved, |mut s: std.sim.SimFs| -> std.sim.SimFs { s.clone() })
+        let ops = copy.ops
+        std.sync.Shared.with_mutex<std.sim.SimFs, ()>(fs, |mut m: std.sim.SimFs| { m = move copy })
+        ops
+    }
+}
+
+pub layer QuerySnapDisk: std.sim.Disk needs { QuerySnapSlot } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } { QuerySnapSlot.run(op)? }
+    fn crash(seed: u64) { QuerySnapSlot.crash(seed) }
+    fn crash_from(mut t: std.Tape) { QuerySnapSlot.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { QuerySnapSlot.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) { QuerySnapSlot.faults_from(mut t, max_eio_op, max_space) }
+}
+
+/// The resident facet of an opened provider, or None when it has no ready answer for it.
+priv fn resident_facet(wave: Wave, key: stelc_core.OutputKey) -> Option<Vec<u8>> {
+    let rows = wave.computed.get_view(key.provider) ?? return .None
+    for row in rows.view_of() {
+        if row.facet == key.facet && row.answer is .Ready(bytes) { return .Some(bytes.clone()) }
+    }
+    .None
+}
+
+
+/// Import test package metadata and source units into `EditOp`s against `owner`.
+priv fn import_test_edits(
+    mut owner: stelc.store_v2.Session, pkgs: [(str, stelc.PkgMeta)], units: [(str, str, str)],
+) -> Vec<stelc_core.EditOp> needs { std.sys.Fs } fails { stelc.drive.ImportFault } {
+    let names = Map.new<stelc.PackageId, str>()
+    let pkg_list: Vec<stelc.PkgMeta> = []
+    for (pname, meta) in pkgs {
+        names.insert(meta.id, pname.clone())
+        pkg_list.push(meta.clone())
+    }
+    let ops: Vec<stelc.ingest.DeltaOp> = []
+    for (path, batch, text) in units {
+        ops.push(.Upsert { unit: stelc.ingest.SourceUnit {
+            path: path.clone(), batch: batch.clone(), text: text.clone(),
+        } })
+    }
+    let delta = stelc.ingest.IngestDelta { pkgs: pkg_list, ops }
+    let registry: Vec<stelc.drive.V2Decl> = []
+    let sites = stelc.drive.ImportSites {}
+    stelc.drive.import_query_edits(
+        mut owner, stelc.drive.QueryStd {}, delta, .WhenClean, [], 1,
+        names, mut registry, mut sites,
+    )?
+}
+
+/// Open a saved `StdGenesis` under `LIBRARY_WRITER` or fail with `QueryFault.Unavailable`.
+priv fn open_std_genesis(sysroot: str, key: stelc_core.ContentDigest) -> stelc.store_v2.StdGenesis
+needs { std.sys.Fs } fails { QueryFault } {
+    stelc.store_v2.StdGenesis.open(sysroot, key, LIBRARY_WRITER) ?? fail QueryFault.Unavailable
+}
+
+/// Resolve `app`-only `CreateDef` edits against a binder store that already mounts `std`.
+priv fn bind_app_edits(
+    bind_dir: str, std_pkg: stelc.PkgMeta, app_pkg: stelc.PkgMeta, std_src: str, app_src: str,
+) -> Vec<stelc_core.EditOp>
+needs { std.sys.Fs } fails { stelc.store_v2.DiskFault, std.sys.IoError, stelc.drive.ImportFault } {
+    let binder = QuerySession.open(bind_dir)?
+    let raw = import_test_edits(
+        mut binder,
+        [("std", std_pkg.clone()), ("app", app_pkg.clone())],
+        [("std/lib.stelc", "std", std_src.clone()), ("app/main.stelc", "app", app_src.clone())],
+    )?
+    [e.clone() for e in raw if e is .CreateDef { name, .. } && name.pkg == "app"]
+}
+
+/// Certified `std` genesis fixture with a ready binder and seeded `.Default(["std"])` request.
+priv struct CertifiedStd {
+    tree: stelc_core.Snapshot
+    probe_id: stelc_core.DefId
+    std_pkg: stelc.PkgMeta
+    request: QueryRequest
+}
+
+/// Save and certify a `StdGenesis` from `std_src`, publish a `std`-only binder at `bind_dir`,
+/// and return the seeded snapshot, `probe_label` id, `std` package metadata, and base request.
+priv fn seed_certified_std(
+    sysroot: str, bind_dir: str, up_key: stelc_core.ContentDigest, std_src: str,
+    app_pkg: stelc.PkgMeta, cache_dir: str, probe_label: str,
+) -> CertifiedStd
+needs { std.sys.Fs, std.sys.Process }
+fails { QueryFault, stelc.store_v2.DiskFault, stelc.drive.ImportFault, std.sys.IoError, NotFound } {
+    let cuts = stelc.store_v2.Cuts {}
+    std.sys.Fs.make_dir_all(sysroot)?
+    let seed_dir = "${sysroot}-seed"
+    stelc.store_v2.initialize(seed_dir, 11u64, "std", mut cuts)?
+    let seed = QuerySession.open(seed_dir)?
+    let std_pkg = cct_pkg("std", false, .Std, "")
+    let std_edits = import_test_edits(
+        mut seed, [("std", std_pkg.clone())], [("std/lib.stelc", "std", std_src.clone())],
+    )?
+    let shared = Set.new<stelc_core.DraftId>()
+    for e in std_edits {
+        if e is .CreateDef { birth: .Fresh(d), .. } { let _ = shared.insert(d) }
+    }
+    let .Ok(tree) = seed.prepare_layers(std_edits, shared, LIBRARY_WRITER)? else {
+        fail QueryFault.Invalid
+    }
+    let probe_id = catalog_def_id(seed.admit_catalog()?.view_of(), probe_label)?
+    seed.save_genesis(sysroot, up_key, LIBRARY_WRITER, tree.id().root)?
+
+    let triple = stelc.drive_core.host_target_triple()
+    let cert_q = proof_question()
+    cert_q.upstream = .Some(up_key)
+    cert_q.parameters.insert(pkg_meta_key("std"), stelc_core.packed(std_pkg.clone()))
+    cert_q.parameters.insert(
+        close_target_key(), stelc_core.packed(CloseTarget { triple: triple.clone() }),
+    )
+    let source = StdSource.for_request(cert_q, sysroot) ?? fail QueryFault.Invalid
+    std.sys.Fs.make_dir_all(source.dir)?
+    let cert_work = "${sysroot}-cert"
+    let cert_owner = certify_stage_mount(cert_work, sysroot, up_key)?
+    source.certify(move cert_owner, cert_q, cert_work, 1u64)?
+    assert source.ready()
+
+    stelc.store_v2.initialize(bind_dir, K2_WRITER, "main", mut cuts)?
+    let bind_owner = QuerySession.open(bind_dir)?
+    let g_bind = open_std_genesis(sysroot, up_key)?
+    let _ = ingest_mounted(mut bind_owner, [], .Some(move g_bind))?
+    bind_owner.publish(mut cuts)?
+
+    let request = QueryRequest {
+        cache_dir: cache_dir.clone(),
+        scope: .Default(["std"]),
+        durable: ["std"],
+        upstream: .Some(up_key),
+        proofs: .Some(source),
+        mode: .Incremental,
+        index: .BranchGreen,
+        copy_answers: false,
+        domains: cert_q.domains,
+        ban: cert_q.ban,
+    }
+    request.parameters.insert(pkg_meta_key("std"), stelc_core.packed(std_pkg.clone()))
+    request.parameters.insert(pkg_meta_key("app"), stelc_core.packed(app_pkg.clone()))
+    request.parameters.insert(close_target_key(), stelc_core.packed(CloseTarget { triple }))
+    CertifiedStd { tree, probe_id, std_pkg, request }
+}
