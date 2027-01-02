@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/brand/banner.svg" alt="Stelc, a StelNet project by Cyna" width="100%">
+  <img src="assets/brand/banner-v2.svg" alt="Stelc, a StelNet project" width="100%">
 </p>
 
-**Stelc** is a compiled language and toolchain from StelNet, created and maintained as a project by Cyna.
+**Stelc** is a compiled language and toolchain from StelNet.
 It checks ownership at compile time, makes effects and failures part of a function's signature,
 and has tests built into the language. The compiler is written in Stelc and builds itself.
 
